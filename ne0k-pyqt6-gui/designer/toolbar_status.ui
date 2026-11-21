@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+  <class>StatusStrip</class>
+  <widget class="QWidget" name="StatusStrip">
+    <property name="pyClass" stdset="0">
+      <string>modemgui.ui.statusstrip.StatusStrip</string>
+    </property>
+    <layout class="QHBoxLayout" name="hboxlayout" stretch="0,0,1,0,0">
+      <item>
+        <widget class="QLabel" name="cpu">
+          <property name="minimumSize">
+            <size>
+              <width>63</width>
+              <height>0</height>
+            </size>
+          </property>
+          <property name="text">
+            <string>CPU 100%</string>
+          </property>
+        </widget>
+      </item>
+      <item>
+        <spacer name="spacer">
+          <property name="orientation">
+            <enum>Qt::Orientation::Horizontal</enum>
+          </property>
+          <property name="sizeHint">
+            <size>
+              <width>40</width>
+              <height>20</height>
+            </size>
+          </property>
+        </spacer>
+      </item>
+      <item>
+        <widget class="QLabel" name="stages">
+          <property name="toolTip">
+            <string>CPU per stage and thread over the last second (100% = one core).  Decode / Encode / CSS PLL are the DSP calls, charged to whichever thread ran them; the other groups are what the rest of each thread did.
+
+</string>
+          </property>
+          <property name="text">
+            <string>Decode   0% · Encode   0% · UI   0% · RX capture   0% · Link/MAC   0% · Audio I/O   0% · Native 100%</string>
+          </property>
+        </widget>
+      </item>
+      <item>
+        <spacer name="spacer_2">
+          <property name="orientation">
+            <enum>Qt::Orientation::Horizontal</enum>
+          </property>
+          <property name="sizeHint">
+            <size>
+              <width>40</width>
+              <height>20</height>
+            </size>
+          </property>
+        </spacer>
+      </item>
+      <item>
+        <widget class="QLabel" name="buf">
+          <property name="toolTip">
+            <string>Buffer: event queue depth / size, frames dropped; memory = resident size of this process.</string>
+          </property>
+          <property name="text">
+            <string>ev 0/512  drop 0  mem 113 MB</string>
+          </property>
+        </widget>
+      </item>
+    </layout>
+    <property name="geometry">
+      <rect>
+        <x>0</x>
+        <y>0</y>
+        <width>306</width>
+        <height>30</height>
+      </rect>
+    </property>
+    <property name="windowTitle">
+      <string>Status toolbar</string>
+    </property>
+  </widget>
+  <resources />
+  <connections />
+</ui>

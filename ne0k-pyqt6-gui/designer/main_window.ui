@@ -1,0 +1,1437 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+  <class>MainWindow</class>
+  <widget class="QMainWindow" name="MainWindow">
+    <property name="geometry">
+      <rect>
+        <x>0</x>
+        <y>0</y>
+        <width>1200</width>
+        <height>760</height>
+      </rect>
+    </property>
+    <property name="windowTitle">
+      <string>NE0K Modem 0.1.0</string>
+    </property>
+    <property name="documentMode">
+      <bool>true</bool>
+    </property>
+    <property name="dockNestingEnabled">
+      <bool>true</bool>
+    </property>
+    <widget class="QMenuBar" name="menubar">
+      <widget class="QMenu" name="menu_file">
+        <property name="title">
+          <string>&amp;File</string>
+        </property>
+        <addaction name="action_open_settings" />
+        <addaction name="action_save_settings" />
+        <addaction name="separator" />
+        <addaction name="action_exit" />
+      </widget>
+      <widget class="QMenu" name="menu_edit">
+        <property name="title">
+          <string>&amp;Edit</string>
+        </property>
+        <addaction name="action_copy_status" />
+        <addaction name="action_send_id_now" />
+      </widget>
+      <widget class="QMenu" name="menu_settings">
+        <property name="title">
+          <string>&amp;Settings</string>
+        </property>
+        <addaction name="action_output_device" />
+        <addaction name="action_modem" />
+        <addaction name="action_css" />
+        <addaction name="action_ofdm" />
+        <addaction name="action_mesh" />
+        <addaction name="action_hub_spoke" />
+        <addaction name="action_broadcast" />
+        <addaction name="action_scheduled_carriers" />
+        <addaction name="action_ident" />
+        <addaction name="action_serial_port" />
+        <addaction name="action_remote_control" />
+        <addaction name="action_debug_logging" />
+      </widget>
+      <widget class="QMenu" name="menu_view">
+        <property name="title">
+          <string>&amp;View</string>
+        </property>
+        <widget class="QMenu" name="menu_view_layout">
+          <property name="title">
+            <string>&amp;Layout</string>
+          </property>
+          <addaction name="action_default_stacked_tabs" />
+          <addaction name="action_all_tabbed" />
+          <addaction name="action_stacked_vertically" />
+          <addaction name="action_side_by_side" />
+          <addaction name="action_grid_2_columns" />
+        </widget>
+        <addaction name="action_i_o" />
+        <addaction name="action_event_overlay_on_spectrograph" />
+        <addaction name="action_clear_events" />
+        <addaction name="separator" />
+        <addaction name="action_spectrograph" />
+        <addaction name="action_event_log" />
+        <addaction name="action_bat" />
+        <addaction name="action_log" />
+        <addaction name="menu_view_layout" />
+        <addaction name="action_reset_layout" />
+        <addaction name="separator" />
+        <addaction name="inspect_action" />
+        <addaction name="help_action" />
+      </widget>
+      <widget class="QMenu" name="menu_help">
+        <property name="title">
+          <string>&amp;Help</string>
+        </property>
+        <addaction name="action_c_library_inventory" />
+        <addaction name="action_open_capture_folder" />
+        <addaction name="action_save_diagnostic_bundle" />
+        <addaction name="action_about_ne0k_modem" />
+      </widget>
+      <addaction name="menu_file" />
+      <addaction name="menu_edit" />
+      <addaction name="menu_settings" />
+      <addaction name="menu_view" />
+      <addaction name="menu_help" />
+    </widget>
+    <widget class="QToolBar" name="bar_pll">
+      <property name="windowTitle">
+        <string>PLL</string>
+      </property>
+      <property name="movable">
+        <bool>false</bool>
+      </property>
+      <attribute name="toolBarArea">
+        <enum>BottomToolBarArea</enum>
+      </attribute>
+      <attribute name="toolBarBreak">
+        <bool>false</bool>
+      </attribute>
+    </widget>
+    <widget class="QToolBar" name="bar_status">
+      <property name="windowTitle">
+        <string>Status</string>
+      </property>
+      <property name="movable">
+        <bool>false</bool>
+      </property>
+      <attribute name="toolBarArea">
+        <enum>TopToolBarArea</enum>
+      </attribute>
+      <attribute name="toolBarBreak">
+        <bool>false</bool>
+      </attribute>
+    </widget>
+    <widget class="QStatusBar" name="statusbar" />
+    <widget class="QDockWidget" name="dock_io">
+      <property name="windowTitle">
+        <string>I/O</string>
+      </property>
+      <attribute name="dockWidgetArea">
+        <number>1</number>
+      </attribute>
+      <widget class="QWidget" name="dock_io_contents">
+        <layout class="QVBoxLayout" name="dock_io_layout">
+          <property name="leftMargin">
+            <number>0</number>
+          </property>
+          <property name="topMargin">
+            <number>0</number>
+          </property>
+          <property name="rightMargin">
+            <number>0</number>
+          </property>
+          <property name="bottomMargin">
+            <number>0</number>
+          </property>
+          <item>
+            <widget class="QScrollArea" name="column">
+              <property name="pyClass" stdset="0">
+                <string>modemgui.ui.control_column.ControlColumn</string>
+              </property>
+              <property name="widgetResizable">
+                <bool>true</bool>
+              </property>
+              <widget class="QWidget" name="qwidget">
+                <layout class="QVBoxLayout" name="vboxlayout" stretch="0,0,0,0,1">
+                  <item>
+                    <widget class="QGroupBox" name="qgroupbox">
+                      <property name="title">
+                        <string>I/O Type</string>
+                      </property>
+                      <layout class="QFormLayout" name="formlayout">
+                        <item row="0" column="0">
+                          <widget class="QLabel" name="qlabel">
+                            <property name="text">
+                              <string>I/O Type</string>
+                            </property>
+                          </widget>
+                        </item>
+                        <item row="0" column="1">
+                          <widget class="QComboBox" name="io_type">
+                            <property name="toolTip">
+                              <string>Location (local / remote), RTL-SDR frequency and GNU Radio medium: Settings &gt; Output Device.</string>
+                            </property>
+                            <item>
+                              <property name="text">
+                                <string>Audio</string>
+                              </property>
+                            </item>
+                            <item>
+                              <property name="text">
+                                <string>GNURadio</string>
+                              </property>
+                            </item>
+                            <item>
+                              <property name="text">
+                                <string>libsdr</string>
+                              </property>
+                            </item>
+                            <item>
+                              <property name="text">
+                                <string>Local (not available yet)</string>
+                              </property>
+                            </item>
+                            <item>
+                              <property name="text">
+                                <string>Network (not available yet)</string>
+                              </property>
+                            </item>
+                          </widget>
+                        </item>
+                        <item row="1" column="0">
+                          <widget class="QLabel" name="qlabel_2">
+                            <property name="text">
+                              <string>Mode</string>
+                            </property>
+                          </widget>
+                        </item>
+                        <item row="1" column="1">
+                          <widget class="QLabel" name="mode">
+                            <property name="toolTip">
+                              <string>Set under Settings &gt; Modem.</string>
+                            </property>
+                            <property name="text">
+                              <string>CSS, point to point, node 1 -&gt; 15</string>
+                            </property>
+                            <property name="wordWrap">
+                              <bool>true</bool>
+                            </property>
+                          </widget>
+                        </item>
+                      </layout>
+                    </widget>
+                  </item>
+                  <item>
+                    <widget class="QWidget" name="io">
+                      <property name="pyClass" stdset="0">
+                        <string>modemgui.ui.io_panel.IoPanel</string>
+                      </property>
+                      <layout class="QVBoxLayout" name="vboxlayout_2">
+                        <property name="leftMargin">
+                          <number>0</number>
+                        </property>
+                        <property name="topMargin">
+                          <number>0</number>
+                        </property>
+                        <property name="rightMargin">
+                          <number>0</number>
+                        </property>
+                        <property name="bottomMargin">
+                          <number>0</number>
+                        </property>
+                        <item>
+                          <widget class="QGroupBox" name="qgroupbox_2">
+                            <property name="title">
+                              <string>Audio I/O</string>
+                            </property>
+                            <layout class="QVBoxLayout" name="vboxlayout_3">
+                              <item>
+                                <layout class="QFormLayout" name="formlayout_2">
+                                  <property name="leftMargin">
+                                    <number>0</number>
+                                  </property>
+                                  <property name="topMargin">
+                                    <number>0</number>
+                                  </property>
+                                  <property name="rightMargin">
+                                    <number>0</number>
+                                  </property>
+                                  <property name="bottomMargin">
+                                    <number>0</number>
+                                  </property>
+                                  <item row="0" column="0">
+                                    <widget class="QLabel" name="qlabel_3">
+                                      <property name="text">
+                                        <string>Input (RX)</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="0" column="1">
+                                    <widget class="QComboBox" name="rx">
+                                      <item>
+                                        <property name="text">
+                                          <string>(none)</string>
+                                        </property>
+                                      </item>
+                                      <item>
+                                        <property name="text">
+                                          <string>loopback a  [loop:a]</string>
+                                        </property>
+                                      </item>
+                                      <item>
+                                        <property name="text">
+                                          <string>mix net  [mix:net/a]</string>
+                                        </property>
+                                      </item>
+                                      <item>
+                                        <property name="text">
+                                          <string>hybrid line  [hyb:line/a]</string>
+                                        </property>
+                                      </item>
+                                      <item>
+                                        <property name="text">
+                                          <string>null  [null:]</string>
+                                        </property>
+                                      </item>
+                                      <item>
+                                        <property name="text">
+                                          <string>Monitor of xrdp-sink  [pulse:xrdp-sink.monitor]  (monitor)</string>
+                                        </property>
+                                      </item>
+                                      <item>
+                                        <property name="text">
+                                          <string>xrdp-source  [pulse:xrdp-source]</string>
+                                        </property>
+                                      </item>
+                                      <item>
+                                        <property name="text">
+                                          <string>I/Q socket 127.0.0.1:5601  [iq:127.0.0.1:5601]</string>
+                                        </property>
+                                      </item>
+                                    </widget>
+                                  </item>
+                                  <item row="1" column="0">
+                                    <widget class="QLabel" name="qlabel_4">
+                                      <property name="text">
+                                        <string>Output (TX)</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="1" column="1">
+                                    <widget class="QComboBox" name="tx">
+                                      <item>
+                                        <property name="text">
+                                          <string>(none)</string>
+                                        </property>
+                                      </item>
+                                      <item>
+                                        <property name="text">
+                                          <string>loopback a  [loop:a]</string>
+                                        </property>
+                                      </item>
+                                      <item>
+                                        <property name="text">
+                                          <string>mix net  [mix:net/a]</string>
+                                        </property>
+                                      </item>
+                                      <item>
+                                        <property name="text">
+                                          <string>hybrid line  [hyb:line/a]</string>
+                                        </property>
+                                      </item>
+                                      <item>
+                                        <property name="text">
+                                          <string>null  [null:]</string>
+                                        </property>
+                                      </item>
+                                      <item>
+                                        <property name="text">
+                                          <string>xrdp-sink  [pulse:xrdp-sink]</string>
+                                        </property>
+                                      </item>
+                                      <item>
+                                        <property name="text">
+                                          <string>I/Q socket 127.0.0.1:5601  [iq:127.0.0.1:5601]</string>
+                                        </property>
+                                      </item>
+                                    </widget>
+                                  </item>
+                                </layout>
+                              </item>
+                              <item>
+                                <widget class="QLabel" name="route">
+                                  <property name="text">
+                                    <string />
+                                  </property>
+                                  <property name="wordWrap">
+                                    <bool>true</bool>
+                                  </property>
+                                </widget>
+                              </item>
+                              <item>
+                                <widget class="QLabel" name="unavail">
+                                  <property name="text">
+                                    <string>Unavailable - sd: ModuleNotFoundError: No module named 'sounddevice'; rtlsdr: rtl_fm not installed (rtl-sdr package)</string>
+                                  </property>
+                                  <property name="wordWrap">
+                                    <bool>true</bool>
+                                  </property>
+                                </widget>
+                              </item>
+                              <item>
+                                <layout class="QGridLayout" name="gridlayout">
+                                  <property name="leftMargin">
+                                    <number>0</number>
+                                  </property>
+                                  <property name="topMargin">
+                                    <number>0</number>
+                                  </property>
+                                  <property name="rightMargin">
+                                    <number>0</number>
+                                  </property>
+                                  <property name="bottomMargin">
+                                    <number>0</number>
+                                  </property>
+                                  <item row="0" column="0">
+                                    <widget class="QPushButton" name="open_btn">
+                                      <property name="text">
+                                        <string>Open audio</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="0" column="1">
+                                    <widget class="QPushButton" name="power_btn">
+                                      <property name="toolTip">
+                                        <string>Power the modem on: it handshakes and trains with its peer right away. Stop it to change modem settings.</string>
+                                      </property>
+                                      <property name="enabled">
+                                        <bool>false</bool>
+                                      </property>
+                                      <property name="text">
+                                        <string>Start modem</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="1" column="0">
+                                    <widget class="QPushButton" name="refresh_btn">
+                                      <property name="text">
+                                        <string>Refresh</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="1" column="1">
+                                    <widget class="QPushButton" name="test_btn">
+                                      <property name="text">
+                                        <string>Test loopback</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                </layout>
+                              </item>
+                              <item>
+                                <layout class="QHBoxLayout" name="hboxlayout" stretch="1,0,0,0">
+                                  <property name="leftMargin">
+                                    <number>0</number>
+                                  </property>
+                                  <property name="topMargin">
+                                    <number>0</number>
+                                  </property>
+                                  <property name="rightMargin">
+                                    <number>0</number>
+                                  </property>
+                                  <property name="bottomMargin">
+                                    <number>0</number>
+                                  </property>
+                                  <item>
+                                    <widget class="QProgressBar" name="peak">
+                                      <property name="value">
+                                        <number>0</number>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item>
+                                    <widget class="QLabel" name="peak_lbl">
+                                      <property name="text">
+                                        <string>-- dBFS</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item>
+                                    <widget class="QLabel" name="clip_lbl">
+                                      <property name="text">
+                                        <string>clip 0</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item>
+                                    <widget class="QLabel" name="tx_lbl">
+                                      <property name="text">
+                                        <string>TX</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                </layout>
+                              </item>
+                            </layout>
+                          </widget>
+                        </item>
+                      </layout>
+                    </widget>
+                  </item>
+                  <item>
+                    <widget class="QWidget" name="link_info">
+                      <property name="pyClass" stdset="0">
+                        <string>modemgui.ui.linkinfo_panel.LinkInfoPanel</string>
+                      </property>
+                      <layout class="QVBoxLayout" name="vboxlayout_4">
+                        <item>
+                          <widget class="QGroupBox" name="qgroupbox_3">
+                            <property name="title">
+                              <string>Link Info</string>
+                            </property>
+                            <layout class="QVBoxLayout" name="vboxlayout_5">
+                              <item>
+                                <layout class="QFormLayout" name="formlayout_3">
+                                  <property name="leftMargin">
+                                    <number>0</number>
+                                  </property>
+                                  <property name="topMargin">
+                                    <number>0</number>
+                                  </property>
+                                  <property name="rightMargin">
+                                    <number>0</number>
+                                  </property>
+                                  <property name="bottomMargin">
+                                    <number>0</number>
+                                  </property>
+                                  <item row="0" column="0">
+                                    <widget class="QLabel" name="qlabel_5">
+                                      <property name="text">
+                                        <string>RX Linkrate</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="0" column="1">
+                                    <widget class="QLabel" name="rx_rate">
+                                      <property name="toolTip">
+                                        <string>Not reported by the engine yet.</string>
+                                      </property>
+                                      <property name="text">
+                                        <string>-</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="1" column="0">
+                                    <widget class="QLabel" name="qlabel_6">
+                                      <property name="text">
+                                        <string>RX Bitrate</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="1" column="1">
+                                    <widget class="QLabel" name="rx_bitrate">
+                                      <property name="text">
+                                        <string>-</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="2" column="0">
+                                    <widget class="QLabel" name="qlabel_7">
+                                      <property name="text">
+                                        <string>TX Linkrate</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="2" column="1">
+                                    <widget class="QLabel" name="tx_rate">
+                                      <property name="toolTip">
+                                        <string>Not reported by the engine yet.</string>
+                                      </property>
+                                      <property name="text">
+                                        <string>-</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="3" column="0">
+                                    <widget class="QLabel" name="qlabel_8">
+                                      <property name="text">
+                                        <string>TX Bitrate</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="3" column="1">
+                                    <widget class="QLabel" name="tx_bitrate">
+                                      <property name="text">
+                                        <string>-</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="4" column="0">
+                                    <widget class="QLabel" name="qlabel_9">
+                                      <property name="text">
+                                        <string>% Overhead</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="4" column="1">
+                                    <widget class="QLabel" name="overhead">
+                                      <property name="toolTip">
+                                        <string>Not reported by the engine yet.</string>
+                                      </property>
+                                      <property name="text">
+                                        <string>-</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                </layout>
+                              </item>
+                              <item>
+                                <widget class="QLabel" name="detail">
+                                  <property name="text">
+                                    <string />
+                                  </property>
+                                  <property name="wordWrap">
+                                    <bool>true</bool>
+                                  </property>
+                                </widget>
+                              </item>
+                            </layout>
+                          </widget>
+                        </item>
+                      </layout>
+                    </widget>
+                  </item>
+                  <item>
+                    <widget class="QWidget" name="uart">
+                      <property name="pyClass" stdset="0">
+                        <string>modemgui.ui.uart_panel.UartPanel</string>
+                      </property>
+                      <layout class="QVBoxLayout" name="vboxlayout_6">
+                        <item>
+                          <widget class="QGroupBox" name="qgroupbox_4">
+                            <property name="title">
+                              <string>Serial uart info</string>
+                            </property>
+                            <layout class="QVBoxLayout" name="vboxlayout_7">
+                              <item>
+                                <layout class="QFormLayout" name="formlayout_4">
+                                  <property name="leftMargin">
+                                    <number>0</number>
+                                  </property>
+                                  <property name="topMargin">
+                                    <number>0</number>
+                                  </property>
+                                  <property name="rightMargin">
+                                    <number>0</number>
+                                  </property>
+                                  <property name="bottomMargin">
+                                    <number>0</number>
+                                  </property>
+                                  <item row="0" column="0">
+                                    <widget class="QLabel" name="qlabel_10">
+                                      <property name="text">
+                                        <string>Port</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="0" column="1">
+                                    <widget class="QLabel" name="state">
+                                      <property name="text">
+                                        <string>closed</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="1" column="0">
+                                    <widget class="QLabel" name="qlabel_11">
+                                      <property name="text">
+                                        <string>Mode</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="1" column="1">
+                                    <widget class="QLabel" name="mode_2">
+                                      <property name="text">
+                                        <string>-</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="2" column="0">
+                                    <widget class="QLabel" name="qlabel_12">
+                                      <property name="text">
+                                        <string>Buffer</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="2" column="1">
+                                    <widget class="QLabel" name="buf">
+                                      <property name="text">
+                                        <string>-</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="3" column="0">
+                                    <widget class="QLabel" name="qlabel_13">
+                                      <property name="text">
+                                        <string>RX</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="3" column="1">
+                                    <widget class="QLabel" name="rx_2">
+                                      <property name="text">
+                                        <string>-</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="4" column="0">
+                                    <widget class="QLabel" name="qlabel_14">
+                                      <property name="text">
+                                        <string>TX</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="4" column="1">
+                                    <widget class="QLabel" name="tx_2">
+                                      <property name="text">
+                                        <string>-</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="5" column="0">
+                                    <widget class="QLabel" name="qlabel_15">
+                                      <property name="text">
+                                        <string>Retries / fails</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                  <item row="5" column="1">
+                                    <widget class="QLabel" name="retries">
+                                      <property name="text">
+                                        <string>-</string>
+                                      </property>
+                                    </widget>
+                                  </item>
+                                </layout>
+                              </item>
+                              <item>
+                                <widget class="QToolButton" name="port_btn">
+                                  <property name="toolTip">
+                                    <string>Open virtual serial port</string>
+                                  </property>
+                                  <property name="text">
+                                    <string>Open virtual serial port</string>
+                                  </property>
+                                  <property name="checkable">
+                                    <bool>true</bool>
+                                  </property>
+                                </widget>
+                              </item>
+                            </layout>
+                          </widget>
+                        </item>
+                      </layout>
+                    </widget>
+                  </item>
+                  <item>
+                    <spacer name="spacer">
+                      <property name="orientation">
+                        <enum>Qt::Orientation::Vertical</enum>
+                      </property>
+                      <property name="sizeHint">
+                        <size>
+                          <width>20</width>
+                          <height>40</height>
+                        </size>
+                      </property>
+                    </spacer>
+                  </item>
+                </layout>
+              </widget>
+            </widget>
+          </item>
+        </layout>
+      </widget>
+    </widget>
+    <widget class="QDockWidget" name="dock_event_log">
+      <property name="windowTitle">
+        <string>Event Log</string>
+      </property>
+      <attribute name="dockWidgetArea">
+        <number>2</number>
+      </attribute>
+      <widget class="QWidget" name="dock_event_log_contents">
+        <layout class="QVBoxLayout" name="dock_event_log_layout">
+          <property name="leftMargin">
+            <number>0</number>
+          </property>
+          <property name="topMargin">
+            <number>0</number>
+          </property>
+          <property name="rightMargin">
+            <number>0</number>
+          </property>
+          <property name="bottomMargin">
+            <number>0</number>
+          </property>
+          <item>
+            <widget class="QWidget" name="pianoroll">
+              <property name="pyClass" stdset="0">
+                <string>modemgui.ui.pianoroll.PianoRoll</string>
+              </property>
+              <layout class="QVBoxLayout" name="vboxlayout_8" stretch="0,1,0,0">
+                <item>
+                  <layout class="QHBoxLayout" name="hboxlayout_2" stretch="0,0,0,1">
+                    <property name="leftMargin">
+                      <number>0</number>
+                    </property>
+                    <property name="topMargin">
+                      <number>0</number>
+                    </property>
+                    <property name="rightMargin">
+                      <number>0</number>
+                    </property>
+                    <property name="bottomMargin">
+                      <number>0</number>
+                    </property>
+                    <item>
+                      <widget class="QLabel" name="qlabel_16">
+                        <property name="text">
+                          <string>window</string>
+                        </property>
+                      </widget>
+                    </item>
+                    <item>
+                      <widget class="QDoubleSpinBox" name="window">
+                        <property name="decimals">
+                          <number>2</number>
+                        </property>
+                        <property name="minimum">
+                          <double>5.0</double>
+                        </property>
+                        <property name="maximum">
+                          <double>3600.0</double>
+                        </property>
+                        <property name="singleStep">
+                          <double>1.0</double>
+                        </property>
+                        <property name="value">
+                          <double>60.0</double>
+                        </property>
+                        <property name="suffix">
+                          <string> s</string>
+                        </property>
+                      </widget>
+                    </item>
+                    <item>
+                      <widget class="QCheckBox" name="follow">
+                        <property name="text">
+                          <string>Follow live</string>
+                        </property>
+                        <property name="checkable">
+                          <bool>true</bool>
+                        </property>
+                        <property name="checked">
+                          <bool>true</bool>
+                        </property>
+                      </widget>
+                    </item>
+                    <item>
+                      <widget class="QLabel" name="qlabel_17">
+                        <property name="text">
+                          <string>&lt;span style="color:#4c9be8"&gt;&amp;#9679;&lt;/span&gt; TX&amp;nbsp;&amp;nbsp;&lt;span style="color:#3fb950"&gt;&amp;#9679;&lt;/span&gt; RX&amp;nbsp;&amp;nbsp;&lt;span style="color:#f85149"&gt;&amp;#9679;&lt;/span&gt; ERR&amp;nbsp;&amp;nbsp;&lt;span style="color:#e3b341"&gt;&amp;#9679;&lt;/span&gt; PLL lock&amp;nbsp;&amp;nbsp;&lt;span style="color:#9e8a3c"&gt;&amp;#9679;&lt;/span&gt; sync&amp;nbsp;&amp;nbsp;&lt;span style="color:#39c5cf"&gt;&amp;#9679;&lt;/span&gt; ACK&amp;nbsp;&amp;nbsp;&lt;span style="color:#d070d0"&gt;&amp;#9679;&lt;/span&gt; retry&amp;nbsp;&amp;nbsp;&lt;span style="color:#ff7b00"&gt;&amp;#9679;&lt;/span&gt; FAIL&amp;nbsp;&amp;nbsp;&lt;span style="color:#a371f7"&gt;&amp;#9679;&lt;/span&gt; phase step&amp;nbsp;&amp;nbsp;&lt;span style="color:#ff4fa3"&gt;&amp;#9679;&lt;/span&gt; collision&amp;nbsp;&amp;nbsp;&lt;span style="color:#8b949e"&gt;&amp;#9679;&lt;/span&gt; echo</string>
+                        </property>
+                        <property name="wordWrap">
+                          <bool>true</bool>
+                        </property>
+                      </widget>
+                    </item>
+                  </layout>
+                </item>
+                <item>
+                  <widget class="PlotWidget" name="plot" />
+                </item>
+                <item>
+                  <widget class="QScrollBar" name="scroll">
+                    <property name="orientation">
+                      <enum>Qt::Orientation::Horizontal</enum>
+                    </property>
+                  </widget>
+                </item>
+                <item>
+                  <widget class="QLabel" name="summary">
+                    <property name="text">
+                      <string>TX: 0   RX: 0   ERR: 0   PLL lock: 0   sync: 0   ACK: 0   retry: 0   FAIL: 0   phase step: 0   collision: 0   echo: 0   nodes: -</string>
+                    </property>
+                    <property name="wordWrap">
+                      <bool>true</bool>
+                    </property>
+                  </widget>
+                </item>
+              </layout>
+            </widget>
+          </item>
+        </layout>
+      </widget>
+    </widget>
+    <widget class="QDockWidget" name="dock_log">
+      <property name="windowTitle">
+        <string>Log</string>
+      </property>
+      <attribute name="dockWidgetArea">
+        <number>2</number>
+      </attribute>
+      <widget class="QWidget" name="dock_log_contents">
+        <layout class="QVBoxLayout" name="dock_log_layout">
+          <property name="leftMargin">
+            <number>0</number>
+          </property>
+          <property name="topMargin">
+            <number>0</number>
+          </property>
+          <property name="rightMargin">
+            <number>0</number>
+          </property>
+          <property name="bottomMargin">
+            <number>0</number>
+          </property>
+          <item>
+            <widget class="QWidget" name="logview">
+              <property name="pyClass" stdset="0">
+                <string>modemgui.ui.log_view.LogView</string>
+              </property>
+              <layout class="QVBoxLayout" name="vboxlayout_9">
+                <item>
+                  <widget class="QPlainTextEdit" name="text">
+                    <property name="readOnly">
+                      <bool>true</bool>
+                    </property>
+                  </widget>
+                </item>
+              </layout>
+            </widget>
+          </item>
+        </layout>
+      </widget>
+    </widget>
+    <widget class="QDockWidget" name="dock_bat">
+      <property name="windowTitle">
+        <string>BAT</string>
+      </property>
+      <attribute name="dockWidgetArea">
+        <number>2</number>
+      </attribute>
+      <widget class="QWidget" name="dock_bat_contents">
+        <layout class="QVBoxLayout" name="dock_bat_layout">
+          <property name="leftMargin">
+            <number>0</number>
+          </property>
+          <property name="topMargin">
+            <number>0</number>
+          </property>
+          <property name="rightMargin">
+            <number>0</number>
+          </property>
+          <property name="bottomMargin">
+            <number>0</number>
+          </property>
+          <item>
+            <widget class="QWidget" name="bat">
+              <property name="pyClass" stdset="0">
+                <string>modemgui.ui.probe_view.ProbePanel</string>
+              </property>
+              <layout class="QVBoxLayout" name="vboxlayout_10">
+                <item>
+                  <widget class="QScrollArea" name="qscrollarea">
+                    <property name="widgetResizable">
+                      <bool>true</bool>
+                    </property>
+                    <widget class="QWidget" name="qwidget_2">
+                      <layout class="QVBoxLayout" name="vboxlayout_11" stretch="0,0,0,1">
+                        <item>
+                          <widget class="QLabel" name="legend">
+                            <property name="text">
+                              <string>&lt;span style="color:rgb(240, 196, 25)"&gt;&amp;#9632;&lt;/span&gt; pilot&amp;nbsp;&amp;nbsp;&lt;span style="color:rgb(201, 206, 214)"&gt;&amp;#9632;&lt;/span&gt; off&amp;nbsp;&amp;nbsp;&lt;span style="color:rgb(109, 168, 224)"&gt;&amp;#9632;&lt;/span&gt; BPSK&amp;nbsp;&amp;nbsp;&lt;span style="color:rgb(47, 127, 208)"&gt;&amp;#9632;&lt;/span&gt; QPSK&amp;nbsp;&amp;nbsp;&lt;span style="color:rgb(22, 160, 160)"&gt;&amp;#9632;&lt;/span&gt; 8-PSK&amp;nbsp;&amp;nbsp;&lt;span style="color:rgb(31, 157, 85)"&gt;&amp;#9632;&lt;/span&gt; 16-QAM&amp;nbsp;&amp;nbsp;&lt;span style="color:rgb(142, 68, 173)"&gt;&amp;#9632;&lt;/span&gt; 64-QAM</string>
+                            </property>
+                          </widget>
+                        </item>
+                        <item>
+                          <widget class="QLabel" name="hint">
+                            <property name="text">
+                              <string>No probe yet.  The charts fill in as the BAT exchange proceeds: first what this end measured, then what the peer measured of us.</string>
+                            </property>
+                            <property name="wordWrap">
+                              <bool>true</bool>
+                            </property>
+                          </widget>
+                        </item>
+                        <item>
+                          <layout class="QVBoxLayout" name="vboxlayout_12">
+                            <property name="leftMargin">
+                              <number>0</number>
+                            </property>
+                            <property name="topMargin">
+                              <number>0</number>
+                            </property>
+                            <property name="rightMargin">
+                              <number>0</number>
+                            </property>
+                            <property name="bottomMargin">
+                              <number>0</number>
+                            </property>
+                          </layout>
+                        </item>
+                        <item>
+                          <spacer name="spacer_2">
+                            <property name="orientation">
+                              <enum>Qt::Orientation::Vertical</enum>
+                            </property>
+                            <property name="sizeHint">
+                              <size>
+                                <width>20</width>
+                                <height>40</height>
+                              </size>
+                            </property>
+                          </spacer>
+                        </item>
+                      </layout>
+                    </widget>
+                  </widget>
+                </item>
+              </layout>
+            </widget>
+          </item>
+        </layout>
+      </widget>
+    </widget>
+    <widget class="QDockWidget" name="dock_spectrograph">
+      <property name="windowTitle">
+        <string>Spectrograph</string>
+      </property>
+      <attribute name="dockWidgetArea">
+        <number>2</number>
+      </attribute>
+      <widget class="QWidget" name="dock_spectrograph_contents">
+        <layout class="QVBoxLayout" name="dock_spectrograph_layout">
+          <property name="leftMargin">
+            <number>0</number>
+          </property>
+          <property name="topMargin">
+            <number>0</number>
+          </property>
+          <property name="rightMargin">
+            <number>0</number>
+          </property>
+          <property name="bottomMargin">
+            <number>0</number>
+          </property>
+          <item>
+            <widget class="QWidget" name="spectro">
+              <property name="pyClass" stdset="0">
+                <string>modemgui.ui.spectro_view.SpectroView</string>
+              </property>
+              <layout class="QVBoxLayout" name="vboxlayout_13" stretch="0,1">
+                <item>
+                  <layout class="QGridLayout" name="gridlayout_2">
+                    <property name="leftMargin">
+                      <number>0</number>
+                    </property>
+                    <property name="topMargin">
+                      <number>0</number>
+                    </property>
+                    <property name="rightMargin">
+                      <number>0</number>
+                    </property>
+                    <property name="bottomMargin">
+                      <number>0</number>
+                    </property>
+                    <item row="0" column="0">
+                      <widget class="QLabel" name="qlabel_18">
+                        <property name="text">
+                          <string>floor dB</string>
+                        </property>
+                      </widget>
+                    </item>
+                    <item row="0" column="1">
+                      <widget class="QDoubleSpinBox" name="floor">
+                        <property name="decimals">
+                          <number>2</number>
+                        </property>
+                        <property name="minimum">
+                          <double>-200.0</double>
+                        </property>
+                        <property name="maximum">
+                          <double>0.0</double>
+                        </property>
+                        <property name="singleStep">
+                          <double>1.0</double>
+                        </property>
+                        <property name="value">
+                          <double>-110.0</double>
+                        </property>
+                      </widget>
+                    </item>
+                    <item row="0" column="2">
+                      <widget class="QLabel" name="qlabel_19">
+                        <property name="text">
+                          <string>ceil dB</string>
+                        </property>
+                      </widget>
+                    </item>
+                    <item row="0" column="3">
+                      <widget class="QDoubleSpinBox" name="ceil">
+                        <property name="decimals">
+                          <number>2</number>
+                        </property>
+                        <property name="minimum">
+                          <double>-100.0</double>
+                        </property>
+                        <property name="maximum">
+                          <double>20.0</double>
+                        </property>
+                        <property name="singleStep">
+                          <double>1.0</double>
+                        </property>
+                        <property name="value">
+                          <double>-20.0</double>
+                        </property>
+                      </widget>
+                    </item>
+                    <item row="1" column="0">
+                      <widget class="QLabel" name="qlabel_20">
+                        <property name="text">
+                          <string>max Hz</string>
+                        </property>
+                      </widget>
+                    </item>
+                    <item row="1" column="1">
+                      <widget class="QSpinBox" name="maxhz">
+                        <property name="minimum">
+                          <number>500</number>
+                        </property>
+                        <property name="maximum">
+                          <number>24000</number>
+                        </property>
+                        <property name="value">
+                          <number>6000</number>
+                        </property>
+                      </widget>
+                    </item>
+                    <item row="1" column="2" colspan="2">
+                      <widget class="QCheckBox" name="overlay">
+                        <property name="toolTip">
+                          <string>Draw node TX/RX/ERR/PLL-lock/ACK events over the spectrogram</string>
+                        </property>
+                        <property name="text">
+                          <string>Event overlay</string>
+                        </property>
+                        <property name="checkable">
+                          <bool>true</bool>
+                        </property>
+                      </widget>
+                    </item>
+                  </layout>
+                </item>
+                <item>
+                  <widget class="PlotWidget" name="plot_2" />
+                </item>
+              </layout>
+            </widget>
+          </item>
+        </layout>
+      </widget>
+    </widget>
+    <action name="action_open_settings">
+      <property name="text">
+        <string>&amp;Open Settings...</string>
+      </property>
+      <property name="toolTip">
+        <string>Open Settings</string>
+      </property>
+      <property name="shortcut">
+        <string>Ctrl+O</string>
+      </property>
+    </action>
+    <action name="action_save_settings">
+      <property name="text">
+        <string>&amp;Save Settings...</string>
+      </property>
+      <property name="toolTip">
+        <string>Save Settings</string>
+      </property>
+      <property name="shortcut">
+        <string>Ctrl+S</string>
+      </property>
+    </action>
+    <action name="action_exit">
+      <property name="text">
+        <string>E&amp;xit</string>
+      </property>
+      <property name="shortcut">
+        <string>Ctrl+Q</string>
+      </property>
+    </action>
+    <action name="action_copy_status">
+      <property name="text">
+        <string>&amp;Copy status</string>
+      </property>
+      <property name="shortcut">
+        <string>Ctrl+C</string>
+      </property>
+    </action>
+    <action name="action_send_id_now">
+      <property name="text">
+        <string>Send &amp;ID now</string>
+      </property>
+      <property name="shortcut">
+        <string>Ctrl+I</string>
+      </property>
+    </action>
+    <action name="action_output_device">
+      <property name="text">
+        <string>Output Device...</string>
+      </property>
+      <property name="toolTip">
+        <string>Output Device</string>
+      </property>
+    </action>
+    <action name="action_modem">
+      <property name="text">
+        <string>Modem...</string>
+      </property>
+      <property name="toolTip">
+        <string>Modem</string>
+      </property>
+    </action>
+    <action name="action_css">
+      <property name="text">
+        <string>CSS...</string>
+      </property>
+      <property name="toolTip">
+        <string>CSS</string>
+      </property>
+    </action>
+    <action name="action_ofdm">
+      <property name="text">
+        <string>OFDM...</string>
+      </property>
+      <property name="toolTip">
+        <string>OFDM</string>
+      </property>
+    </action>
+    <action name="action_mesh">
+      <property name="text">
+        <string>Mesh...</string>
+      </property>
+      <property name="toolTip">
+        <string>Mesh</string>
+      </property>
+    </action>
+    <action name="action_hub_spoke">
+      <property name="text">
+        <string>Hub &amp;&amp; Spoke...</string>
+      </property>
+      <property name="toolTip">
+        <string>Hub &amp; Spoke</string>
+      </property>
+    </action>
+    <action name="action_broadcast">
+      <property name="text">
+        <string>Broadcast...</string>
+      </property>
+      <property name="toolTip">
+        <string>Broadcast</string>
+      </property>
+    </action>
+    <action name="action_scheduled_carriers">
+      <property name="text">
+        <string>Scheduled Carriers...</string>
+      </property>
+      <property name="toolTip">
+        <string>Scheduled Carriers</string>
+      </property>
+    </action>
+    <action name="action_ident">
+      <property name="text">
+        <string>Ident...</string>
+      </property>
+      <property name="toolTip">
+        <string>Ident</string>
+      </property>
+    </action>
+    <action name="action_serial_port">
+      <property name="text">
+        <string>Serial Port...</string>
+      </property>
+      <property name="toolTip">
+        <string>Serial Port</string>
+      </property>
+    </action>
+    <action name="action_remote_control">
+      <property name="text">
+        <string>Remote Control...</string>
+      </property>
+      <property name="toolTip">
+        <string>Remote Control</string>
+      </property>
+    </action>
+    <action name="action_debug_logging">
+      <property name="text">
+        <string>Debug &amp;&amp; Logging...</string>
+      </property>
+      <property name="toolTip">
+        <string>Debug &amp; Logging</string>
+      </property>
+    </action>
+    <action name="action_i_o">
+      <property name="checkable">
+        <bool>true</bool>
+      </property>
+      <property name="text">
+        <string>I/O</string>
+      </property>
+    </action>
+    <action name="action_event_overlay_on_spectrograph">
+      <property name="checkable">
+        <bool>true</bool>
+      </property>
+      <property name="text">
+        <string>Event &amp;overlay on spectrograph</string>
+      </property>
+    </action>
+    <action name="action_clear_events">
+      <property name="text">
+        <string>&amp;Clear events</string>
+      </property>
+    </action>
+    <action name="action_spectrograph">
+      <property name="checkable">
+        <bool>true</bool>
+      </property>
+      <property name="text">
+        <string>Spectrograph</string>
+      </property>
+    </action>
+    <action name="action_event_log">
+      <property name="checkable">
+        <bool>true</bool>
+      </property>
+      <property name="text">
+        <string>Event Log</string>
+      </property>
+    </action>
+    <action name="action_bat">
+      <property name="checkable">
+        <bool>true</bool>
+      </property>
+      <property name="text">
+        <string>BAT</string>
+      </property>
+    </action>
+    <action name="action_log">
+      <property name="checkable">
+        <bool>true</bool>
+      </property>
+      <property name="text">
+        <string>Log</string>
+      </property>
+    </action>
+    <action name="action_default_stacked_tabs">
+      <property name="text">
+        <string>&amp;Default (stacked + tabs)</string>
+      </property>
+    </action>
+    <action name="action_all_tabbed">
+      <property name="text">
+        <string>&amp;All tabbed</string>
+      </property>
+    </action>
+    <action name="action_stacked_vertically">
+      <property name="text">
+        <string>Stacked &amp;vertically</string>
+      </property>
+    </action>
+    <action name="action_side_by_side">
+      <property name="text">
+        <string>Side by &amp;side</string>
+      </property>
+    </action>
+    <action name="action_grid_2_columns">
+      <property name="text">
+        <string>&amp;Grid (2 columns)</string>
+      </property>
+    </action>
+    <action name="action_reset_layout">
+      <property name="text">
+        <string>&amp;Reset layout</string>
+      </property>
+    </action>
+    <action name="inspect_action">
+      <property name="checkable">
+        <bool>true</bool>
+      </property>
+      <property name="text">
+        <string>&amp;Inspect UI names</string>
+      </property>
+      <property name="shortcut">
+        <string>Ctrl+Shift+I</string>
+      </property>
+    </action>
+    <action name="help_action">
+      <property name="checkable">
+        <bool>true</bool>
+      </property>
+      <property name="text">
+        <string>Setting &amp;help (click a setting)</string>
+      </property>
+      <property name="shortcut">
+        <string>Ctrl+Shift+H</string>
+      </property>
+    </action>
+    <action name="action_c_library_inventory">
+      <property name="text">
+        <string>&amp;C library inventory</string>
+      </property>
+    </action>
+    <action name="action_open_capture_folder">
+      <property name="text">
+        <string>Open &amp;capture folder</string>
+      </property>
+    </action>
+    <action name="action_save_diagnostic_bundle">
+      <property name="text">
+        <string>Save &amp;diagnostic bundle...</string>
+      </property>
+      <property name="toolTip">
+        <string>Save diagnostic bundle</string>
+      </property>
+    </action>
+    <action name="action_about_ne0k_modem">
+      <property name="text">
+        <string>&amp;About NE0K Modem</string>
+      </property>
+    </action>
+    <action name="serial_action">
+      <property name="checkable">
+        <bool>true</bool>
+      </property>
+      <property name="text">
+        <string>Open virtual serial port</string>
+      </property>
+      <property name="shortcut">
+        <string>Ctrl+P</string>
+      </property>
+    </action>
+  </widget>
+  <customwidgets>
+    <customwidget>
+      <class>PlotWidget</class>
+      <extends>QGraphicsView</extends>
+      <header>pyqtgraph.widgets.PlotWidget</header>
+    </customwidget>
+  </customwidgets>
+  <resources />
+  <connections />
+</ui>
