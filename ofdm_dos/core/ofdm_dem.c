@@ -42,6 +42,14 @@
 #define DEM_KNOWN_EPS  1e-12
 #define DEM_REF_EPS    1e-20
 
+/* Constellation tables init accepts: BPSK, QPSK, 8PSK, 16QAM, 64QAM.  The four
+ * per-table index arrays (tb/tn/toff/tboff) are carved as one block of
+ * 4 * DEM_MAX_TABS ints, so the bound check, the workspace size and the carve
+ * must all use this one constant.  The Linux core once raised the check to 5
+ * for 8PSK with the block still 4 * 4: table 4 overwrote table 0's entries and
+ * ran off the block (wrong BPSK/64QAM bytes, a heap overrun). */
+#define DEM_MAX_TABS   5
+
 struct ofdm_dem {
     int n_fft, cp_len, bin_lo, n_occupied, sym;
     int n_pilots, n_data_carriers, data_syms, sync_period, payload_bytes;
@@ -109,7 +117,7 @@ size_t ofdm_dem_workspace(int n_fft, int cp_len, int n_occupied,
          + al8((size_t)n_occupied      * sizeof(unsigned char)) /* mask */
          + al8((size_t)n_data_carriers * sizeof(int))        /* bpb    */
          + al8((size_t)(n_pilots > 0 ? n_pilots : 1) * sizeof(int))
-         + al8((size_t)4 * 4 * sizeof(int))                  /* tb/tn/toff/tboff */
+         + al8((size_t)4 * DEM_MAX_TABS * sizeof(int))       /* tb/tn/toff/tboff */
          + al8((size_t)n_pts_total     * sizeof(ofdm_cpx))   /* pts    */
          + al8((size_t)n_bits_total    * sizeof(unsigned char))
          + al8((size_t)payload_bytes * 8 * sizeof(unsigned char));
@@ -136,7 +144,7 @@ int ofdm_dem_init(ofdm_dem **dp, void *mem, size_t memlen,
     if (!dp || !mem || !ce_re || !ce_im || !sy_re || !sy_im) return -1;
     if (!bits_per_bin || !tab_b || !tab_n || !pts_re || !pts_im || !tab_bits)
         return -1;
-    if (n_tabs < 1 || n_tabs > 4) return -1;
+    if (n_tabs < 1 || n_tabs > DEM_MAX_TABS) return -1;
     if (bin_lo < 0 || bin_lo + n_occupied > n_fft / 2 + 1) return -1;
     for (t = 0; t < n_tabs; t++) {
         if (tab_b[t] < 1 || tab_n[t] < 1) return -1;
@@ -176,10 +184,10 @@ int ofdm_dem_init(ofdm_dem **dp, void *mem, size_t memlen,
     d->bpb  = (int *)p;       p += al8((size_t)n_data_carriers * sizeof(int));
     d->pilots = (int *)p;     p += al8((size_t)(n_pilots > 0 ? n_pilots : 1)
                                        * sizeof(int));
-    d->tb   = (int *)p;       p += al8((size_t)4 * 4 * sizeof(int));
-    d->tn   = d->tb + 4;
-    d->toff = d->tb + 8;
-    d->tboff= d->tb + 12;
+    d->tb   = (int *)p;       p += al8((size_t)4 * DEM_MAX_TABS * sizeof(int));
+    d->tn   = d->tb + DEM_MAX_TABS;
+    d->toff = d->tb + 2 * DEM_MAX_TABS;
+    d->tboff= d->tb + 3 * DEM_MAX_TABS;
     d->pts  = (ofdm_cpx *)p;  p += al8((size_t)n_pts_total * sizeof(ofdm_cpx));
     d->tbits= p;              p += al8((size_t)n_bits_total * sizeof(unsigned char));
     d->bits = p;

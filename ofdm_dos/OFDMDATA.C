@@ -441,8 +441,8 @@ static void run_rx(int tag)
     size_t need;
     int pilot_offsets[16], n_pilots = 0;
     double ce_re[64], ce_im[64];
-    int widths[4], nw;
-    int tab_b[4], tab_n[4];
+    int widths[5], nw;
+    int tab_b[5], tab_n[5];
     double pts_re[64], pts_im[64];
     unsigned char tab_bits[256];
     int n_pts_total = 0, n_bits_total = 0;
@@ -499,7 +499,7 @@ static void run_rx(int tag)
             for (i = 0; i < c.n_occupied; i += c.pilot_spacing) pilot_offsets[n_pilots++] = i;
             ofdm_known_bpsk(ce_re, c.n_occupied, OFDM_SEED_CE, OFDM_REF_SYM_BOOST / sqrt(2.0));
             for (i = 0; i < c.n_occupied; i++) ce_im[i] = 0.0;
-            nw = ofdm_bat_widths(bits_per_bin, n_data, widths, 4);
+            nw = ofdm_bat_widths(bits_per_bin, n_data, widths, 5);
             rc = ofdm_mod_tables_flat(widths, nw, tab_b, tab_n, pts_re, pts_im,
                                       tab_bits, 64, 256, &n_pts_total, &n_bits_total);
             if (rc != 0) { report("OFDMDATA RX: tables_flat failed rc=%d", rc); goto fail; }
