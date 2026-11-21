@@ -92,7 +92,7 @@ One tone at a time across the band (for example on the OFDM carrier grid, every 
 
 **One comb, driven by the UI parameters (no fixed modes).** V.34 is a guideline only: the audio and radio paths will add complications that a phone line does not have.
 
-The code is in `ne0k-gui/modemgui/engine/lineprobe.py` and the tests are in `tests/test_lineprobe.py`.
+The code is in `ne0k-pyqt6-gui/modemgui/engine/lineprobe.py` and the tests are in `tests/test_lineprobe.py`.
 
 - **Inputs:**
   - `freq_lo` and `freq_hi`, from the OFDM band. The band may be very narrow or up to 20 kHz wide.
@@ -312,7 +312,7 @@ matched-filter long-symbol decoder (burst path), not the streaming PLL.
 ### Live long-symbol receive (builds 123 m6600 / 124 mac)
 
 Long-symbol bursts (0.5 s here) are no longer recorded whole and decoded after they end.
-`ne0k-gui/modemgui/engine/css_longrx.py` runs `decode_longsym_mf` live: the clock is tracked while the
+`ne0k-pyqt6-gui/modemgui/engine/css_longrx.py` runs `decode_longsym_mf` live: the clock is tracked while the
 audio arrives, with the C chirp tracker beside it. See the README section "CSS receive for long symbols".
 
 Same link, 0.5 s symbols, chunk size 1:

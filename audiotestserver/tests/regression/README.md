@@ -2,6 +2,7 @@
 > decoder safety net; `css_enc_regress.py`, `css_dec_regress.py` and
 > `css_sm_regress.py` guard the CSS C port (see below);
 > `ofdm_acq_regress.py` guards the OFDM acquisition C port;
+> `ofdm_rl_regress.py` guards the RobustLink walk C port (`ofdm_rl`);
 > `ofdmhs_collide_regress.py`, `mesh_fallback_regress.py`,
 > `capture_survival_regress.py` and `node_boot_smoke.py` cover the MAC timeline,
 > mesh fallback, capture survival and node startup respectively.
@@ -143,6 +144,28 @@ byte-identical stdout on every backend:
 python tests/OFDM/ofdm_handshake.py simtest
 OFDM_ACQ_BACKEND=c python tests/OFDM/ofdm_handshake.py simtest
 ```
+
+# RobustLink walk backend suite (`ofdm_rl_regress.py`)
+
+`tests/OFDM/c/ofdm_rl.c` is the RobustLink frame walk after acquisition:
+MRC, re-sync, every keyword option (`track` resync/dd/clock, `mrc`
+white/noise, `fec` rs/cc with its re-estimation passes) and Reed-Solomon.
+`OFDM_ACQ_BACKEND=c` routes `RobustLink._walk_bits` and `_q_coherence` to it
+(banner `RL_BACKEND=c …`). The suite decodes synthetic captures (echo, clock
+offset, a noise hump at 1.5-2.5 kHz) both ways under every option and grades
+decisions: same frames decode, byte-identical payloads, same `frame_start`,
+EVM within 0.5 pt (1.0 for float32), same number of re-estimation passes;
+plus edge cases and the transmit bit layout (`ofdm_rl_frame_bits`) bit-exact.
+
+```
+make -C tests/OFDM/c both
+python tests/regression/ofdm_rl_regress.py         # both C precisions
+python tests/regression/ofdm_rl_regress.py --lib 32 -v
+```
+
+The coded walk sizes its workspace for `OFDM_RL_MAX_PAYLOAD` bytes (default
+64): a header announcing more is rejected (`OFDM_RL_EBIG`) where the numpy
+walk accepts up to 4096.
 
 # CSS decoder regression suite
 

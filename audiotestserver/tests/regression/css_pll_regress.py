@@ -99,7 +99,7 @@ def _cases():
     add("pll_025_gain_step",  dict(symbol_dur=0.25, chunk_size=2), dict(snr_db=16, gain_step=0.2, seed=13))
     # mesh conference (2026-11-08): G.711 leg, onset half a symbol off the read
     # grid (parity of the pre-sync full-period search + onset guard; synthetic
-    # chirps decode either way, the captured blind-spot frame is in ne0k-gui
+    # chirps decode either way, the captured blind-spot frame is in ne0k-pyqt6-gui
     # tests/test_css_stream.py), and a jitter-buffer insert / drop mid-frame
     # (phase-step recovery, settled and in acquisition: 4/5 frames without it)
     mesh = dict(symbol_dur=0.15, f_min=400, f_max=3500, chunk_size=8, amplitude=0.6)

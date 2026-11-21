@@ -1183,8 +1183,16 @@ class ChannelProbe:
         if len(seg) < len(ref) + 8:
             return approx
         # normalised cross-correlation, so a loud echo cannot win on energy alone
-        c = np.correlate(seg, np.asarray(ref, dtype=np.float64), mode="valid")
-        e = np.sqrt(np.convolve(seg ** 2, np.ones(len(ref)), mode="valid")) + 1e-12
+        # By FFT + running energy, as ofdm_probe.c align_meas (direct form is
+        # 2*SYM x SYM MACs): xn = next pow2 >= 3*SYM, first W lags.
+        ref = np.asarray(ref, dtype=np.float64)
+        W = len(seg) - len(ref) + 1
+        xn = 4
+        while xn < max(3 * SYM, len(seg)):
+            xn <<= 1
+        c = np.fft.irfft(np.fft.rfft(seg, xn) * np.conj(np.fft.rfft(ref, xn)), xn)[:W]
+        e2 = np.concatenate(([0.0], np.cumsum(seg ** 2)))
+        e = np.sqrt(np.maximum(e2[len(ref):len(ref) + W] - e2[:W], 0.0)) + 1e-12
         k = int(np.argmax(np.abs(c) / e))
         # The reference from _ofdm_td is UNTAPERED, while the transmitted symbol
         # comes from _ofdm_td_windowed, which prepends `taper_samples` for the
@@ -1323,12 +1331,19 @@ class ChannelProbe:
                     'noise_floor': round(floor, 3)}
 
         # -- 2. fine align: maximise coherent energy within +-CP --
+        # Folded, as ofdm_probe.c coh_energy: H is linear in the samples, so
+        # mean_j H_j = H(mean_j window_j) -- one FFT per offset, not nsyms.
         fine = np.arange(max(0, best - CP), best + CP, 4, dtype=int)
         energy = []
         for s in fine:
-            H = self._probe_H(rx, int(s), _COH_SCAN_SYMS)
-            energy.append(0.0 if H is None
-                          else float(np.sum(np.abs(H.mean(axis=0)) ** 2)))
+            s = int(s)
+            if s + (_COH_SCAN_SYMS - 1) * SYM + CP + N > len(rx):
+                energy.append(0.0)
+                continue
+            idx = s + CP + np.arange(_COH_SCAN_SYMS)[:, None] * SYM + np.arange(N)[None, :]
+            fd = np.fft.rfft(rx[idx].sum(axis=0), n=N) / math.sqrt(N)
+            Hm = fd[self.bin_lo:self.bin_lo + self.n_occupied] / self.probe_known / _COH_SCAN_SYMS
+            energy.append(float(np.sum(np.abs(Hm) ** 2)))
         best = int(fine[int(np.argmax(energy))])
 
         # -- 3. collect every probe symbol on the grid through `best` --
@@ -2000,8 +2015,20 @@ class AdaptiveDemodulator:
         if hi <= lo:
             return d, 1.0
         seg = samples[lo: hi + len(ref)].astype(np.float64)
-        num = np.correlate(seg, ref, mode="valid")
-        eng = np.sqrt(np.convolve(seg ** 2, np.ones(len(ref)), mode="valid"))
+        # Correlation by FFT, the same form ofdm_sync_refine uses (direct
+        # correlation is (2*cp_len+1)*SYM MACs, n_fft^2, 85% of a C decode at
+        # n_fft 1024): xn = next pow2 >= 2*cp_len + SYM, conj(FFT(ref)) times
+        # FFT(seg), first W lags of the inverse.  Energy = running window sum.
+        # The C keeps the direct loop for small windows (W*SYM <= 8*xn*log2 xn,
+        # e.g. n_fft 32); both forms agree to rounding, so this stays FFT.
+        W = len(seg) - len(ref) + 1
+        xn = 4
+        while xn < 2 * self.cp_len + len(ref):
+            xn <<= 1
+        num = np.fft.irfft(np.fft.rfft(seg, xn) * np.conj(np.fft.rfft(ref, xn)),
+                           xn)[:W]
+        e2 = np.concatenate(([0.0], np.cumsum(seg ** 2)))
+        eng = np.sqrt(np.maximum(e2[len(ref):len(ref) + W] - e2[:W], 0.0))
         ncc = np.abs(num) / (eng + 1e-12)
         if not len(ncc):
             return d, 1.0
@@ -2328,6 +2355,116 @@ _RL_N_LEAD    = 22        # plain lead-in symbols (~0.6s) absorbing speaker
 _RL_GATE      = 0.60      # acquisition gate (that same ramped preamble scored
                           # 0.688 -- 0.70 rejected a recoverable frame)
 _RL_CLUSTERS  = 3         # distinct hit clusters to attempt (earliest first)
+# acq="wide" (low-SNR one-way use): score EVERY occupied carrier instead of the
+# 40 strongest.  The per-carrier metric under noise alone is Beta(1, N_PRE-1),
+# mean 1/8, std ~0.11, so averaged over a 4096-grid band (734 carriers) noise
+# sits at 0.125 +- 0.004 while a -10 dB in-band signal scores ~0.20.  The
+# strong-carrier gate above needs ~+3 dB PER CARRIER and threw away frames the
+# MRC payload could still carry (17 ft laptop test 2026-11-21).
+_RL_GATE_WIDE = 0.18
+_RL_CLUSTERS_WIDE = 6     # clusters tried, strongest first (see _decode_wide)
+# track="dd": decision-directed H update after every payload symbol.  EMA
+# weight of the per-symbol estimate; sim 4096/cp0.375, -12 ppm: 0.1-0.25 all
+# held 0 BER to -10 dB in-band at G=4 where resync-only was at 11%.  An explicit
+# phase-slope (clock drift) loop was tried and dropped: from one symbol the
+# slope estimate is far too noisy below 0 dB per carrier and ran away.
+_RL_DD_ALPHA  = 0.15
+# fec="cc": rate-1/2 K=7 convolutional code (the 133/171 octal pair) inside the
+# RS, Viterbi-decoded on the MRC soft values.  At equal net rate (G doubled)
+# it buys roughly what hard RS cannot: the 17 ft quiet-level G8 capture
+# (2026-11-21) failed RS at 2.1% raw BER, an Eb/N0 of ~3 dB where soft
+# Viterbi is already near 1e-4.  Coded bits go through a block interleaver of
+# _RL_CC_DEPTH symbols: bit j of a block -> symbol j % D, group j // D, so a
+# symbol lost to an impulse leaves its errors D coded bits apart.
+_RL_CC_POLYS  = (0o133, 0o171)
+_RL_CC_K      = 7
+_RL_CC_DEPTH  = 8
+_RL_CC_HDR_AT = 2 * (16 + 32)  # coded bits before the early length decode
+# When RS rejects the first Viterbi pass, re-encode its output and re-track H
+# with those signs, smoothed from BOTH sides of each symbol (forward + backward
+# EMA, the symbol itself excluded), then decode again.  On the 17 ft -6 dB
+# captures the causal dd walk's own wrong decisions knocked H off mid-frame
+# (EVM 45% -> 70-90%, errors in bursts the code can't fix) while tracking on
+# the true bits held a flat ~43%.
+_RL_CC_ITERS  = 3
+# mrc="noise" combines with conj(H)/sigma2_k, not conj(H): the room's noise is far
+# from white (17 ft captures: 400-800 and 1500-2500 Hz sat 10-15 dB above
+# 4-9 kHz), and the white-noise MRC let those carriers swamp the clean ones --
+# ~12 dB of combined SNR lost on the -6 dB take.  sigma2 starts from the
+# preamble residuals, follows the decided symbols (EMA _RL_NW_BETA), and is
+# re-measured from every symbol on a re-estimation pass; it is smoothed over
+# _RL_NW_SMOOTH neighbouring carriers.  Same captures, white -> noise MRC:
+# uncoded G16 (99 b/s) 45% -> 0% raw BER at -12 dB below the quiet level.
+_RL_NW_BETA   = 0.05
+_RL_NW_SMOOTH = 9
+
+
+# track="clock": the acoustic link's only fast impairment is the sample-clock
+# offset.  On every 17 ft capture (2026-11-21) per-symbol timing, found by a
+# coherent search over all carriers with the true bits, sat on a straight
+# -12 ppm line to within the 0.25-sample search grid, and the common phase
+# ramp was that same drift at mid-band: no jitter, no echo past the CP
+# (-26..-35 dB).  The dd EMA follows the ramp with a lag, which set the
+# ~30% EVM floor (genie: 13% -> 4% once per-symbol timing is removed).  So
+# model it: H_i = H0 * exp(j*theta_k*tau_i), theta_k = 2*pi*(bin_lo+k)/N, with
+# tau tracked by a 2nd-order loop on a per-symbol coherent search over
+# _RL_CLK_GRID (robust where the dropped per-symbol angle-slope fit was not)
+# and H0 refined in the drift-free frame by a slow EMA.
+_RL_CLK_GRID  = np.arange(-3.0, 3.0001, 0.1)    # samples
+_RL_CLK_KP    = 0.4
+_RL_CLK_KI    = 0.04
+_RL_CLK_ALPHA = 0.05
+
+
+class _RLClock:
+    """Sample-clock tracker for RobustLink track="clock" (see _RL_CLK_GRID).
+    tau = 0 at the last preamble symbol; every walked symbol, payload or
+    re-sync, advances it by rho."""
+
+    def __init__(self, Hb: np.ndarray, q: np.ndarray, theta: np.ndarray,
+                 sig2: np.ndarray) -> None:
+        self.theta = theta
+        self.E = np.exp(-1j * np.outer(_RL_CLK_GRID, theta))
+        Hq = Hb * q[:, None]
+        Hm = Hq.mean(axis=0)
+        n = len(q)
+        taus = np.array([self.delta(Hm, Hq[j], sig2) for j in range(n)])
+        self.rho = float(np.polyfit(np.arange(n), taus, 1)[0])
+        t = (np.arange(n) - (n - 1)) * self.rho
+        self.H0 = np.mean(Hq * np.exp(-1j * np.outer(t, theta)), axis=0)
+        self.tau = 0.0
+
+    def delta(self, Href, Z, sig2) -> float:
+        """Timing offset (samples) of observation Z relative to Href."""
+        m = np.abs(self.E @ (np.conj(Href) * Z / sig2))
+        j = int(np.argmax(m))
+        step = _RL_CLK_GRID[1] - _RL_CLK_GRID[0]
+        off = 0.0
+        if 0 < j < len(m) - 1:
+            den = m[j - 1] - 2.0 * m[j] + m[j + 1]
+            if den < 0:
+                off = 0.5 * (m[j - 1] - m[j + 1]) / den
+        return float(_RL_CLK_GRID[j] + off * step)
+
+    def rot(self, tau) -> np.ndarray:
+        return np.exp(1j * self.theta * tau)
+
+    def predict(self) -> np.ndarray:
+        self.tau += self.rho
+        return self.H0 * self.rot(self.tau)
+
+    def update(self, Z, sig2) -> None:
+        e = self.delta(self.H0 * self.rot(self.tau), Z, sig2)
+        self.tau += _RL_CLK_KP * e
+        self.rho += _RL_CLK_KI * e
+        self.H0 = ((1.0 - _RL_CLK_ALPHA) * self.H0
+                   + _RL_CLK_ALPHA * Z * self.rot(-self.tau))
+
+
+def _fsmooth(v: np.ndarray, width: int) -> np.ndarray:
+    """Moving average across carriers, edge-normalised."""
+    k = np.ones(width)
+    return np.convolve(v, k, 'same') / np.convolve(np.ones(len(v)), k, 'same')
 
 # BAT values {0,1,2,4,6} <-> 3-bit codes, for compact back-channel transport.
 _BAT_LEVELS = {0: 0, 1: 1, 2: 2, 4: 3, 6: 4}
@@ -2403,6 +2540,69 @@ def _rl_groups(n_occupied: int, G: int) -> list:
     return [np.arange(g, n_occupied, G) for g in range(G)]
 
 
+def _cc_tables():
+    """Output bits for every 7-bit register value sr = (newest bit << 0)."""
+    sr = np.arange(1 << _RL_CC_K)
+    par = lambda v: np.array([bin(int(x)).count("1") & 1 for x in v], np.uint8)
+    return par(sr & _RL_CC_POLYS[0]), par(sr & _RL_CC_POLYS[1])
+
+
+_CC_OUT0, _CC_OUT1 = _cc_tables()
+
+
+def _cc_encode(bits: np.ndarray) -> np.ndarray:
+    """Rate-1/2 K=7 encode, zero-tailed: 2*(len(bits)+K-1) coded bits."""
+    m = (1 << _RL_CC_K) - 1
+    sr = 0
+    out = []
+    for b in np.concatenate([np.asarray(bits, np.uint8),
+                             np.zeros(_RL_CC_K - 1, np.uint8)]):
+        sr = ((sr << 1) | int(b)) & m
+        out += (_CC_OUT0[sr], _CC_OUT1[sr])
+    return np.array(out, np.uint8)
+
+
+def _viterbi(soft: np.ndarray, terminated: bool = True) -> np.ndarray:
+    """Soft Viterbi for _cc_encode.  soft[k] > 0 means coded bit 0, scaled
+    as a log-likelihood (MRC output * group weight).  Returns the info bits,
+    tail included (the caller trims it)."""
+    ns_n = 1 << (_RL_CC_K - 1)
+    soft = np.asarray(soft, float)
+    n = len(soft) // 2
+    ns = np.arange(ns_n)
+    sr0 = ns                                  # predecessor top bit 0
+    sr1 = ns | ns_n                           # predecessor top bit 1
+    p0, p1 = sr0 >> 1, sr1 >> 1
+    s0a, s0b = 1.0 - 2.0 * _CC_OUT0[sr0], 1.0 - 2.0 * _CC_OUT1[sr0]
+    s1a, s1b = 1.0 - 2.0 * _CC_OUT0[sr1], 1.0 - 2.0 * _CC_OUT1[sr1]
+    pm = np.full(ns_n, -1e18); pm[0] = 0.0
+    dec = np.zeros((n, ns_n), bool)
+    for t in range(n):
+        a, b = soft[2 * t], soft[2 * t + 1]
+        c0 = pm[p0] + a * s0a + b * s0b
+        c1 = pm[p1] + a * s1a + b * s1b
+        dec[t] = c1 > c0
+        pm = np.where(dec[t], c1, c0)
+        pm -= pm.max()
+    st = 0 if terminated else int(np.argmax(pm))
+    out = np.zeros(n, np.uint8)
+    for t in range(n - 1, -1, -1):
+        out[t] = st & 1
+        st = (st >> 1) | (int(dec[t, st]) << (_RL_CC_K - 2))
+    return out
+
+
+def _cc_block_map(n_coded: int, G: int) -> tuple[int, np.ndarray, np.ndarray]:
+    """Block interleave: coded bit k -> (symbol, group).  Pads to whole
+    _RL_CC_DEPTH-symbol blocks; returns (n_sym, sym_idx, grp_idx)."""
+    D = _RL_CC_DEPTH
+    blk = D * G
+    n_blk = max(1, -(-n_coded // blk))
+    k = np.arange(n_blk * blk)
+    j = k % blk
+    return n_blk * D, (k // blk) * D + j % D, j // D
+
+
 class RobustLink:
     """Fixed, negotiation-free OFDM link used to carry the measured BAT back to
     the far end (the in-band back-channel bootstrap).
@@ -2436,7 +2636,50 @@ class RobustLink:
     """
 
     def __init__(self, cfg: dict, ecc_bytes: int = 10,
-                 n_groups: int = 1) -> None:
+                 n_groups: int = 1, *, n_lead: int = _RL_N_LEAD,
+                 acq: str = "strong", track: str = "resync",
+                 fec: str = "rs", mrc: str = "white") -> None:
+        """Keyword options (defaults = the handshake's wire/decoder behaviour --
+        leave them alone there).  c/ofdm_rl.c ports the walk with every option
+        below; OFDM_ACQ_BACKEND=c routes _walk_bits and _q_coherence to it,
+        graded by tests/regression/ofdm_rl_regress.py.
+
+        n_lead  lead-in symbols.  TX only; the decoder never looks at them.
+                22 is ~0.6 s at n_fft 1024 but 2.6 s at 4096.
+        acq     "strong" scores the 40 strongest carriers against _RL_GATE;
+                "wide" scores all of them against _RL_GATE_WIDE, for links
+                whose per-carrier SNR is below 0 dB (see _RL_GATE_WIDE).
+        track   "resync" refreshes H only on the re-sync symbol every
+                _RL_RESYNC symbols (0.5 blend);
+                "dd" also re-estimates H from the decided bits after every
+                payload symbol (EMA, _RL_DD_ALPHA).  A sample-clock offset
+                rotates absolute bin b by 2*pi*b*ppm*SYM/N per symbol -- at
+                4096/cp0.375 and -12 ppm ~0.08 rad/symbol at the top of the
+                band, so a 24-symbol hold drifts ~2 rad before the next
+                re-sync; the EMA follows it with ~0.5 rad lag.  The walk also
+                stops at the frame's own length, so EVM covers only the frame.
+                "clock" models the sample-clock drift explicitly instead
+                (_RLClock: per-symbol timing loop + slow H shape EMA), which
+                removes the EMA's drift lag.
+        fec     "rs" sends header+RS bits uncoded, hard decisions;
+                "cc" wraps them in the rate-1/2 K=7 code (_RL_CC_POLYS),
+                block-interleaved over _RL_CC_DEPTH symbols and soft-Viterbi
+                decoded.  Halves the rate at a given G: run it at 2*G.
+        mrc     "white" combines carriers with conj(H) (equal noise assumed);
+                "noise" with conj(H)/sigma2 per carrier (see _RL_NW_BETA), for
+                rooms whose noise is not flat across the band.
+        """
+        if (acq not in ("strong", "wide") or track not in ("resync", "dd", "clock")
+                or fec not in ("rs", "cc") or mrc not in ("white", "noise")):
+            raise ValueError(f"RobustLink acq={acq!r} track={track!r} "
+                             f"fec={fec!r} mrc={mrc!r}")
+        self.fec    = fec
+        self.mrc    = mrc
+        self.n_lead = int(n_lead)
+        self.acq    = acq
+        self.track  = track
+        self._top_k = cfg['n_occupied'] if acq == "wide" else _COH_CARRIERS
+        self._gate  = _RL_GATE_WIDE if acq == "wide" else _RL_GATE
         self.n_fft         = cfg['n_fft']
         self.cp_len        = cfg['cp_len']
         self.bin_lo        = cfg['bin_lo']
@@ -2486,10 +2729,16 @@ class RobustLink:
         """
         bits, _ = self._bytes_to_bits(payload)
         G = self.n_groups
+        if self.fec == "cc":
+            coded = _cc_encode(bits)
+            n_sym, si, gi = _cc_block_map(len(coded), G)
+            mat = np.zeros((n_sym, G), np.uint8)
+            mat[si[:len(coded)], gi[:len(coded)]] = coded
+            bits = mat.reshape(-1)                        # symbol-major order
         n_sym = -(-len(bits) // G)                        # ceil
         pn = self._sym_pn(n_sym * G)
         T = self.taper_samples
-        occ_list = [self.known.copy() for _ in range(_RL_N_LEAD)]
+        occ_list = [self.known.copy() for _ in range(self.n_lead)]
         occ_list += [self.q[j] * self.known for j in range(_RL_N_PRE)]
         for s in range(n_sym):
             # re-sync cadence counts SYMBOLS (identical to the old bit count
@@ -2506,7 +2755,8 @@ class RobustLink:
                 occ[sl] = (1.0 - 2.0 * b) * pn[k] * self.known[sl]
             occ_list.append(occ)
         sig = _build_ola(occ_list, self.n_fft, self.bin_lo, self.cp_len, T)
-        print(f"RobustLink: {len(payload)}B payload -> {len(bits)} bits"
+        print(f"RobustLink: {len(payload)}B payload -> {len(bits)} "
+              f"{'coded ' if self.fec == 'cc' else ''}bits"
               f"{'' if G == 1 else f' x{G} groups'}, "
               f"{len(sig)/self.sample_rate:.2f}s", flush=True)
         return sig
@@ -2537,6 +2787,10 @@ class RobustLink:
         agree under the q key; a single energetic window among silent ones
         scores 1/N_PRE (an amplitude-normalised mean is trivially coherent in
         that degenerate case -- it false-locked on the zero padding offline)."""
+        if os.environ.get("OFDM_ACQ_BACKEND", "").lower() == "c":
+            import ofdm_acq_c
+            if ofdm_acq_c.rl_available():
+                return ofdm_acq_c.rl_plan(self).q_coherence(rx, start, self._top_k)
         Hb = self._block_H(rx, start)
         if Hb is None:
             return 0.0
@@ -2545,7 +2799,7 @@ class RobustLink:
         den = _RL_N_PRE * np.sum(np.abs(Hb) ** 2, axis=0) + 1e-18
         c_k = num / den
         mag = np.abs(Hb).mean(axis=0)
-        k   = min(_COH_CARRIERS, len(mag))
+        k   = min(self._top_k, len(mag))
         idx = np.argpartition(mag, -k)[-k:]
         return float(np.mean(c_k[idx]))
 
@@ -2574,10 +2828,12 @@ class RobustLink:
         step = math.gcd(SYM, max(8, CP // 4))
         cands, coh = _grid_coherence_scan(
             rx, N, CP, self.bin_lo, self.n_occupied, self.known,
-            _RL_N_PRE, step, q=self.q, top_k=_COH_CARRIERS)
+            _RL_N_PRE, step, q=self.q, top_k=self._top_k)
         if not len(cands):
             return None
-        hit_idx = np.where(coh >= _RL_GATE)[0]
+        hit_idx = np.where(coh >= self._gate)[0]
+        if self.acq == "wide":
+            return self._decode_wide(rx, cands, coh, hit_idx, step, groups)
 
         tried = 0
         pos_i = 0
@@ -2614,8 +2870,73 @@ class RobustLink:
                 pos_i += 1
         return None
 
+    def _decode_wide(self, rx, cands, coh, hit_idx, step, groups):
+        """acq="wide" cluster walk: STRONGEST cluster first, not earliest.
+
+        Earliest-first is safe behind the 0.60 strong-carrier gate, but the
+        wide gate sits near the room's noise maxima: on the 17 ft captures
+        (2026-11-21) silence before the frame scored up to 0.25 (median 0.115)
+        and payload sign collisions up to 0.47 against a true preamble at 0.86,
+        so earliest-first spent all its attempts on noise.  Strongest-first
+        reaches the real preamble first whenever it stands out, and the RS check
+        still rejects a collision that outscores it.
+        """
+        SYM = self.symbol_samples
+        clusters = []                                     # [peak_idx, last_start]
+        for h in hit_idx:
+            h = int(h)
+            if clusters and cands[h] - cands[clusters[-1][1]] < 2 * SYM:
+                if coh[h] > coh[clusters[-1][0]]:
+                    clusters[-1][0] = h
+                clusters[-1][1] = h
+            else:
+                clusters.append([h, h])
+        clusters.sort(key=lambda cl: -coh[cl[0]])
+        for peak, _ in clusters[:_RL_CLUSTERS_WIDE]:
+            best = int(cands[peak])
+            fine = np.arange(max(0, best - step), best + step, 4, dtype=int)
+            fcoh = np.array([self._q_coherence(rx, int(s)) for s in fine])
+            best = int(fine[int(np.argmax(fcoh))])
+            for g in (groups or (self.n_groups,)):
+                self.n_groups = g
+                self._grp = _rl_groups(self.n_occupied, g)
+                out = self._walk_bits(rx, best)
+                if out is not None:
+                    self.last_stats["coherence"] = round(float(fcoh.max()), 3)
+                    self.last_stats["frame_start"] = int(best)
+                    return out
+        return None
+
+    def _theta(self) -> np.ndarray:
+        """Phase per sample of timing shift, per occupied carrier."""
+        return 2.0 * np.pi * (self.bin_lo + np.arange(self.n_occupied)) / self.n_fft
+
+    def _sig2_init(self, Hb: np.ndarray, H: np.ndarray) -> np.ndarray:
+        """Per-carrier noise power: preamble residuals for mrc="noise",
+        all ones (plain conj(H) MRC, bit-exact) for mrc="white"."""
+        if self.mrc != "noise":
+            return np.ones(self.n_occupied)
+        R = Hb * self.q[:, None] - H
+        sig2 = _fsmooth(np.sum(np.abs(R) ** 2, axis=0) / (_RL_N_PRE - 1),
+                        _RL_NW_SMOOTH)
+        return np.maximum(sig2, 1e-3 * np.median(sig2) + 1e-18)
+
+    def _sig2_step(self, sig2: np.ndarray, res2: np.ndarray) -> np.ndarray:
+        """EMA of one symbol's |residual|^2 into sig2 (mrc="noise" only)."""
+        if self.mrc != "noise":
+            return sig2
+        return ((1.0 - _RL_NW_BETA) * sig2
+                + _RL_NW_BETA * _fsmooth(res2, _RL_NW_SMOOTH))
+
     def _walk_bits(self, rx: np.ndarray, best: int) -> bytes | None:
         """Demodulate a frame assuming its q-preamble starts at `best`."""
+        # C core (c/ofdm_rl.c): every option below, opt-in like the scan.
+        if os.environ.get("OFDM_ACQ_BACKEND", "").lower() == "c":
+            import ofdm_acq_c
+            if ofdm_acq_c.rl_available():
+                return ofdm_acq_c.rl_walk_c(self, rx, best)
+        if self.fec == "cc":
+            return self._walk_cc(rx, best)
         N, CP, SYM = self.n_fft, self.cp_len, self.symbol_samples
         Hb = self._block_H(rx, best)
         if Hb is None:
@@ -2630,10 +2951,12 @@ class RobustLink:
         pos = best + _RL_N_PRE * SYM
         bits: list[int] = []
         G = self.n_groups
-        w = np.conj(H)
+        nw = self.mrc == "noise"
+        sig2 = self._sig2_init(Hb, H)
+        w = np.conj(H) / sig2
 
         def _wnorms(Hv):
-            return [float(np.sum(np.abs(Hv[sl]) ** 2)) + 1e-12
+            return [float(np.sum(np.abs(Hv[sl]) ** 2 / sig2[sl])) + 1e-12
                     for sl in self._grp]
 
         wn = _wnorms(H)
@@ -2651,18 +2974,41 @@ class RobustLink:
         g_n    = [0]   * G
         g_pow0 = list(wn)                                 # acquisition-time |H|^2
         margin_min = float("inf")
+        dd = self.track == "dd"
+        clk = (_RLClock(Hb, self.q, self._theta(), sig2)
+               if self.track == "clock" else None)
+        need_dd = cap                                     # frame length, dd mode
+
+        def _dd_update(Hi):                               # Hi: this symbol's H
+            nonlocal H
+            H = (1.0 - _RL_DD_ALPHA) * H + _RL_DD_ALPHA * Hi
+
         i = 0                                             # symbol index
-        while pos + CP + N <= len(rx) and len(bits) < cap:
+        while pos + CP + N <= len(rx) and len(bits) < min(cap, need_dd):
             if i > 0 and i % _RL_RESYNC == 0:             # consume re-sync symbol
                 fd = np.fft.rfft(rx[pos + CP:pos + CP + N], n=N) / math.sqrt(N)
                 Hs = fd[self.bin_lo:self.bin_lo + self.n_occupied] / self.known
-                H  = 0.5 * H + 0.5 * Hs                   # track slow drift
-                w  = np.conj(H); wn = _wnorms(H)
+                if clk:
+                    H = clk.predict()
+                sig2 = self._sig2_step(sig2, np.abs(Hs - H) ** 2)
+                if clk:
+                    clk.update(Hs, sig2)
+                elif dd:
+                    _dd_update(Hs)
+                else:
+                    H  = 0.5 * H + 0.5 * Hs               # track slow drift
+                w  = np.conj(H) / sig2; wn = _wnorms(H)
                 pos += SYM
                 if pos + CP + N > len(rx):
                     break
             fd = np.fft.rfft(rx[pos + CP:pos + CP + N], n=N) / math.sqrt(N)
             y  = fd[self.bin_lo:self.bin_lo + self.n_occupied] / self.known
+            if clk:
+                H = clk.predict()
+                w = np.conj(H) / sig2; wn = _wnorms(H)
+            trk = dd or nw or clk is not None
+            if trk:
+                sgn = np.empty(self.n_occupied)
             for g in range(G):                            # one bit per group
                 sl = self._grp[g]
                 r  = np.sum(w[sl] * y[sl]) / wn[g]        # maximal-ratio combine
@@ -2674,6 +3020,23 @@ class RobustLink:
                 g_n[g]    += 1
                 if abs(s) < margin_min:
                     margin_min = abs(s)
+                if trk:
+                    sgn[sl] = dec * pn[i * G + g]         # decided TX sign
+            if nw:
+                sig2 = self._sig2_step(sig2, np.abs(y * sgn - H) ** 2)
+            if clk:
+                clk.update(y * sgn, sig2)
+            elif dd:
+                _dd_update(y * sgn)
+            if trk:
+                w = np.conj(H) / sig2; wn = _wnorms(H)
+                if need_dd == cap and len(bits) >= 16:
+                    plen = int.from_bytes(
+                        np.packbits(np.array(bits[:16], np.uint8)).tobytes(), 'big')
+                    if 0 < plen <= 4096:
+                        need_dd = 16 + (plen + self.ecc_bytes) * 8
+                    else:
+                        break                             # bad header: give up
             i   += 1
             pos += SYM
 
@@ -2684,6 +3047,7 @@ class RobustLink:
         tot_n = sum(g_n)
         self.last_stats = {
             "n_groups":   G,
+            "track":      self.track,
             "n_bits":     tot_n,
             "evm_pct":    (100.0 * math.sqrt(sum(g_err2) / tot_n)) if tot_n else None,
             "evm_pct_per_group": [
@@ -2714,6 +3078,200 @@ class RobustLink:
             return bytes(dec)
         except Exception:
             return None
+
+
+    def _walk_cc(self, rx: np.ndarray, best: int) -> bytes | None:
+        """fec="cc" walk: same MRC / re-sync / dd tracking as _walk_bits, but
+        each group's output is kept as a soft value (s * sum|H|^2, i.e. LLR up
+        to the frame-constant noise power) and the frame is Viterbi decoded.
+        The length header lives inside the code, so after _RL_CC_HDR_AT coded
+        bits (whole interleave blocks) an unterminated Viterbi reads it early
+        and the walk stops at the frame's padded length."""
+        N, CP, SYM = self.n_fft, self.cp_len, self.symbol_samples
+        Hb = self._block_H(rx, best)
+        if Hb is None:
+            return None
+        H = (Hb * self.q[:, None]).mean(axis=0)
+        G, D = self.n_groups, _RL_CC_DEPTH
+        K1 = _RL_CC_K - 1
+        dd = self.track == "dd"
+
+        sig2 = self._sig2_init(Hb, H)
+
+        def _wnorms(Hv):
+            return np.array([float(np.sum(np.abs(Hv[sl]) ** 2 / sig2[sl]))
+                             + 1e-12 for sl in self._grp])
+
+        def _n_info(plen):
+            return 16 + 8 * (plen + self.ecc_bytes)
+
+        w, wn = np.conj(H) / sig2, _wnorms(H)
+        g_pow0 = wn.copy()
+        cap_sym = _cc_block_map(2 * (_n_info(4096) + K1), G)[0]
+        need_sym = cap_sym
+        pn = self._sym_pn(cap_sym * G)
+        soft: list[np.ndarray] = []                       # per symbol, (G,)
+        Ys: list[np.ndarray] = []                         # payload y, per symbol
+        rs_obs: dict[int, np.ndarray] = {}                # re-sync H before sym i
+        H0 = H.copy()
+        clk = (_RLClock(Hb, self.q, self._theta(), sig2)
+               if self.track == "clock" else None)
+        err2 = 0.0
+        pos = best + _RL_N_PRE * SYM
+        i = 0
+        plen = None
+        while pos + CP + N <= len(rx) and i < need_sym:
+            if i > 0 and i % _RL_RESYNC == 0:
+                fd = np.fft.rfft(rx[pos + CP:pos + CP + N], n=N) / math.sqrt(N)
+                Hs = fd[self.bin_lo:self.bin_lo + self.n_occupied] / self.known
+                if clk:
+                    H = clk.predict()
+                sig2 = self._sig2_step(sig2, np.abs(Hs - H) ** 2)
+                if clk:
+                    clk.update(Hs, sig2)
+                else:
+                    H = ((1.0 - _RL_DD_ALPHA) * H + _RL_DD_ALPHA * Hs if dd
+                         else 0.5 * H + 0.5 * Hs)
+                w, wn = np.conj(H) / sig2, _wnorms(H)
+                rs_obs[i] = Hs
+                pos += SYM
+                if pos + CP + N > len(rx):
+                    break
+            fd = np.fft.rfft(rx[pos + CP:pos + CP + N], n=N) / math.sqrt(N)
+            y  = fd[self.bin_lo:self.bin_lo + self.n_occupied] / self.known
+            Ys.append(y)
+            if clk:
+                H = clk.predict()
+                w, wn = np.conj(H) / sig2, _wnorms(H)
+            sv = np.empty(G)
+            sgn = np.empty(self.n_occupied)
+            for g in range(G):
+                sl = self._grp[g]
+                d  = (np.sum(w[sl] * y[sl]) / wn[g]) * pn[i * G + g]
+                dec = 1.0 if d.real > 0 else -1.0
+                err2 += float(abs(d - dec) ** 2)
+                sv[g] = d.real * wn[g]
+                sgn[sl] = dec * pn[i * G + g]
+            soft.append(sv)
+            sig2 = self._sig2_step(sig2, np.abs(y * sgn - H) ** 2)
+            if clk:
+                clk.update(y * sgn, sig2)
+            elif dd:
+                H = (1.0 - _RL_DD_ALPHA) * H + _RL_DD_ALPHA * (y * sgn)
+            w, wn = np.conj(H) / sig2, _wnorms(H)
+            i += 1
+            pos += SYM
+            if plen is None and i % D == 0 and i * G >= _RL_CC_HDR_AT:
+                n_have = i * G
+                _, si, gi = _cc_block_map(n_have, G)
+                arr = np.array(soft)
+                hb = _viterbi(arr[si[:n_have], gi[:n_have]], terminated=False)
+                plen = int.from_bytes(np.packbits(hb[:16]).tobytes(), 'big')
+                if not 0 < plen <= 4096:
+                    break
+                need_sym = _cc_block_map(2 * (_n_info(plen) + K1), G)[0]
+
+        self.last_stats = {
+            "n_groups": G, "track": self.track, "fec": "cc",
+            "n_bits": i * G,
+            "evm_pct": 100.0 * math.sqrt(err2 / (i * G)) if i else None,
+            "group_power_db": [round(10.0 * math.log10(p / g_pow0.max()), 1)
+                               for p in g_pow0],
+        }
+        if plen is None and i >= D:                       # frame shorter than
+            n_have = (i // D) * D * G                     # the early decode:
+            _, si, gi = _cc_block_map(n_have, G)          # whole blocks only
+            arr = np.array(soft)
+            hb = _viterbi(arr[si[:n_have], gi[:n_have]], terminated=False)
+            plen = int.from_bytes(np.packbits(hb[:16]).tobytes(), 'big')
+        if not plen or plen > 4096:
+            return None
+        n_coded = 2 * (_n_info(plen) + K1)
+        n_sym, si, gi = _cc_block_map(n_coded, G)
+        if i < n_sym:                                     # capture ended early
+            return None
+        n_info = _n_info(plen)
+        arr = np.array(soft)
+        for it in range(1 + _RL_CC_ITERS):
+            info = _viterbi(arr[si[:n_coded], gi[:n_coded]], terminated=True)
+            raw = np.packbits(info[16:n_info]).tobytes()
+            self.last_stats["cc_raw"] = raw               # pre-RS, for BER
+            self.last_stats["cc_iters"] = it
+            if int.from_bytes(np.packbits(info[:16]).tobytes(), 'big') == plen:
+                try:
+                    dec, _, _ = self.rsc.decode(bytearray(raw))
+                    return bytes(dec)
+                except Exception:
+                    pass
+            if it < _RL_CC_ITERS:
+                arr = self._cc_reestimate(info[:n_info], Ys[:n_sym], rs_obs,
+                                          H0, pn, n_sym, si, gi, n_coded,
+                                          clk, sig2)
+        return None
+
+    def _cc_reestimate(self, info, Ys, rs_obs, H0, pn, n_sym, si, gi, n_coded,
+                       clk=None, sig2_walk=None):
+        """Soft values recomputed with H tracked on the re-encoded decision
+        `info`: each symbol's H is the mean of a forward EMA over everything
+        before it and a backward EMA over everything after it (re-sync symbols
+        included as known observations), so no symbol weighs itself and the
+        causal EMA's drift lag cancels."""
+        G, a = self.n_groups, _RL_DD_ALPHA
+        coded = _cc_encode(info)
+        mat = np.zeros((n_sym, G))
+        mat[si[:n_coded], gi[:n_coded]] = coded
+        tx = (1.0 - 2.0 * mat) * pn[:n_sym * G].reshape(n_sym, G)
+        seq = []                                          # (payload idx | -1, H obs)
+        for i in range(n_sym):
+            if i in rs_obs:
+                seq.append((-1, rs_obs[i]))
+            sgn = np.empty(self.n_occupied)
+            for g, sl in enumerate(self._grp):
+                sgn[sl] = tx[i, g]
+            seq.append((i, Ys[i] * sgn))
+        if clk is not None:
+            # timing per observation against the walk's drift-free H0, a
+            # straight line through it, and everything derotated onto tau=0;
+            # the EMA smoothing below then sees no drift, and the result is
+            # rotated back per symbol.
+            m = np.arange(1, len(seq) + 1, dtype=float)
+            H0 = clk.H0
+            for _ in range(2):
+                tp = clk.rho * m if _ == 0 else np.polyval(fit, m)
+                tau = np.array([tp[k] + clk.delta(H0 * clk.rot(tp[k]), o, sig2_walk)
+                                for k, (_i, o) in enumerate(seq)])
+                fit = np.polyfit(m, tau, 1)
+                tf = np.polyval(fit, m)
+                H0 = np.mean([o * clk.rot(-tf[k]) for k, (_i, o) in enumerate(seq)], 0)
+            seq = [(i, o * clk.rot(-tf[k])) for k, (i, o) in enumerate(seq)]
+            a = _RL_CLK_ALPHA
+        F, Fs = H0.copy(), []
+        for _, o in seq:
+            Fs.append(F)
+            F = (1.0 - a) * F + a * o
+        B, Bs = Fs[-1].copy(), [None] * len(seq)
+        for k in range(len(seq) - 1, -1, -1):
+            Bs[k] = B
+            B = (1.0 - a) * B + a * seq[k][1]
+        pay = [(k, i) for k, (i, _) in enumerate(seq) if i >= 0]
+        Hh = {i: 0.5 * (Fs[k] + Bs[k]) for k, i in pay}
+        if clk is not None:                               # back to each tau
+            Hh = {i: Hh[i] * clk.rot(tf[k]) for k, i in pay}
+            seq = [(i, o * clk.rot(tf[k])) for k, (i, o) in enumerate(seq)]
+        if self.mrc == "noise":
+            res = np.mean([np.abs(seq[k][1] - Hh[i]) ** 2 for k, i in pay], 0)
+            sig2 = _fsmooth(res, _RL_NW_SMOOTH)
+            sig2 = np.maximum(sig2, 1e-3 * np.median(sig2) + 1e-18)
+        else:
+            sig2 = np.ones(self.n_occupied)
+        out = np.zeros((n_sym, G))
+        for _, i in pay:
+            for g, sl in enumerate(self._grp):
+                wn = float(np.sum(np.abs(Hh[i][sl]) ** 2 / sig2[sl])) + 1e-12
+                r = (np.sum(np.conj(Hh[i][sl]) / sig2[sl] * Ys[i][sl]) / wn
+                     * pn[i * G + g])
+                out[i, g] = r.real * wn
+        return out
 
 
 # -

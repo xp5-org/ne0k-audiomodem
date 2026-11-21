@@ -60,6 +60,16 @@ class _Info(ctypes.Structure):
                 ("start_step", ctypes.c_int)]
 
 
+class _RLStats(ctypes.Structure):
+    _fields_ = [("evm_pct", ctypes.c_double),
+                ("margin_min", ctypes.c_double),
+                ("coherence", ctypes.c_double),
+                ("n_bits", ctypes.c_int),
+                ("n_sym", ctypes.c_int),
+                ("plen", ctypes.c_int),
+                ("cc_iters", ctypes.c_int)]
+
+
 class _DemOut(ctypes.Structure):
     _fields_ = [("evm", ctypes.c_double),
                 ("data_syms", ctypes.c_int),
@@ -113,6 +123,31 @@ def _load(path: Path):
         _up, ctypes.c_int, ctypes.POINTER(_DemOut)]
     lib.ofdm_dem_total_body_syms.restype  = ctypes.c_int
     lib.ofdm_dem_total_body_syms.argtypes = [ctypes.c_void_p]
+
+    # RobustLink walk (ofdm_rl.h).  A library built before ofdm_rl existed --
+    # another host's build on the shared mount -- simply lacks it; rl_available()
+    # reports that and RobustLink stays on numpy.
+    if hasattr(lib, "ofdm_rl_walk"):
+        lib.ofdm_rl_workspace.restype  = ctypes.c_size_t
+        lib.ofdm_rl_workspace.argtypes = [ctypes.c_int] * 6
+        lib.ofdm_rl_init.restype  = ctypes.c_int
+        lib.ofdm_rl_init.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            _dp, _dp, ctypes.c_uint, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        lib.ofdm_rl_walk.restype  = ctypes.c_int
+        lib.ofdm_rl_walk.argtypes = [
+            ctypes.c_void_p, _dp, ctypes.c_int, ctypes.c_int,
+            _up, ctypes.c_int, ctypes.POINTER(_RLStats)]
+        lib.ofdm_rl_group_stats.restype  = ctypes.c_int
+        lib.ofdm_rl_group_stats.argtypes = [ctypes.c_void_p, _dp, _dp, ctypes.c_int]
+        lib.ofdm_rl_q_coherence.restype  = ctypes.c_double
+        lib.ofdm_rl_q_coherence.argtypes = [
+            ctypes.c_void_p, _dp, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        lib.ofdm_rl_frame_bits.restype  = ctypes.c_long
+        lib.ofdm_rl_frame_bits.argtypes = [
+            ctypes.c_void_p, _up, ctypes.c_int, _up, ctypes.c_long]
     return lib
 
 
@@ -245,8 +280,13 @@ _PLANS: dict = {}
 
 def grid_coherence_scan_c(rx, n_fft, cp_len, bin_lo, n_occupied, known, nsyms,
                           step, q=None, top_k=40):
-    top_k = min(int(top_k), int(n_occupied))   # as the numpy reference (k = min(top_k, n_occupied)): small FFTs
-    key = (n_fft,                               # have fewer occupied carriers than 40 and plan_ok refuses top_k > n_occ cp_len, bin_lo, n_occupied, nsyms, step, top_k,
+    # As the numpy reference (k = min(top_k, n_occupied)): small FFTs have fewer
+    # occupied carriers than 40, and plan_ok refuses top_k > n_occ.
+    top_k = min(int(top_k), int(n_occupied))
+    # Every plan parameter belongs in the key.  The tail of this tuple once sat
+    # inside the comment above, so the key was only (n_fft, q, known) and an
+    # acq="strong" plan (top_k 40) was reused for acq="wide" (all carriers).
+    key = (n_fft, cp_len, bin_lo, n_occupied, nsyms, step, top_k,
            None if q is None else tuple(np.asarray(q, dtype=float).tolist()),
            known.tobytes())
     plan = _PLANS.get(key)
@@ -373,3 +413,129 @@ def demod_frame_c(dem, samples, frame_start):
           f"n_occ={dem.n_occupied} data_syms={dem.data_syms_per_pkt} "
           f"workspace={plan.workspace_bytes / 1024:.0f}KB", flush=True)
     return plan.frame(samples, frame_start)
+
+
+# - RobustLink walk (ofdm_rl) -
+
+_RL_TRACK = {"resync": 0, "dd": 1, "clock": 2}
+_RL_FEC   = {"rs": 0, "cc": 1}
+_RL_MRC   = {"white": 0, "noise": 1}
+# Largest coded frame the C sizes its workspace for (bytes of payload).  The
+# coded walk keeps every symbol's spectrum for re-estimation, ~3 * n_sym *
+# n_occupied * 16 B, and at G=1 a symbol carries one coded bit -- 64 B is
+# ~40 MB at 734 carriers, 4096 would be gigabytes.  The uncoded walk keeps no
+# per-symbol state, so it takes the reference's own 4096 bound.
+RL_CC_MAX_PAYLOAD = int(os.environ.get("OFDM_RL_MAX_PAYLOAD", "64"))
+
+
+def rl_available() -> bool:
+    """available() AND the loaded library has the RobustLink walk."""
+    return available() and hasattr(_LIB[_backend().key], "ofdm_rl_walk")
+
+
+class RLPlan:
+    """One configured RobustLink walk (fixed geometry, options and G)."""
+
+    def __init__(self, rl, n_groups=None, max_payload=None):
+        require()
+        lib = _LIB[_backend().key]
+        if not hasattr(lib, "ofdm_rl_walk"):
+            raise cbackend.BackendUnavailable(
+                f"{_lib_path().name} predates ofdm_rl -- run make -C {_C_DIR}")
+        from ofdm_modem import _SEED_RL_PN
+        self._lib = lib
+        self.G = int(n_groups or rl.n_groups)
+        if max_payload is None:
+            max_payload = RL_CC_MAX_PAYLOAD if rl.fec == "cc" else 4096
+        self.max_payload = int(max_payload)
+        kn = np.ascontiguousarray(rl.known, dtype=np.complex128)
+        self._kre = np.ascontiguousarray(kn.real)
+        self._kim = np.ascontiguousarray(kn.imag)
+        args = (int(rl.n_fft), int(rl.n_occupied), int(rl.ecc_bytes), self.G,
+                _RL_FEC[rl.fec], self.max_payload)
+        nbytes = lib.ofdm_rl_workspace(*args)
+        if nbytes == 0:
+            raise RuntimeError(f"ofdm_rl_workspace rejected {args}")
+        self.workspace_bytes = int(nbytes)
+        self._mem = ctypes.create_string_buffer(int(nbytes))
+        self._h = ctypes.c_void_p()
+        rc = lib.ofdm_rl_init(
+            ctypes.byref(self._h), ctypes.cast(self._mem, ctypes.c_void_p), nbytes,
+            int(rl.n_fft), int(rl.cp_len), int(rl.bin_lo), int(rl.n_occupied),
+            _dp(self._kre), _dp(self._kim), int(_SEED_RL_PN),
+            int(rl.ecc_bytes), self.G, _RL_TRACK[rl.track], _RL_FEC[rl.fec],
+            _RL_MRC[rl.mrc], self.max_payload)
+        if rc != 0:
+            raise RuntimeError(f"ofdm_rl_init failed rc={rc}")
+        self._out = np.empty(max(4096, self.max_payload), dtype=np.uint8)
+        self._st = _RLStats()
+        self.track, self.fec = rl.track, rl.fec
+
+    def walk(self, rx, best):
+        """(rc, payload bytes or None, stats dict)."""
+        r = np.ascontiguousarray(rx, dtype=np.float64)
+        rc = self._lib.ofdm_rl_walk(
+            self._h, _dp(r), len(r), int(best),
+            self._out.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte)),
+            len(self._out), ctypes.byref(self._st))
+        st = self._st
+        ev = np.empty(self.G); pw = np.empty(self.G)
+        self._lib.ofdm_rl_group_stats(self._h, _dp(ev), _dp(pw), self.G)
+        stats = {
+            "n_groups": self.G, "track": self.track, "backend": "c",
+            "n_bits": int(st.n_bits),
+            "evm_pct": float(st.evm_pct) if st.evm_pct >= 0 else None,
+            "group_power_db": [round(float(p), 1) for p in pw],
+        }
+        if self.fec == "cc":
+            stats["fec"] = "cc"
+            stats["cc_iters"] = int(st.cc_iters)
+        else:
+            stats["margin_min"] = (round(float(st.margin_min), 4)
+                                   if st.margin_min >= 0 else None)
+            stats["evm_pct_per_group"] = [round(float(e), 1) if e >= 0 else None
+                                          for e in ev]
+        out = self._out[:rc].tobytes() if rc >= 0 else None
+        return rc, out, stats
+
+    def q_coherence(self, rx, start, top_k):
+        r = np.ascontiguousarray(rx, dtype=np.float64)
+        return float(self._lib.ofdm_rl_q_coherence(self._h, _dp(r), len(r),
+                                                   int(start), int(top_k)))
+
+    def frame_bits(self, payload: bytes) -> np.ndarray:
+        """RobustLink.encode's symbol-major bit layout, from the C."""
+        p = np.frombuffer(bytes(payload), dtype=np.uint8).copy()
+        cap = 64 * (len(p) + 300) * self.G + 64
+        out = np.empty(cap, dtype=np.uint8)
+        n = self._lib.ofdm_rl_frame_bits(
+            self._h, p.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte)), len(p),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte)), cap)
+        if n < 0:
+            raise RuntimeError(f"ofdm_rl_frame_bits rc={n}")
+        return out[:n].copy()
+
+
+def rl_plan(rl):
+    """The RLPlan for rl's current options and G, cached on the object (same
+    reasoning as demod_frame_c: not keyed by id())."""
+    lib = _lib_path().name
+    key = (lib, rl.n_fft, rl.cp_len, rl.bin_lo, rl.n_occupied, rl.ecc_bytes,
+           rl.n_groups, rl.track, rl.fec, rl.mrc)
+    cache = rl.__dict__.setdefault("_c_rl_plans", {})
+    plan = cache.get(key)
+    if plan is None:
+        plan = cache[key] = RLPlan(rl)
+        print(f"RL_BACKEND=c lib={lib} G={rl.n_groups} track={rl.track} "
+              f"fec={rl.fec} mrc={rl.mrc} "
+              f"workspace={plan.workspace_bytes / 1024:.0f}KB", flush=True)
+    return plan
+
+
+def rl_walk_c(rl, rx, best):
+    """Route RobustLink._walk_bits through the C: bytes or None, and
+    rl.last_stats set as the numpy walk sets it."""
+    rc, out, stats = rl_plan(rl).walk(rx, best)
+    stats["rc"] = rc
+    rl.last_stats = stats
+    return out

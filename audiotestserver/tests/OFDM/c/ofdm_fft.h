@@ -75,6 +75,7 @@ typedef struct {
     ofdm_cpx *tw_h;    /* h/2 twiddles for the complex FFT          */
     ofdm_cpx *tw_n;    /* h   twiddles for the real pack/unpack     */
     ofdm_cpx *z;       /* h   scratch                               */
+    int      *rev;     /* h   bit-reversal permutation of 0..h-1    */
 } ofdm_fft;
 
 /* Bytes of caller memory ofdm_fft_init needs for this n. 0 if n is invalid. */

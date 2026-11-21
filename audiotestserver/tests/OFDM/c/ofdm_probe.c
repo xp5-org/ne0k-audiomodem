@@ -10,6 +10,23 @@
 #define M_PI 3.14159265358979323846
 #endif
 
+/* align_meas correlates the first measurement symbol at every start within
+ * +-symbol_samples: 2*SYM+1 starts x SYM taps, ~3.3M MACs at n_fft 1024 (a
+ * third of ofdm_probe_estimate once coh_energy was folded).  The double build
+ * does it as one FFT product over amx = next pow2 >= 3*SYM (its own plan, set
+ * up at init), with a running window energy -- equal to the direct form to
+ * rounding.  The float build (OFDM_ACQ_F32) keeps the direct correlation (a
+ * float FFT over 4K points would cost precision, and the plan ~180 KB). */
+#ifndef OFDM_ACQ_F32
+#define PROBE_XCORR_FFT 1
+static int amx_len(const ofdm_cfg *c)
+{
+    int n = 4;
+    while (n < 3 * c->symbol_samples) n <<= 1;
+    return n;
+}
+#endif
+
 struct ofdm_probe {
     ofdm_cfg   c;
     int        n_probe_syms;
@@ -38,6 +55,12 @@ struct ofdm_probe {
     int        metric_cap;
     void      *isc;           /* isi scratch                 */
     size_t     isc_len;
+#ifdef PROBE_XCORR_FFT
+    int        amx;           /* align_meas FFT length       */
+    ofdm_fft   amf;
+    ofdm_cpx  *ams, *amr;     /* amx/2+1 spectra: seg, ref   */
+    double    *amb;           /* amx: segment / correlation  */
+#endif
 };
 
 static size_t al8(size_t v) { return (v + 7u) & ~(size_t)7u; }
@@ -82,6 +105,11 @@ size_t ofdm_probe_workspace(const ofdm_cfg *c, int n_probe_syms,
     if (n_cand < 1) n_cand = 1;
 
     return al8(sizeof(struct ofdm_probe))
+#ifdef PROBE_XCORR_FFT
+         + al8(ofdm_fft_workspace(amx_len(c)))
+         + 2 * al8((size_t)(amx_len(c) / 2 + 1) * sizeof(ofdm_cpx))
+         + al8((size_t)amx_len(c) * sizeof(double))
+#endif
          + symw
          + ofdm_fft_workspace(c->n_fft)
          + acqw
@@ -168,6 +196,18 @@ int ofdm_probe_init(ofdm_probe **pp, void *mem, size_t memlen,
     p->isc     = (void *)q;
     p->isc_len = ofdm_isi_scratch(c->n_fft);
     q += p->isc_len;
+#ifdef PROBE_XCORR_FFT
+    {
+        size_t aw;
+        p->amx = amx_len(c);
+        aw = ofdm_fft_workspace(p->amx);
+        if (ofdm_fft_init(&p->amf, p->amx, q, aw) != 0) return -3;
+        q += al8(aw);
+        p->ams = (ofdm_cpx *)q; q += al8((size_t)(p->amx / 2 + 1) * sizeof(ofdm_cpx));
+        p->amr = (ofdm_cpx *)q; q += al8((size_t)(p->amx / 2 + 1) * sizeof(ofdm_cpx));
+        p->amb = (double *)q;   q += al8((size_t)p->amx * sizeof(double));
+    }
+#endif
 
     ofdm_known_bpsk(p->probe_known, c->n_occupied, OFDM_SEED_PROBE,
                     1.0 / sqrt(2.0));
@@ -286,28 +326,38 @@ static int H_row(ofdm_probe *p, const double *rx, int n, int start,
     return 0;
 }
 
-/* Coherent energy sum_k |mean_j H_jk|^2 over `nsyms` periodic symbols. */
+/* Coherent energy sum_k |mean_j H_jk|^2 over `nsyms` periodic symbols.
+ *
+ * FOLDED: H is linear in the samples (rfft, a scale and a per-carrier divide
+ * by the known pattern), so sum_j H_j = H(sum_j window_j).  The nsyms windows
+ * are summed in the time domain and transformed ONCE, instead of one FFT per
+ * symbol.  The fine-align scan calls this ~2*CP/4 times (128 at n_fft 1024),
+ * and the per-symbol form was 8 FFTs each: ~60% of ofdm_probe_estimate.
+ * Equal to the per-symbol sum to rounding.  Leaves the SUM over symbols of H
+ * in p->mre/mim (tonal_at reads it). */
 static double coh_energy(ofdm_probe *p, const double *rx, int n, int start,
                          int nsyms)
 {
     const ofdm_cfg *c = &p->c;
-    int    i, j;
-    double e = 0.0;
+    int    i, j, N = c->n_fft, CP = c->cp_len, SYM = c->symbol_samples;
+    double e = 0.0, scale = 1.0 / sqrt((double)N);
 
-    if (start < 0 ||
-        start + (nsyms - 1) * c->symbol_samples + c->cp_len + c->n_fft > n)
+    if (start < 0 || start + (nsyms - 1) * SYM + CP + N > n)
         return 0.0;
-    for (i = 0; i < c->n_occupied; i++) { p->mre[i] = 0.0; p->mim[i] = 0.0; }
-    for (j = 0; j < nsyms; j++) {
-        if (H_row(p, rx, n, start + j * c->symbol_samples, p->probe_known,
-                  p->hr, p->hi) != 0) return 0.0;
-        for (i = 0; i < c->n_occupied; i++) {
-            p->mre[i] += p->hr[i];
-            p->mim[i] += p->hi[i];
-        }
+    for (i = 0; i < N; i++) {
+        const double *x = rx + start + CP + i;
+        double acc = 0.0;
+        for (j = 0; j < nsyms; j++) acc += x[(long)j * SYM];
+        p->win[i] = (ofdm_real)acc;
     }
+    ofdm_rfft(&p->fft, p->win, p->spec);
     for (i = 0; i < c->n_occupied; i++) {
-        double a = p->mre[i] / nsyms, b = p->mim[i] / nsyms;
+        double k = p->probe_known[i], a, b;
+        ofdm_cpx X = p->spec[c->bin_lo + i];
+        if (k == 0.0) k = 1e-12;
+        p->mre[i] = (double)X.re * scale / k;
+        p->mim[i] = (double)X.im * scale / k;
+        a = p->mre[i] / nsyms; b = p->mim[i] / nsyms;
         e += a * a + b * b;
     }
     return e;
@@ -390,8 +440,11 @@ static void top_k_idx(const double *mag, int n, int k, int *out)
 static int align_meas(ofdm_probe *p, const double *rx, int n, int approx)
 {
     const ofdm_cfg *c = &p->c;
-    int    i, j, lo, hi, reflen, best = approx;
-    double bs = -1.0;
+    int    i, j, lo, hi, reflen, W, best = approx;
+    double bs = -1.0, eng;
+#ifdef PROBE_XCORR_FFT
+    int    use_fft;
+#endif
 
     ofdm_known_bpsk(p->mk, c->n_occupied, OFDM_SEED_MEAS, 1.0 / sqrt(2.0));
     for (i = 0; i < c->n_occupied; i++) p->ri[i] = 0.0;
@@ -407,15 +460,49 @@ static int align_meas(ofdm_probe *p, const double *rx, int n, int approx)
     if (hi > n - reflen) hi = n - reflen;
     if (hi < lo) return approx;
 
-    for (i = lo; i <= hi; i++) {
-        double num = 0.0, eng = 0.0, v;
-        for (j = 0; j < reflen; j++) {
-            num += rx[i + j] * p->symbuf[j];
-            eng += rx[i + j] * rx[i + j];
+    W = hi - lo + 1;
+
+#ifdef PROBE_XCORR_FFT
+    /* amb[k] = sum_j rx[lo+k+j] * symbuf[j], k < W; seg <= amx so no wrap. */
+    use_fft = W - 1 + reflen <= p->amx;
+    if (use_fft) {
+        int seg = W - 1 + reflen;
+        for (i = 0; i < p->amx; i++) p->amb[i] = i < reflen ? p->symbuf[i] : 0.0;
+        ofdm_rfft(&p->amf, p->amb, p->amr);
+        for (i = 0; i < p->amx; i++) p->amb[i] = i < seg ? rx[lo + i] : 0.0;
+        ofdm_rfft(&p->amf, p->amb, p->ams);
+        for (i = 0; i <= p->amx / 2; i++) {
+            double ar = p->ams[i].re, ai = p->ams[i].im;
+            double br = p->amr[i].re, bm = -p->amr[i].im;     /* conj(ref) */
+            p->ams[i].re = ar * br - ai * bm;
+            p->ams[i].im = ar * bm + ai * br;
+        }
+        ofdm_irfft(&p->amf, p->ams, p->amb);
+    }
+#endif
+
+    eng = 0.0;
+    for (j = 0; j < reflen; j++) eng += rx[lo + j] * rx[lo + j];
+    for (i = 0; i < W; i++) {
+        double num, v;
+        if (i > 0) {
+            /* running window energy; clamp the rounding residue at zero */
+            eng += rx[lo + i + reflen - 1] * rx[lo + i + reflen - 1]
+                 - rx[lo + i - 1] * rx[lo + i - 1];
+            if (eng < 0.0) eng = 0.0;
+        }
+#ifdef PROBE_XCORR_FFT
+        if (use_fft) {
+            num = p->amb[i];
+        } else
+#endif
+        {
+            num = 0.0;
+            for (j = 0; j < reflen; j++) num += rx[lo + i + j] * p->symbuf[j];
         }
         /* Normalised, so a loud echo cannot win on energy alone. */
         v = (num < 0.0 ? -num : num) / (sqrt(eng) + 1e-12);
-        if (v > bs) { bs = v; best = i; }
+        if (v > bs) { bs = v; best = lo + i; }
     }
     return best - c->taper_samples;
 }

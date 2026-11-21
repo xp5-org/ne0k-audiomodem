@@ -154,7 +154,7 @@ tone is taken for a probe), no noise correction in the SINR (the short probe rea
 Each step gets the same treatment: a numpy reference in `ofdm_cx_selftest.py`, f64 then f32,
 sample-for-sample where the math is deterministic, and mutations that must fail against truth.
 
-Step 8 test: `tests/test_iq.py` (ne0k-gui, 10 cases, 2.5 s): address parsing, cf32/sc16 wire
+Step 8 test: `tests/test_iq.py` (ne0k-pyqt6-gui, 10 cases, 2.5 s): address parsing, cf32/sc16 wire
 round trip (sc16 clips, never wraps), the registry refusing an I/Q session on an audio device and
 vice versa, the two-sided STFT (a full-scale complex tone at −31.25 kHz reads 0 dB in its bin),
 the `iq` profile; a mock medium (wall-clock clocked, zero-fills TX gaps and counts them) carries
@@ -287,7 +287,7 @@ underruns. CPU at 200 ksps: 13–19 % of one core per node while transferring, ~
 **Step 10b design notes (targeted BAT-slot impairments).**
 
 - *Why:* a random impairment usually lands on carriers the table loads lightly, and proves nothing.
-  `ne0k-gui/modemgui/engine/slotimpair.py` aims: once the link has agreed its table, the TRANSMITTER blocks
+  `ne0k-pyqt6-gui/modemgui/engine/slotimpair.py` aims: once the link has agreed its table, the TRANSMITTER blocks
   (60 dB or `@DEPTH`) or fuzzes (noise at `@SNR` in the slot) carriers picked FROM THAT TABLE, on one frame
   class only.  Only the TX side knows which table and which frame class a burst is, so that is where the target
   can be exact; to the far end it is the channel.

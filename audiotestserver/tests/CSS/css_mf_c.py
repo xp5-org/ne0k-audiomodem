@@ -54,6 +54,9 @@ def _load(path: Path):
     lib.css_mf_run.restype  = ctypes.c_int
     lib.css_mf_run.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float),
                                ctypes.c_int, ctypes.c_int, ctypes.POINTER(_Out)]
+    if hasattr(lib, "css_mf_set_clip"):
+        lib.css_mf_set_clip.restype  = None
+        lib.css_mf_set_clip.argtypes = [ctypes.c_void_p, ctypes.c_float]
     lib.css_mf_nfft.restype  = ctypes.c_int
     lib.css_mf_nfft.argtypes = [ctypes.c_void_p]
     return lib
@@ -105,7 +108,7 @@ class MFSymbolFilterC:
     """
 
     def __init__(self, up_ref, down_ref, sps, track_search, decide_search,
-                 seg_M=12, seg_trim=2, blank_kmad=0.0):
+                 seg_M=12, seg_trim=2, blank_kmad=0.0, spec_clip_k=2.0):
         require()
         if seg_M < 2:
             raise ValueError("C core handles seg_M >= 2 only")
@@ -138,6 +141,11 @@ class MFSymbolFilterC:
                               self.seg_M, self.seg_trim, self._max_win)
         if rc != 0:
             raise RuntimeError(f"css_mf_init failed rc={rc}")
+        self.spec_clip_k = float(spec_clip_k)
+        if hasattr(_LIB, "css_mf_set_clip"):
+            _LIB.css_mf_set_clip(self._h, ctypes.c_float(self.spec_clip_k))
+        elif self.spec_clip_k > 0:
+            raise RuntimeError("libcssmf predates css_mf_set_clip (spectral clip): rebuild it (make -C tests/CSS/c)")
         self.nfft = _LIB.css_mf_nfft(self._h)
         self._out = _Out()
 

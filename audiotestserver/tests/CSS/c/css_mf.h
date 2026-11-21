@@ -41,6 +41,10 @@ int css_mf_init(css_mf **mf, void *mem, size_t memlen,
 int css_mf_run(css_mf *mf, const float *win, int n, int centre,
                css_mf_out *out);
 
+/* Spectral clip of each window at k x its in-band median magnitude (narrow tones stop setting the MF floor);
+ * 2.0 after init, 0 = off.  css_decoder mf_spec_clip. */
+void css_mf_set_clip(css_mf *mf, float k);
+
 /* Introspection for the host harness / sizing reports. */
 int css_mf_nfft(const css_mf *mf);
 

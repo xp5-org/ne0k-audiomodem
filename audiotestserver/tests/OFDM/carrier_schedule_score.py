@@ -1,7 +1,7 @@
 """
 carrier_schedule_score.py  --  compose a carrier score (JSON) for carrier-schedule OFDM from a MIDI file.
 
-The score is what both ends of a carrier-schedule link hold in advance (ne0k-gui OfdmConfig.schedule_tx / schedule_rx,
+The score is what both ends of a carrier-schedule link hold in advance (ne0k-pyqt6-gui OfdmConfig.schedule_tx / schedule_rx,
 modemgui/engine/carrier_schedule.py): a list of steps, one per OFDM data frame, each a set of MIDI notes.  The modem maps
 the notes onto its own carrier grid when the link comes up, so the score carries pitches, not bins, and the same
 file works on any band / sample rate.  Each frame plays one step for as long as the frame takes; the beats are kept

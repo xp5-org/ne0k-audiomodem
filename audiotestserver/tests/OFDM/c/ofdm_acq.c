@@ -14,6 +14,17 @@ typedef struct { float re, im; } acq_cpx;
  * (a dead carrier), where it avoids 0/0. Not a precision-tuned epsilon. */
 #define ACQ_DEN_EPS 1e-18f
 
+/* Each grid row is read by nsyms candidates, and every read used to take
+ * hypotf of every carrier again: n_cand*nsyms*n_occupied square roots, about a
+ * quarter of the scan on an x87 target.  The magnitude is a function of the
+ * stored float32 row alone, so computing it once when the row is written and
+ * reading it back gives the identical value -- the metric is bit-for-bit
+ * unchanged.  Costs ring_rows*n_occupied floats; left out of the float32 build
+ * so the RP2350 SRAM budget does not move. */
+#ifndef OFDM_ACQ_F32
+#define ACQ_MAG_CACHE 1
+#endif
+
 struct ofdm_acq {
     int n_fft, cp_len, bin_lo, n_occupied, nsyms, step, top_k;
     int stride;      /* (n_fft+cp_len)/step                     */
@@ -25,6 +36,9 @@ struct ofdm_acq {
     ofdm_real *win;      /* n_fft      scratch, real FFT input   */
     ofdm_cpx  *spec;     /* n_fft/2+1  scratch, half spectrum    */
     acq_cpx   *ring;     /* ring_rows * n_occupied               */
+#ifdef ACQ_MAG_CACHE
+    float     *rmag;     /* ring_rows * n_occupied, |ring| (hypotf) */
+#endif
     acq_cpx   *acc;      /* n_occupied scratch                   */
     float     *den;      /* n_occupied scratch                   */
     float     *mag;      /* n_occupied scratch                   */
@@ -66,6 +80,9 @@ size_t ofdm_acq_workspace(int n_fft, int cp_len, int n_occupied,
          + al8((size_t)n_fft                 * sizeof(ofdm_real))  /* win   */
          + al8((size_t)(n_fft / 2 + 1)       * sizeof(ofdm_cpx))   /* spec  */
          + al8((size_t)ring_rows * n_occupied * sizeof(acq_cpx))   /* ring  */
+#ifdef ACQ_MAG_CACHE
+         + al8((size_t)ring_rows * n_occupied * sizeof(float))     /* rmag  */
+#endif
          + al8((size_t)n_occupied            * sizeof(acq_cpx))    /* acc   */
          + al8((size_t)n_occupied            * sizeof(float))      /* den   */
          + al8((size_t)n_occupied            * sizeof(float))      /* mag   */
@@ -111,6 +128,10 @@ int ofdm_acq_init(ofdm_acq **ap, void *mem, size_t memlen,
     a->spec  = (ofdm_cpx  *)p; p += al8((size_t)(n_fft/2+1)* sizeof(ofdm_cpx));
     a->ring  = (acq_cpx   *)p; p += al8((size_t)ring_rows * n_occupied
                                         * sizeof(acq_cpx));
+#ifdef ACQ_MAG_CACHE
+    a->rmag  = (float     *)p; p += al8((size_t)ring_rows * n_occupied
+                                        * sizeof(float));
+#endif
     a->acc   = (acq_cpx   *)p; p += al8((size_t)n_occupied * sizeof(acq_cpx));
     a->den   = (float     *)p; p += al8((size_t)n_occupied * sizeof(float));
     a->mag   = (float     *)p; p += al8((size_t)n_occupied * sizeof(float));
@@ -145,6 +166,14 @@ static void cdiv(ofdm_real ar, ofdm_real ai, ofdm_real br, ofdm_real bi,
                  ofdm_real *qr, ofdm_real *qi)
 {
     ofdm_real r, den;
+    if (bi == (ofdm_real)0) {
+        /* Real divisor (every caller today): Smith's branch below reduces to
+         * r = 0, den = br, and ar + ai*0 == ar, so this is the same quotient
+         * with one divide fewer -- divides are ~39 cycles each on a P5. */
+        *qr = ar / br;
+        *qi = ai / br;
+        return;
+    }
     if (fabs((double)br) >= fabs((double)bi)) {
         r   = bi / br;
         den = br + bi * r;
@@ -262,7 +291,12 @@ int ofdm_acq_run(ofdm_acq *a, const double *rx, int n,
     info->n_cand = n_cand; info->n_pos = n_pos; info->start_step = a->step;
 
     for (p = 0; p < n_pos; p++) {
-        row_at(a, rx, p, a->ring + (size_t)(p % a->ring_rows) * a->n_occupied);
+        size_t ro = (size_t)(p % a->ring_rows) * a->n_occupied;
+        row_at(a, rx, p, a->ring + ro);
+#ifdef ACQ_MAG_CACHE
+        for (i = 0; i < a->n_occupied; i++)
+            a->rmag[ro + i] = ofdm_hypotf(a->ring[ro + i].re, a->ring[ro + i].im);
+#endif
 
         c = p - a->span;
         if (c < 0) continue;
@@ -276,6 +310,9 @@ int ofdm_acq_run(ofdm_acq *a, const double *rx, int n,
         for (j = 0; j < a->nsyms; j++) {
             int      r   = (c + j * a->stride) % a->ring_rows;
             acq_cpx *row = a->ring + (size_t)r * a->n_occupied;
+#ifdef ACQ_MAG_CACHE
+            const float *rm = a->rmag + (size_t)r * a->n_occupied;
+#endif
             float    qj  = (float)a->q[j];
             for (i = 0; i < a->n_occupied; i++) {
                 float re = row[i].re, im = row[i].im;
@@ -283,7 +320,11 @@ int ofdm_acq_run(ofdm_acq *a, const double *rx, int n,
                  * is `a = np.abs(Hj); den += a*a` -- numpy's complex abs is
                  * hypot, squaring the float32 result rather than summing
                  * re^2+im^2. */
+#ifdef ACQ_MAG_CACHE
+                float m = rm[i];
+#else
                 float m = ofdm_hypotf(re, im);
+#endif
                 a->acc[i].re += re * qj;
                 a->acc[i].im += im * qj;
                 a->den[i] += m * m;

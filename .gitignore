@@ -7,5 +7,6 @@ audiotestserver/config/clients.json
 info.txt
 /audiotestserver/ssh
 # captured test fixtures (small, 8 kHz) are kept
-!ne0k-gui/tests/data/*.wav
+!ne0k-pyqt6-gui/tests/data/*.wav
 *.wav
+__pycache__/

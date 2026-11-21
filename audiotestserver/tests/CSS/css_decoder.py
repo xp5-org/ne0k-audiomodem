@@ -207,6 +207,125 @@ class _QueuedInputStream:
 # Matched-filter decoder for LONG symbols (symbol_dur > ~0.5 s)
 # ---------------------------------------------------------------------------
 
+SPEC_CLIP_BLOCK_HZ = 200.0
+
+
+class NoiseWhitener:
+    """Streaming pre-whitening of the RX audio against the room's own noise spectrum (mf_whiten).
+
+    The matched filter is optimal in WHITE noise.  A real room is not: on the laptops (2026-11-19) a fan / hum band
+    0-2.6 kHz sat 20+ dB over the 3-6 kHz floor, so a chirp plainly visible above 3 kHz measured -15..-20 dB
+    over the flat 400-6000 Hz band and the MF, weighting every bin alike, lost it.  The MF in coloured noise
+    N(f) is X(f)/N(f) correlated with the reference, i.e. whiten first.
+
+    N(f): per-bin MEDIAN over the last hist_s of 2048-point power spectra, smoothed over ~100 Hz.  It includes
+    the signal itself, deliberately: a linear chirp puts equal energy in every bin, so the estimate is N(f)+S
+    -- the weight then follows 1/N where the noise dominates and flattens where the chirp does (Wiener-like),
+    and needs no signal/noise segmentation.  The median shrugs off impulses and short bursts; a steady tone
+    is a peak in N(f), so it is notched.
+    Applied as a linear-phase FIR (ntap, constant delay ntap//2 samples from the first sample, a pass-through
+    delta until there is history); band-limited to f_min..f_max; gain set so the in-band power is unchanged
+    (level-referenced thresholds see the same scale); weight range capped at max_range_db."""
+
+    def __init__(self, fs, f_min, f_max, hist_s=8.0, update_s=0.5, nfft=2048, ntap=513, smooth_hz=100.0,
+                 max_range_db=40.0):
+        self.fs, self.nfft, self.ntap = int(fs), int(nfft), int(ntap) | 1
+        self.hop = self.nfft // 2
+        self.win = np.hanning(self.nfft).astype(np.float64)
+        f = np.fft.rfftfreq(self.nfft, 1.0 / self.fs)
+        self.band = (f >= float(f_min)) & (f <= float(f_max))
+        self.k = max(1, int(round(smooth_hz / (self.fs / self.nfft))))
+        self.hist_n = max(4, int(hist_s * self.fs / self.hop))
+        self.update_n = max(1, int(update_s * self.fs / self.hop))
+        self.max_range = 10 ** (max_range_db / 20.0)
+        self.frames = []                      # recent power spectra
+        self.pending = np.zeros(0)            # input not yet framed for the PSD
+        self.since = 0
+        self.h = np.zeros(self.ntap); self.h[self.ntap // 2] = 1.0
+        self.tail = np.zeros(self.ntap - 1)
+        self.updates = 0
+
+    def _update(self):
+        P = np.median(np.asarray(self.frames), axis=0)
+        P = np.convolve(P, np.ones(self.k) / self.k, mode="same")
+        Pb = P[self.band]
+        if not np.any(Pb > 0):
+            return                            # digital silence: keep what we have
+        Pb = np.maximum(Pb, Pb.max() / self.max_range ** 2)
+        H = np.zeros_like(P)
+        H[self.band] = 1.0 / np.sqrt(Pb)
+        H *= np.sqrt(np.sum(Pb) / np.sum(Pb * H[self.band] ** 2))   # same in-band power out as in
+        h = np.fft.irfft(H, self.nfft)
+        h = np.roll(h, self.ntap // 2)[:self.ntap] * np.hanning(self.ntap)
+        self.h = h
+        self.updates += 1
+
+    def process(self, x):
+        x = np.asarray(x, np.float64)
+        self.pending = np.concatenate([self.pending, x])
+        while self.pending.size >= self.nfft:
+            fr = self.pending[:self.nfft]
+            self.frames.append(np.abs(np.fft.rfft(self.win * fr)) ** 2)
+            if len(self.frames) > self.hist_n:
+                self.frames.pop(0)
+            self.pending = self.pending[self.hop:]
+            self.since += 1
+            if self.since >= self.update_n and len(self.frames) >= min(self.hist_n, int(self.fs / self.hop)):
+                self.since = 0
+                self._update()
+        z = np.concatenate([self.tail, x])
+        n = 1 << int(np.ceil(np.log2(z.size + self.ntap)))
+        y = np.fft.irfft(np.fft.rfft(z, n) * np.fft.rfft(self.h, n), n)[self.ntap - 1:self.ntap - 1 + x.size]
+        self.tail = z[-(self.ntap - 1):]
+        return y.astype(np.float32)
+
+
+def spec_clip(X, band, k, bin_hz=None, block_hz=SPEC_CLIP_BLOCK_HZ):
+    """Clip a window's in-band spectrum where it SPIKES over its own neighbourhood: magnitude limited to k x the
+    median of its ~block_hz block, phase kept.
+
+    What separates a tone from a chirp in one analysis window is spectral WIDTH, not level: a steady or keyed
+    narrow tone (CW, a comb of carriers, hum) is a spike a few bins wide, a chirp -- even one only partly inside
+    the window, at a burst's onset -- is a plateau hundreds of Hz wide, and moving noise is broad too.  So each
+    in-band bin (smoothed as the max over +-2 bins, so a tone between bins is caught whole) is compared with the
+    median of its block: a plateau sets its own block median and passes; a line is cut to the level around it,
+    wherever it sits and however many there are.  The matched filter in coloured noise, done per window -- what an
+    eye does reading the chirp between the lines of a spectrogram.  A band-wide median was tried first and clipped
+    half-present chirps at every onset (the 15 s wake-word resume lost its second frame)."""
+    if k <= 0 or band is None:
+        return X
+    idx = np.flatnonzero(band)
+    if idx.size < 4:
+        return X
+    nbin = len(X)
+    if bin_hz is None:
+        bin_hz = 24000.0 / (nbin - 1)
+    B = max(8, int(round(block_hz / bin_hz)))
+    mag = np.abs(X)
+    # max over +-2 bins (circular), only where it is used
+    mp = np.concatenate([mag[-2:], mag, mag[:2]])
+    sm = np.maximum(np.maximum(np.maximum(mp[idx], mp[idx + 1]), np.maximum(mp[idx + 3], mp[idx + 4])), mp[idx + 2])
+    m = mag[idx]
+    # block medians, vectorised: the whole blocks in one call, the short tail on its own
+    nfull = idx.size // B
+    ref = np.empty(idx.size)
+    if nfull:
+        ref[:nfull * B] = np.repeat(np.median(m[:nfull * B].reshape(nfull, B), axis=1), B)
+    if idx.size > nfull * B:
+        ref[nfull * B:] = np.median(m[nfull * B:])
+    lim = k * (ref + 1e-30)
+    g = np.where(sm > lim, lim / (sm + 1e-30), 1.0)
+    Y = X.copy()
+    Y[idx] = X[idx] * g
+    return Y
+
+
+def _band_bins(nf, fs_bins_ref):
+    """In-band rfft bins of an nf-point transform, from a template spectrum's support (>= -20 dB of its peak)."""
+    m = np.abs(fs_bins_ref)
+    return m >= 0.1 * m.max()
+
+
 class MFSymbolFilter:
     """Lightweight per-symbol matched filter for the MF tracking loop.
 
@@ -221,7 +340,8 @@ class MFSymbolFilter:
     """
 
     def __init__(self, up_ref, down_ref, sps, track_search, decide_search,
-                 seg_M=12, seg_trim=2, blank_kmad=0.0):
+                 seg_M=12, seg_trim=2, blank_kmad=0.0, spec_clip_k=2.0):
+        self.spec_clip_k   = float(spec_clip_k)
         self.sps           = sps
         self.track_search  = track_search
         self.decide_search = decide_search
@@ -275,6 +395,8 @@ class MFSymbolFilter:
                 self._seg_off.append(a)
                 self._seg_Fup.append(np.fft.rfft(rev_up[a:b], self.nfft_seg))
                 self._seg_Fdn.append(np.fft.rfft(rev_dn[a:b], self.nfft_seg))
+        self._band_seg = _band_bins(self.nfft_seg, np.fft.rfft(rev_up, self.nfft_seg))
+        self._band_full = _band_bins(self.nfft, self._Fup)
 
     def __call__(self, win, centre):
         """Return (conf, peak_in_win, snr_db, winner_pk).
@@ -310,7 +432,7 @@ class MFSymbolFilter:
             # shift is applied on the way into the stack, which restores the
             # common lag reference the trimmed sum needs.
             _nfs = self.nfft_seg
-            _Bs  = np.fft.rfft(win, _nfs)
+            _Bs  = spec_clip(np.fft.rfft(win, _nfs), self._band_seg, self.spec_clip_k)
             _n   = len(win)
             _UE = np.zeros((self.seg_M, _n), dtype=SIG)
             _DE = np.zeros((self.seg_M, _n), dtype=SIG)
@@ -344,7 +466,7 @@ class MFSymbolFilter:
             ue = _UE[:_keep].sum(axis=0)
             de = _DE[:_keep].sum(axis=0)
         else:
-            B  = np.fft.rfft(win, nfft)
+            B  = spec_clip(np.fft.rfft(win, nfft), self._band_full, self.spec_clip_k)
             ue = np.abs(np.fft.irfft(B * self._Fup, nfft)[:len(win)])
             de = np.abs(np.fft.irfft(B * self._Fdn, nfft)[:len(win)])
         lo = max(0, centre - self.track_search)
@@ -819,8 +941,10 @@ def decode_longsym_mf(cfg, stop_event=None):
     # numpy implementation.  Both are held to the same regression suite — that
     # equivalence is the whole point of having the switch, so a port bug shows
     # up as a suite failure rather than as a field mystery.
+    # mf_spec_clip: per-window spectral clip at k x the in-band median (see spec_clip); 0 = off
+    spec_clip_k = float(cfg.get("mf_spec_clip", 2.0))
     _mf_kw = dict(track_search=track_search, decide_search=decide_search,
-                  seg_M=seg_M, seg_trim=seg_trim, blank_kmad=blank_kmad)
+                  seg_M=seg_M, seg_trim=seg_trim, blank_kmad=blank_kmad, spec_clip_k=spec_clip_k)
     if os.environ.get("CSS_MF_BACKEND", "").lower() == "c" and seg_M > 1:
         from css_mf_c import MFSymbolFilterC
         _mf_symbol = MFSymbolFilterC(up_ref, down_ref, sps, **_mf_kw)
@@ -828,6 +952,20 @@ def decode_longsym_mf(cfg, stop_event=None):
               f"workspace={_mf_symbol.workspace_bytes / 1e6:.2f}MB", flush=True)
     else:
         _mf_symbol = MFSymbolFilter(up_ref, down_ref, sps, **_mf_kw)
+    # Whole-buffer chirp search (acquisition, lock watchdog): the same per-window spectral clip, so a narrow tone
+    # cannot out-shout the chirp there either (one -2 dBFS CW carrier over a -30 dBFS 0.5 s burst left the plain
+    # MF's chirp peak 6 dB over the tone's flat floor: acquisition never fired).
+    _corr_band = {}
+
+    def _correlate(x):
+        if spec_clip_k <= 0:
+            return corr.correlate(x)
+        nf = corr.nfft
+        if nf not in _corr_band:
+            _corr_band[nf] = _band_bins(nf, corr.F_up)
+        B = spec_clip(np.fft.rfft(np.asarray(x, SIG), nf), _corr_band[nf], spec_clip_k)
+        return (np.abs(np.fft.irfft(B * corr.F_up, nf)[:len(x)]),
+                np.abs(np.fft.irfft(B * corr.F_dn, nf)[:len(x)]))
 
     # ── "is this symbol a chirp?" -- referenced to the filter's own noise ────
     # See measure_mf_noise_floor.  The threshold is the noise-only value plus a
@@ -836,12 +974,15 @@ def decode_longsym_mf(cfg, stop_event=None):
     # for some of them and above real chirps for none of them.  The old 8.0
     # default was below the floor for every geometry in use.
     #
-    # The margin has ~10 dB of room to sit in (noise reaches 16.3 dB at 0.5 s;
-    # a chirp at -18 dB link SNR still reads 26.9), so 4 dB is comfortably
-    # clear of noise without threatening any symbol that carries signal.
+    # The margin was 4 dB ("comfortably clear of noise").  Measured 2026-11-19 (0.3 s laptop TX-level ladder vs
+    # noncoherent up/down theory) it cost ~2 dB of sensitivity for nothing: the strong/weak call gates the
+    # preamble's strong fraction, so a perfect 13-symbol Barker match at 19-20 dB per symbol was thrown away as
+    # "Barker on noise".  The noise p99 itself (margin 0) leaves false alarms to the Barker match, the grid
+    # confirmation and the per-frame CRC: 0 false frames over 48 noise-only minutes, no change on the real-room
+    # corpus, css_regress / real-mic cases unchanged.  (mf_pre_strong_frac 0 was NOT safe: it lost a real packet.)
     # An explicit mf_min_snr_db still wins, for bisecting against old runs.
     _mf_noise_db = measure_mf_noise_floor(_mf_symbol, sps, track_search)
-    _min_snr_margin = float(cfg.get("mf_min_snr_margin_db", 4.0))
+    _min_snr_margin = float(cfg.get("mf_min_snr_margin_db", 0.0))
     acq_min_snr = float(cfg.get("mf_min_snr_db", _mf_noise_db + _min_snr_margin))
     print(f"MF_NOISE_FLOOR p99={_mf_noise_db:.1f}dB "
           f"margin={_min_snr_margin:.1f} -> strong>={acq_min_snr:.1f}dB"
@@ -1050,6 +1191,10 @@ def decode_longsym_mf(cfg, stop_event=None):
                                     device=device)
 
     decoded_frames = []
+    # mf_continuous: a host keeps this decoder running over the whole RX stream (days, not one test burst):
+    # the per-symbol histories below keep only what the decisions look back over, so memory stays flat.
+    # A continuous host takes frames from on_frame; the return value then only holds the last few.
+    _bounded = bool(cfg.get("mf_continuous", False))
     frames_decoded = 0
     frames_errored = 0
     diag = {"sync_acquired": False, "sync_at_symbol": None, "sync_score": 0.0,
@@ -1090,8 +1235,101 @@ def decode_longsym_mf(cfg, stop_event=None):
     _rh_keep = (((train_n + P + frame_symbols + _off_neg + _off_pos + 8) * sps_eff + 2 * sps)
                 if _do_rescan else 0)
     _chase_max = int(cfg.get("mf_rescan_chase_bits", 3))
+    _chase_hot = int(cfg.get("mf_rescan_chase_hot", 5))   # impulse-hit (high-energy) symbols chased first
     _dedupe = bool(cfg.get("mf_dedupe_seqs", True))
     _lost_syms = int(cfg.get("mf_lost_syms", 3))      # 0 = no PLL-lost re-phase
+    # mf_fold_relock_syms: integrated re-phase (2026-11-20).  When the per-slot lost scan finds no strong
+    # train, fold the MF envelope of the last N symbol slots on the grid and sum them: a weak but regular
+    # chirp train stands out as ONE phase peak although no single slot does (what a person does on a
+    # spectrogram: fit the slope/timing of several seconds of faint pieces).  Re-phase only in SEARCH, only
+    # onto a peak mf_fold_relock_z robust sigmas over the folded profile, only outside the tracking window.
+    _fold_syms = int(cfg.get("mf_fold_relock_syms", 16))     # 0 = off
+    _fold_z = float(cfg.get("mf_fold_relock_z", 8.0))
+    _fold_dbg = bool(os.environ.get("MF_FOLD_DEBUG"))
+    _fold_ok = [-10 ** 9]          # symbol of the last fold scan that found the grid ON a train
+    _fold_weak = float(cfg.get("mf_fold_weak_ratio", relock_min_ratio))   # waiver only for trains weaker than this
+    # mf_prev_frame: once a transmission's FIRST frame decodes (grid and cadence now trusted), re-read the
+    # frame one frame period earlier from the retained audio (the tier-3 refit, small offsets only) -- the
+    # grid may have reached the train after that frame's preamble went by (laptops 2026-11-20: the receiver
+    # sat on another station's ACK tail through the first preamble).
+    _prev_frame = bool(cfg.get("mf_prev_frame", True))
+    _tx_frames = 0                 # frames completed in the current transmission (reset at its end)
+    _last_fr_end = None            # end symbol of the last completed frame (the previous-frame look skips
+                                   # a slot a frame already covered)
+    # mf_grid_lt: the sender's clock from a LONG baseline -- every strong on-grid peak of the transmission,
+    # MAD outlier rejection -- for the rate that is reported (frames, seeds) and the rate the grid coasts on
+    # once the transmission ends.  The 24-symbol tracking fit stays for symbol-to-symbol tracking, but its
+    # slope swings by hundreds of ppm on noise/echo peaks (laptops 2026-11-20: -1312..+827 ppm in one burst
+    # whose true offset was -14), and coasting a silent gap on that put the next packet off the window.
+    _grid_lt = bool(cfg.get("mf_grid_lt", False))
+    # mf_blind_acq_s: a continuous receiver that has not acquired after this much audio starts a blind
+    # grid (best peak so far, nominal / seeded rate) so the tracking loop's re-phase scans -- the
+    # integrated fold above -- can find a train too weak for the single-chirp acquisition test.  After its
+    # first acquisition a continuous receiver is in this regime anyway (one grid forever).  0 = off (default).
+    # Default OFF (2026-11-21): live at 17 ft it fired on room noise 9 s before a beacon, the scanner then sat
+    # "inside a transmission" for 270 s (carrier sense busy -> that node never transmitted) and the real beacon
+    # landed on the noise grid.  Corpus: 371/357 off vs 370/356 on.
+    _blind_s = float(cfg.get("mf_blind_acq_s", 0.0))
+    _lt = deque(maxlen=int(cfg.get("mf_grid_lt_hist", 400)))
+    _lt_last = [None]
+
+    # mf_grid_robust: the 24-symbol tracking fit rejects outliers by an iterated MAD cut (floor
+    # mf_grid_fit_floor_smp) instead of 3 x the std that the outliers themselves inflate, and its slope is
+    # combined with the long-baseline clock by inverse variance -- a steady clock holds the grid through weak
+    # stretches, real wobble (large long-baseline residuals) still lets the local fit lead.
+    _grid_robust = bool(cfg.get("mf_grid_robust", True))
+    _fit_floor = float(cfg.get("mf_grid_fit_floor_smp", max(8.0, 0.004 * sps)))
+    # mf_grid_max_ppm: sender clocks are within ~100 ppm (laptops measured +-14).  A rate beyond this is a fit
+    # across two stations' bursts (each at its own phase) or onto a stray peak, never a clock: the long-baseline
+    # fit, the fold and the post-transmission coast drop it (the tracking fit keeps +-2 %).  0 = +-2 % for all.
+    _max_ppm = float(cfg.get("mf_grid_max_ppm", 500.0))
+    _r_lo, _r_hi = ((sps_eff * (1 - _max_ppm * 1e-6), sps_eff * (1 + _max_ppm * 1e-6)) if _max_ppm > 0
+                    else (sps_eff * 0.98, sps_eff * 1.02))
+
+    def _robust_line(ks, ps, floor, min_keep=4):
+        """(intercept, slope, slope_stderr, keep) of a line through (ks, ps) with an iterated MAD cut."""
+        keep = np.ones(len(ks), bool)
+        A = np.vstack([np.ones_like(ks), ks]).T
+        for _ in range(4):
+            coef, *_r = np.linalg.lstsq(A[keep], ps[keep], rcond=None)
+            r = ps - A @ coef
+            med = float(np.median(r[keep])); mad = 1.4826 * float(np.median(np.abs(r[keep] - med)))
+            nk = np.abs(r - med) <= max(3.0 * mad, floor)
+            if nk.sum() < min_keep:
+                return None
+            if (nk == keep).all():
+                break
+            keep = nk
+        coef, *_r = np.linalg.lstsq(A[keep], ps[keep], rcond=None)
+        r = ps[keep] - A[keep] @ coef
+        kk = ks[keep]; sxx = float(np.sum((kk - kk.mean()) ** 2)) + 1e-12
+        sig = float(np.sqrt(np.sum(r ** 2) / max(1, keep.sum() - 2)))
+        return float(coef[0]), float(coef[1]), max(sig, 1.0) / np.sqrt(sxx), keep
+
+    def _lt_fit():
+        """(samples/symbol, stderr) of the current transmission from the long baseline, or None."""
+        if not _grid_lt or len(_lt) < 12:
+            return None
+        ks = np.array([h[0] for h in _lt], np.float64); ps = np.array([h[1] for h in _lt], np.float64)
+        if ks.max() - ks.min() < 24:
+            return None
+        f = _robust_line(ks, ps, 8.0, min_keep=10)
+        if f is None:
+            return None
+        if not (_r_lo <= f[1] <= _r_hi):
+            return None
+        return float(f[1]), f[2]
+
+    def _lt_rate():
+        """Robust long-baseline samples/symbol of the current transmission (else the last one's), or None."""
+        f = _lt_fit()
+        return f[0] if f is not None else _lt_last[0]
+    # mf_whiten: pre-whiten against the room's noise spectrum (NoiseWhitener); the MF assumes white noise
+    _whiten = (NoiseWhitener(fs, f_min, f_max, hist_s=float(cfg.get("mf_whiten_hist_s", 8.0)))
+               if bool(cfg.get("mf_whiten", True)) else None)
+    if _whiten is not None:
+        print(f"MF_WHITEN hist={cfg.get('mf_whiten_hist_s', 8.0)}s ntap={_whiten.ntap} "
+              f"delay={_whiten.ntap // 2}smp", flush=True)
 
     def _read_more():
         nonlocal buf, total_abs, eos, peak_rms
@@ -1104,6 +1342,8 @@ def decode_longsym_mf(cfg, stop_event=None):
             eos = True; return 0
         if _capture is not None:
             _capture.append(chunk.copy())
+        if _whiten is not None:
+            chunk = _whiten.process(chunk)
         r = float(np.sqrt(np.mean(chunk ** 2)))
         if r > peak_rms:
             peak_rms = r
@@ -1147,6 +1387,7 @@ def decode_longsym_mf(cfg, stop_event=None):
             _env_refs = (nf, [np.fft.rfft(r[::-1], nf) for r in
                               (up_ref, _quad(up_ref), down_ref, _quad(down_ref))])
         X = np.fft.rfft(np.asarray(x, np.float64), nf)
+        X = spec_clip(X, _band_bins(nf, _env_refs[1][0]), spec_clip_k)
         c = [np.fft.irfft(X * R, nf)[:len(x)] for R in _env_refs[1]]
         return np.hypot(c[0], c[1]), np.hypot(c[2], c[3])
 
@@ -1181,7 +1422,71 @@ def decode_longsym_mf(cfg, stop_event=None):
         d = float(np.mean(ds))
         return d if abs(d) > track_search else None
 
-    def _rescan(sym_end, live_b, live_c):
+    def _fold_scan(sym_now):
+        """Integrated re-phase: (delta_smp, samples/symbol, z) of a weak but regular chirp train, from the MF
+        envelope of the last _fold_syms slots summed slot by slot, or None.  The slots are folded back from the
+        current symbol's prediction at several clock rates -- the grid's, the seeded / measured sender clock,
+        nominal, the long-baseline fit -- because a grid fitted on a few odd peaks (the tail of another
+        station's burst) can be thousands of ppm off, and a fold at that rate smears the train away.  Returned
+        when the train is off the tracking window, or on it at a rate visibly better than the grid's."""
+        half = sps_eff // 2
+        pred_now = grid_t0 + sym_now * grid_sps
+        rates = [float(grid_sps), float(cfg.get("mf_grid_sps_seed") or sps_eff), float(sps_eff)]
+        _r = _lt_rate()
+        if _r:
+            rates.append(float(_r))
+        uniq = []
+        for r in rates:
+            if all(abs(r - u) > 0.25 for u in uniq) and _r_lo <= r <= _r_hi:
+                uniq.append(r)
+        span = (_fold_syms - 1) * max(uniq)
+        a = int(pred_now - span) - 1 - half - 8
+        b = int(pred_now) + half + 8
+        while total_abs < b + 8 and not eos:
+            if _read_more() == 0:
+                break
+        a0, x = _rh_slice(a - sps, b)
+        if x is None or len(x) < _fold_syms * sps_eff:
+            return None
+        eu, ed = _envelope(x)
+        env = np.maximum(eu, ed)
+        best = None
+        for r in uniq:
+            prof = np.zeros(2 * half); m = 0
+            for i in range(_fold_syms):
+                lo = int(round(pred_now - i * r)) - 1 - a0 - half
+                if lo < 0 or lo + 2 * half > len(env):
+                    continue
+                prof += env[lo:lo + 2 * half]; m += 1
+            if m < max(6, _fold_syms // 2):
+                continue
+            med = float(np.median(prof)); mad = 1.4826 * float(np.median(np.abs(prof - med))) + 1e-12
+            j = int(np.argmax(prof)); z = (prof[j] - med) / mad
+            if best is None or z > best[2]:
+                best = (float(j - half), r, z, m, prof[j] / m)
+        if best is None:
+            return None
+        d, r, z, m, pk = best
+        # Per-slot strength of the folded train against the envelope floor (the _lost_scan statistic).  The fold
+        # is for trains too weak for single chirps; a strong one is _lost_scan's and the strong-symbol gate's --
+        # there a low strong fraction is a misaligned grid or payload content, and a fold re-phase or a waived
+        # gate admits wrong-phase preambles (3-node mesh corpus, 41 dB: -11 packets).  Weak trains fold at a
+        # ratio of ~2-5, the mesh's at ~70.
+        ratio = pk / (float(np.median(env)) + 1e-12)
+        if _fold_dbg:
+            print(f"MF_FOLD_DBG sym={sym_now} slots={m} z={z:.1f} ratio={ratio:.1f} delta={int(d)} "
+                  f"ppm={(r / sps_eff - 1) * 1e6:+.0f} grid_ppm={(grid_sps / sps_eff - 1) * 1e6:+.0f}", flush=True)
+        if z < _fold_z or ratio >= _fold_weak:
+            return None                     # no train, or one strong enough for the single-chirp re-phase
+        if abs(d) <= track_search:
+            _fold_ok[0] = sym_now
+            if abs(r - grid_sps) * _fold_syms <= decide_search / 2:
+                return None                 # on the train, at a rate as good as the grid's
+        print(f"MF_FOLD sym={sym_now} slots={m} z={z:.1f} delta={int(d)}smp "
+              f"ppm={(r / sps_eff - 1) * 1e6:+.0f} (grid {(grid_sps / sps_eff - 1) * 1e6:+.0f})", flush=True)
+        return d, r, z
+
+    def _rescan(sym_end, live_b, live_c, offsets=None):
         """Tier 3: the chunk whose last payload symbol is ``sym_end`` failed its CRC on the live
         grid.  Re-read it from its own retained audio, simple to complex, and stop at the first
         CRC-valid alignment:
@@ -1195,8 +1500,33 @@ def decode_longsym_mf(cfg, stop_event=None):
         import itertools
         fp = (lambda b, c: _pipeline(b, c))
 
+        # Impulse-hit symbols (a knock, a click: broadband, far louder than the chirps) are decided with the
+        # same confidence as clean ones -- the up/down contrast of noise is ~random but not small -- so a
+        # least-confident chase never reaches them (laptops 2026-11-19: a 1 s click over 4 payload symbols, a
+        # frame plain to the eye lost).  Their audio energy gives them away: symbols over 2x the payload's
+        # median energy are chased first, loudest first, up to _chase_hot (2^5 trials behind a CRC-16).
+        pay0_ = sym_end - frame_symbols + 1
+        hot = []
+        try:
+            ea = int(grid_t0 + (pay0_ - 1) * grid_sps) - sps
+            eb = int(grid_t0 + sym_end * grid_sps)
+            ea0, ex = _rh_slice(ea, eb)
+            if ex is not None and len(ex) >= frame_symbols * sps_eff // 2:
+                E = []
+                for k in range(pay0_, sym_end + 1):
+                    p_ = int(round(grid_t0 + k * grid_sps)) - ea0
+                    seg_ = ex[max(0, p_ - sps):max(0, p_)]
+                    E.append(float(np.mean(seg_.astype(np.float64) ** 2)) if seg_.size else 0.0)
+                E = np.asarray(E)
+                med = float(np.median(E)) if E.size else 0.0
+                if med > 0:
+                    hot = [int(i) for i in np.argsort(-E) if E[i] > 2.0 * med][:_chase_hot]
+        except Exception:
+            hot = []
+
         def chase(bits, confs, tag):
-            order = sorted(range(len(bits)), key=lambda i: abs(confs[i]))[:_chase_max]
+            rest = [i for i in sorted(range(len(bits)), key=lambda i: abs(confs[i])) if i not in hot]
+            order = [i for i in hot if i < len(bits)] + rest[:max(0, _chase_max - len(hot)) if hot else _chase_max]
             for r in range(1, len(order) + 1):
                 for idx in itertools.combinations(order, r):
                     fb = list(bits)
@@ -1207,7 +1537,7 @@ def decode_longsym_mf(cfg, stop_event=None):
                         return dict(ok=True, seq=seq_, dat=dat_, how=f"{tag}_flip{r}")
             return None
 
-        got = chase(live_b, live_c, "live")
+        got = chase(live_b, live_c, "live") if live_b is not None else None
         if got:
             return {**got, "grid": None, "pts": 0, "d": 0}
         # fit over the chunk's whole transmission (training run-in + preamble + payload), decide far
@@ -1267,7 +1597,7 @@ def decode_longsym_mf(cfg, stop_event=None):
                 c_, _pk, _snr, _w = _mf_symbol(x[lo:hi], sps + track_search)
                 bits[k] = 1 if c_ >= 0 else 0; confs[k] = c_
             pay0 = sym_end - frame_symbols + 1
-            for d in _rescan_offsets:
+            for d in (_rescan_offsets if offsets is None else offsets):
                 rng_ = range(pay0 + d, sym_end + 1 + d)
                 if not all(k in bits for k in rng_):
                     continue
@@ -1277,7 +1607,7 @@ def decode_longsym_mf(cfg, stop_event=None):
                             sum(1 for i, k in enumerate(pre_k) if bits[k] == preamble[i]) / P < bark_thr):
                         continue
                 fb = [bits[k] for k in rng_]; fc = [confs[k] for k in rng_]
-                if tag == "live" and d == 0:
+                if tag == "live" and d == 0 and live_b is not None:
                     continue                     # identical to the live decision (step 1)
                 ok_, seq_, dat_, _ = fp(fb, fc)
                 if not ok_ and d == 0:
@@ -1318,6 +1648,7 @@ def decode_longsym_mf(cfg, stop_event=None):
             # (see retro_back_syms above).  Always contiguous and immediately
             # before buf, i.e. covers abs [buf_start - len(retro_buf), buf_start).
             retro_buf = np.zeros(0, dtype=np.float32)
+            _acq_scan0 = buf_start
             while True:
                 if (stop_event is not None and stop_event.is_set() and eos):
                     break
@@ -1330,7 +1661,7 @@ def decode_longsym_mf(cfg, stop_event=None):
                     if eos:
                         break
                     continue
-                up_e, dn_e = corr.correlate(buf)
+                up_e, dn_e = _correlate(buf)
                 comb = np.maximum(up_e[:len(buf)], dn_e[:len(buf)])
                 peak_idx = int(np.argmax(comb)) if comb.size else 0
                 mx  = float(comb[peak_idx]) if comb.size else 0.0
@@ -1412,6 +1743,11 @@ def decode_longsym_mf(cfg, stop_event=None):
                           f"(need {acq_confirm_contrast:.2f}) "
                           f"-> {'ACCEPT' if accept else 'REJECT'}", flush=True)
 
+                if (not accept and _blind_s > 0 and len(buf) >= 2 * sps
+                        and buf_start + len(buf) - _acq_scan0 >= _blind_s * fs):
+                    accept = True
+                    print(f"MF_ACQUIRE_BLIND after {(buf_start + len(buf) - _acq_scan0) / fs:.1f}s "
+                          f"without a single-chirp acquisition", flush=True)
                 if not accept:
                     drop = max(0, len(buf) - 2 * sps_eff)
                     if drop and _retro_cap:
@@ -1456,6 +1792,7 @@ def decode_longsym_mf(cfg, stop_event=None):
                 _frame_doubt = 0
                 _lost_run = 0
                 hist     = deque(maxlen=hist_len)
+                _lt.clear()
                 stream_bits = []; stream_confs = []
                 # Running noise |conf| baseline for the preamble cstr gate:
                 # fed only by weak (noise-like) symbols so continuous strong
@@ -1545,6 +1882,8 @@ def decode_longsym_mf(cfg, stop_event=None):
                     found_abs = left + pk
                     strong = snr_db >= acq_min_snr
                     snr_log.append(snr_db)
+                    if _bounded and len(snr_log) > 2 * (frame_symbols + P + 8):
+                        del snr_log[:-(frame_symbols + P + 8)]
                     if not strong:
                         # Weak symbol => the MF up/down discrimination here is
                         # noise-like; feed the noise |conf| baseline used by
@@ -1573,6 +1912,15 @@ def decode_longsym_mf(cfg, stop_event=None):
                                   f"ended, lattice dropped", flush=True)
                             _last_pre_sym = None
                             _post_gap = True
+                            _tx_frames = 0
+                            _r_lt = _lt_rate()
+                            if _r_lt is not None:
+                                # keep this symbol's prediction where it is, coast on the measured clock
+                                grid_t0 = float(pred_abs) - sym * _r_lt
+                                grid_sps = _r_lt
+                                _lt_last[0] = _r_lt
+                                hist.clear()
+                            _lt.clear()
                             _hook(_on_ev_hook, {"event": "cadence_drop", "sym": sym})
                     else:
                         _weak_run = 0
@@ -1627,17 +1975,30 @@ def decode_longsym_mf(cfg, stop_event=None):
                     _lv_seen += 1
                     if strong and abs(found_abs - pred_abs) <= track_search:
                         hist.append((sym, found_abs))
+                        _lt.append((sym, found_abs))
                         if len(hist) >= 6 and (sym % refit_every == 0):
                             ks = np.array([h[0] for h in hist], dtype=np.float64)
                             ps = np.array([h[1] for h in hist], dtype=np.float64)
                             A = np.vstack([np.ones_like(ks), ks]).T
-                            coef, *_ = np.linalg.lstsq(A, ps, rcond=None)
-                            resid = ps - (coef[0] + coef[1] * ks)
-                            keepm = np.abs(resid) <= max(track_search * 0.5,
-                                                         3 * np.std(resid) + 1)
-                            if keepm.sum() >= 4:
-                                coef, *_ = np.linalg.lstsq(A[keepm], ps[keepm],
-                                                           rcond=None)
+                            _rf = _robust_line(ks, ps, _fit_floor) if _grid_robust else None
+                            if _rf is not None:
+                                _c0, _c1, _se1, _kp = _rf
+                                _lf = _lt_fit()
+                                if _lf is not None:
+                                    _w1 = 1.0 / (_se1 ** 2 + 1e-12); _w2 = 1.0 / (_lf[1] ** 2 + 1e-12)
+                                    _c1 = (_c1 * _w1 + _lf[0] * _w2) / (_w1 + _w2)
+                                    _c0 = float(np.median(ps[_kp] - _c1 * ks[_kp]))
+                                coef = (_c0, _c1)
+                            else:
+                                coef, *_ = np.linalg.lstsq(A, ps, rcond=None)
+                                resid = ps - (coef[0] + coef[1] * ks)
+                                keepm = np.abs(resid) <= max(track_search * 0.5,
+                                                             3 * np.std(resid) + 1)
+                                if keepm.sum() >= 4:
+                                    coef, *_ = np.linalg.lstsq(A[keepm], ps[keepm],
+                                                               rcond=None)
+                            # +-2 %, not _max_ppm: the slope absorbs a hop onto another station's phase in a
+                            # busy mesh, and clipping it there cost a third of the 3-node corpus's packets.
                             grid_sps = float(np.clip(coef[1], sps_eff * 0.98,
                                                      sps_eff * 1.02))
                             grid_t0  = float(coef[0])
@@ -1666,9 +2027,18 @@ def decode_longsym_mf(cfg, stop_event=None):
                     if _lost_syms and _lost_run >= _lost_syms and _rh_keep:
                         _lost_run = 0
                         _ld = _lost_scan(sym)
+                        _fr = None
+                        if _ld is None and _fold_syms and state == "SEARCH":
+                            _fr = _fold_scan(sym)
+                            if _fr is not None:
+                                _ld = _fr[0]
                         if _ld is not None:
-                            grid_t0 += _ld
-                            hist.clear()
+                            if _fr is not None:          # the fold's rate, anchored at this symbol
+                                _pn = grid_t0 + sym * grid_sps + _ld
+                                grid_sps = float(_fr[1]); grid_t0 = _pn - sym * grid_sps
+                            else:
+                                grid_t0 += _ld
+                            hist.clear(); _lt.clear(); _tx_frames = 0
                             if state == "SEARCH":
                                 stream_bits = []; stream_confs = []
                             _last_pre_sym = None
@@ -1694,7 +2064,7 @@ def decode_longsym_mf(cfg, stop_event=None):
                         _lv_seen = 0
                         _lv_delta = None
                         if len(buf) >= 2 * sps:
-                            _rp_u, _rp_d = corr.correlate(buf)
+                            _rp_u, _rp_d = _correlate(buf)
                             _rp = np.maximum(_rp_u[:len(buf)], _rp_d[:len(buf)])
                             if _rp.size:
                                 _rp_pk = int(np.argmax(_rp))
@@ -1714,7 +2084,7 @@ def decode_longsym_mf(cfg, stop_event=None):
                             # Confirmed on two consecutive windows: re-phase.
                             grid_t0 += _lv_delta
                             grid_sps = float(sps_eff)
-                            hist.clear()
+                            hist.clear(); _lt.clear(); _tx_frames = 0
                             stream_bits = []; stream_confs = []
                             _conf_bg = 0.25
                             _lv_pending = None
@@ -1739,6 +2109,8 @@ def decode_longsym_mf(cfg, stop_event=None):
                                   f"awaiting confirmation", flush=True)
 
                     stream_bits.append(bit); stream_confs.append(c)
+                    if _bounded and len(stream_bits) > 4 * (P + W + 4):
+                        del stream_bits[:-(P + W + 4)]; del stream_confs[:-(P + W + 4)]
                     _strong_hist.append(bool(strong))
 
                     if state == "SEARCH":
@@ -1856,6 +2228,14 @@ def decode_longsym_mf(cfg, stop_event=None):
                                              if s >= acq_min_snr) / P
                                          if len(_pre_snr) >= P else 1.0)
                             _pre_strong_ok = _pre_frac >= pre_strong_frac
+                            # A fold scan within the last frame period found the grid ON a chirp train
+                            # (z >= mf_fold_relock_z at |delta| <= track_search): the preamble's symbols are
+                            # weak, not noise.  The Barker match, cstr, cadence and the CRC still decide.
+                            if (not _pre_strong_ok and _fold_syms
+                                    and sym - _fold_ok[0] <= max(_fold_syms, _frame_period or 0)):
+                                _pre_strong_ok = True
+                                print(f"MF_PRE_FOLD_OK sym={sym} strong={_pre_frac:.2f} "
+                                      f"train confirmed at sym {_fold_ok[0]}", flush=True)
                             # ── Frame-cadence guard ──────────────────────────
                             # bark_thr is deliberately loose (0.80 = 11/13) so a
                             # cold-start frame whose preamble lands on a still-
@@ -2008,6 +2388,7 @@ def decode_longsym_mf(cfg, stop_event=None):
                             fsnr = (float(np.mean(snr_log[-frame_symbols:]))
                                     if snr_log else 0.0)
                             _how = "live"
+                            _end_d = 0       # a re-scan that found the real preamble d symbols on
                             if not ok and _do_rescan:
                                 # tier 3: the chunk failed on the live grid -- re-scan its audio
                                 _t3 = time.perf_counter()
@@ -2022,6 +2403,7 @@ def decode_longsym_mf(cfg, stop_event=None):
                                                     "doubt": _frame_doubt})
                                 if _rs and _rs["ok"]:
                                     ok, seq, dat, rs_fail = True, _rs["seq"], _rs["dat"], None
+                                    _end_d = int(_rs.get("d") or 0)
                                     diag["rescued"] = diag.get("rescued", 0) + 1
                                     if _rs.get("d") and _last_pre_sym is not None:
                                         # the accepted preamble was a false lock: the cadence
@@ -2033,6 +2415,42 @@ def decode_longsym_mf(cfg, stop_event=None):
                                     # next lock must clear the post-gap 12/13 bar instead)
                                     _last_pre_sym = None
                                     _post_gap = True
+                            _pe = sym + _end_d - _frame_period
+                            if (ok and _prev_frame and _do_rescan
+                                    and (_last_fr_end is None or _pe - _last_fr_end > _frame_period // 2)):
+                                _sv = (grid_t0, grid_sps, list(hist))
+                                _t3 = time.perf_counter()
+                                _pr = _rescan(_pe, None, None, offsets=[0, -1, 1, -2, 2])
+                                grid_t0, grid_sps = _sv[0], _sv[1]
+                                hist.clear(); hist.extend(_sv[2])
+                                _phow = "lost" if not _pr else _pr["how"]
+                                print(f"MF_PREV_FRAME sym={_pe} result={_phow} "
+                                      f"{time.perf_counter() - _t3:.2f}s", flush=True)
+                                if (_pr and _pr["ok"]
+                                        and (not _dedupe or _pr["seq"] not in _decoded_seqs)):
+                                    _pd = _pr["dat"]
+                                    _frame_rec = {"seq": _pr["seq"],
+                                                  "text": _pd.decode("utf-8", errors="replace"),
+                                                  "bytes_hex": _pd.hex(),
+                                                  "at_sample": int(round(grid_t0 + _pe * grid_sps)),
+                                                  "grid_sps": round(float(_lt_rate() or grid_sps), 3),
+                                                  "snr_db": round(fsnr, 1),
+                                                  "source": f"mf_prev_{_phow}", "doubt": 0}
+                                    decoded_frames.append(_frame_rec)
+                                    _decoded_seqs.add(_pr["seq"]); frames_decoded += 1
+                                    diag["prev_frames"] = diag.get("prev_frames", 0) + 1
+                                    if _on_frame is not None:
+                                        try:
+                                            _on_frame(dict(_frame_rec))
+                                        except Exception as _ofe:
+                                            print(f"on_frame hook error: {_ofe}", flush=True)
+                                    print(f"MF_FRAME seq={_pr['seq']} text={_frame_rec['text']} "
+                                          f"(previous frame, {_phow})", flush=True)
+                                    _hook(_on_ev_hook, {"event": "frame", "sym": _pe, "seq": _pr["seq"],
+                                                        "end_sym": _pe + int(_pr.get("d") or 0),
+                                                        "how": f"prev_{_phow}", "snr_db": fsnr,
+                                                        "grid_sps": float(_lt_rate() or grid_sps),
+                                                        "doubt": 0})
                             if ok and (not _dedupe or seq not in _decoded_seqs):
                                 # The frame CRC has already validated integrity.
                                 # Payloads may be arbitrary BINARY (modem-layer
@@ -2057,11 +2475,13 @@ def decode_longsym_mf(cfg, stop_event=None):
                                 _frame_rec = {"seq": seq, "text": txt,
                                               "bytes_hex": dat.hex(),
                                               "at_sample": _at_sample,
-                                              "grid_sps": round(float(grid_sps), 3),
+                                              "grid_sps": round(float(_lt_rate() or grid_sps), 3),
                                               "snr_db": round(fsnr, 1),
                                               "source": "mf" if _how == "live" else f"mf_{_how}",
                                               "doubt": _frame_doubt}
                                 decoded_frames.append(_frame_rec)
+                                if _bounded and len(decoded_frames) > 512:
+                                    del decoded_frames[:-256]
                                 _decoded_seqs.add(seq); frames_decoded += 1
                                 if _on_frame is not None:
                                     try:
@@ -2086,9 +2506,12 @@ def decode_longsym_mf(cfg, stop_event=None):
                                 # ── [D] frame telemetry ──────────────────
                                 _send({"t": "frame", "seq": seq,
                                        "n": frames_decoded, "sc": sym})
+                                # end_sym: where the frame really ended -- the live symbol
+                                # count plus the preamble offset a tier 3 refit moved it by
                                 _hook(_on_ev_hook, {"event": "frame", "sym": sym, "seq": seq,
+                                                    "end_sym": sym + _end_d,
                                                     "how": _how, "snr_db": fsnr,
-                                                    "grid_sps": float(grid_sps),
+                                                    "grid_sps": float(_lt_rate() or grid_sps),
                                                     "doubt": _frame_doubt})
                             elif not (ok and seq in _decoded_seqs):
                                 frames_errored += 1
@@ -2099,6 +2522,8 @@ def decode_longsym_mf(cfg, stop_event=None):
                                                     "reason": "rs" if rs_fail else "crc",
                                                     "snr_db": fsnr, "doubt": _frame_doubt,
                                                     "at": int(round(grid_t0 + sym * grid_sps))})
+                            _tx_frames += 1
+                            _last_fr_end = sym + _end_d
                             state = "SEARCH"
                             if expected_frames and frames_decoded >= expected_frames:
                                 break

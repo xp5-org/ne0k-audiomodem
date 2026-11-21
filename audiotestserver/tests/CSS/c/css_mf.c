@@ -19,6 +19,10 @@ struct css_mf {
     float    *env;             /* max_win                                     */
     float    *msc;             /* max_win — median scratch                    */
     int      *seg_off;         /* seg_M                                       */
+    float    *mag;             /* nbin — window spectrum magnitude (spec clip)  */
+    float    *bsc;             /* nbin — band-median scratch                  */
+    unsigned char *band;       /* nbin — in-band bins of the template          */
+    float     clip_k;          /* spectral clip at clip_k x in-band median; 0 off */
 };
 
 static size_t al8(size_t v) { return (v + 7u) & ~(size_t)7u; }
@@ -52,7 +56,9 @@ size_t css_mf_workspace(int sps, int track_search, int seg_M, int seg_trim,
          + al8((size_t)nfft * sizeof(float))
          + al8((size_t)max_win * sizeof(float)) * 4          /* tot_u/d, env, msc */
          + al8((size_t)ntop * max_win * sizeof(float)) * 2   /* top_u, top_d      */
-         + al8((size_t)seg_M * sizeof(int));
+         + al8((size_t)seg_M * sizeof(int))
+         + al8((size_t)nbin * sizeof(float)) * 2             /* mag, bsc          */
+         + al8((size_t)nbin);                                /* band              */
 }
 
 int css_mf_init(css_mf **out, void *mem, size_t memlen,
@@ -83,7 +89,11 @@ int css_mf_init(css_mf **out, void *mem, size_t memlen,
     m->msc   = (float *)p;   p += al8((size_t)max_win * sizeof(float));
     m->top_u = (float *)p;   p += al8((size_t)ntop_max * max_win * sizeof(float));
     m->top_d = (float *)p;   p += al8((size_t)ntop_max * max_win * sizeof(float));
-    m->seg_off = (int *)p;
+    m->seg_off = (int *)p;   p += al8((size_t)seg_M * sizeof(int));
+    m->mag   = (float *)p;   p += al8((size_t)nbin * sizeof(float));
+    m->bsc   = (float *)p;   p += al8((size_t)nbin * sizeof(float));
+    m->band  = (unsigned char *)p;
+    m->clip_k = 2.0f;
 
     m->sps = sps; m->track = track_search; m->decide = decide_search;
     m->seg_M = seg_M; m->seg_trim = seg_trim; m->keep = keep; m->ntop = ntop;
@@ -105,9 +115,23 @@ int css_mf_init(css_mf **out, void *mem, size_t memlen,
         for (t = 0; t < L; t++) m->tmp[t] = dn_ref[sps - 1 - a - t];
         css_rfft(&m->fft, m->tmp, m->Fseg + (size_t)(seg_M + mi) * nbin);
     }
+    /* In-band bins: the whole reversed up template's spectrum >= -20 dB of its peak (as css_decoder._band_bins). */
+    {
+        float pk = 0.0f;
+        for (i = 0; i < nfft; i++) m->tmp[i] = (i < sps) ? up_ref[sps - 1 - i] : 0.0f;
+        css_rfft(&m->fft, m->tmp, m->Xmul);
+        for (i = 0; i < nbin; i++) {
+            float v = css_sqrtf(m->Xmul[i].re * m->Xmul[i].re + m->Xmul[i].im * m->Xmul[i].im);
+            m->mag[i] = v;
+            if (v > pk) pk = v;
+        }
+        for (i = 0; i < nbin; i++) m->band[i] = (unsigned char)(m->mag[i] >= 0.1f * pk);
+    }
     *out = m;
     return 0;
 }
+
+void css_mf_set_clip(css_mf *m, float k) { if (m) m->clip_k = (k > 0.0f) ? k : 0.0f; }
 
 int css_mf_nfft(const css_mf *m) { return m ? m->nfft : 0; }
 
@@ -148,6 +172,58 @@ static float quickselect(float *a, int n, int k)
     return a[k];
 }
 
+/* Clip the in-band spectrum where it spikes over its own neighbourhood (css_decoder.spec_clip): each in-band bin,
+ * smoothed as the max over +-2 bins (circular, as np.roll), is limited to clip_k x the median of its block of
+ * B consecutive in-band bins (~200 Hz at 48 kHz), phase kept.  A tone is a spike a few bins wide and is cut to the
+ * level around it; a chirp -- even half inside the window -- is a plateau and sets its own block median. */
+static void spec_clip(css_mf *m)
+{
+    int nbin = m->nbin, i, d, nb = 0, B, j0;
+    float bin_hz;
+    if (m->clip_k <= 0.0f) return;
+    for (i = 0; i < nbin; i++)
+        m->mag[i] = css_sqrtf(m->Xin[i].re * m->Xin[i].re + m->Xin[i].im * m->Xin[i].im);
+    for (i = 0; i < nbin; i++) if (m->band[i]) nb++;
+    if (nb < 4) return;
+    bin_hz = 24000.0f / (float)(nbin - 1);
+    B = (int)(200.0f / bin_hz + 0.5f);
+    if (B < 8) B = 8;
+    /* walk the in-band bins in order, one block of B at a time */
+    i = 0;
+    while (i < nbin) {
+        int cnt = 0, k;
+        float ref, lim;
+        while (i < nbin && !m->band[i]) i++;
+        j0 = i;
+        for (k = i; k < nbin && cnt < B; k++)
+            if (m->band[k]) m->bsc[cnt++] = m->mag[k];
+        if (cnt == 0) break;
+        if (cnt & 1) ref = quickselect(m->bsc, cnt, cnt / 2);
+        else {
+            float a1 = quickselect(m->bsc, cnt, cnt / 2 - 1);
+            float a2 = quickselect(m->bsc, cnt, cnt / 2);
+            ref = 0.5f * (a1 + a2);
+        }
+        lim = m->clip_k * (ref + 1e-30f);
+        cnt = 0;
+        for (k = j0; k < nbin && cnt < B; k++) {
+            float sm = 0.0f;
+            if (!m->band[k]) continue;
+            cnt++;
+            for (d = -2; d <= 2; d++) {
+                int j = k - d;
+                if (j < 0) j += nbin; else if (j >= nbin) j -= nbin;
+                if (m->mag[j] > sm) sm = m->mag[j];
+            }
+            if (sm > lim) {
+                float g = lim / (sm + 1e-30f);
+                m->Xin[k].re *= g; m->Xin[k].im *= g;
+            }
+        }
+        i = k;
+    }
+}
+
 int css_mf_run(css_mf *m, const float *win, int n, int centre, css_mf_out *out)
 {
     int nbin = m->nbin, nfft = m->nfft, ntop = m->ntop, i, mi, k;
@@ -158,6 +234,7 @@ int css_mf_run(css_mf *m, const float *win, int n, int centre, css_mf_out *out)
 
     for (i = 0; i < nfft; i++) m->tmp[i] = (i < n) ? win[i] : 0.0f;
     css_rfft(&m->fft, m->tmp, m->Xin);
+    spec_clip(m);
 
     for (k = 0; k < n; k++) { m->tot_u[k] = 0.0f; m->tot_d[k] = 0.0f; }
     for (i = 0; i < ntop; i++)

@@ -28,9 +28,11 @@
 #ifdef CSS_C89_MATH
 #define css_fabsf(x)  ((float)fabs((double)(x)))
 #define css_log10f(x) ((float)log10((double)(x)))
+#define css_sqrtf(x)  ((float)sqrt((double)(x)))
 #else
 #define css_fabsf(x)  fabsf(x)
 #define css_log10f(x) log10f(x)
+#define css_sqrtf(x)  sqrtf(x)
 #endif
 
 typedef struct { float re, im; } css_cpx;
