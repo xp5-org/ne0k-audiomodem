@@ -107,12 +107,17 @@ int plat_next(PEvent *e)
 int plat_wait(int fd)
 {
     fd_set r;
-    int xf = ConnectionNumber(dpy), mx = xf;
+    struct timeval tv;
+    int xf = ConnectionNumber(dpy), mx = xf, i, rc;
     if (XPending(dpy)) return 0;
     FD_ZERO(&r); FD_SET(xf, &r);
     if (fd >= 0) { FD_SET(fd, &r); if (fd > mx) mx = fd; }
-    if (select(mx + 1, &r, 0, 0, 0) < 0) return 0;
-    return fd >= 0 && FD_ISSET(fd, &r);
+    for (i = 0; i < PLAT_NFD; i++) if (plat_fds[i] >= 0) { FD_SET(plat_fds[i], &r); if (plat_fds[i] > mx) mx = plat_fds[i]; }
+    tv.tv_sec = plat_timeout_ms / 1000; tv.tv_usec = (plat_timeout_ms % 1000) * 1000;
+    rc = select(mx + 1, &r, 0, 0, plat_timeout_ms > 0 ? &tv : 0);
+    if (rc < 0) return 0;
+    if (rc == 0) return 1;                                   /* the timer */
+    return !FD_ISSET(xf, &r) || rc > 1;
 }
 
 void plat_present(const unsigned int *fb, int w, int h)

@@ -222,21 +222,27 @@ int plat_next(PEvent *e)
 
 int plat_wait(int fd)
 {
+    int i, mx = fd, any = fd >= 0, waited = 0;
+    for (i = 0; i < PLAT_NFD; i++) if (plat_fds[i] >= 0) { any = 1; if (plat_fds[i] > mx) mx = plat_fds[i]; }
     for (;;) {
         void *pool = objc_autoreleasePoolPush();
         id ev = MSG(MsgNext)(app, S("nextEventMatchingMask:untilDate:inMode:dequeue:"), ~0UL,
-                             MSG(MsgIdD)((id)C("NSDate"), S("dateWithTimeIntervalSinceNow:"), fd >= 0 ? 0.02 : 1.0),
+                             MSG(MsgIdD)((id)C("NSDate"), S("dateWithTimeIntervalSinceNow:"), any || plat_timeout_ms > 0 ? 0.02 : 1.0),
                              NSDefaultRunLoopMode, 1);
         if (ev) pending = MSG(MsgId)(ev, S("retain"));
         objc_autoreleasePoolPop(pool);
         if (pending) return 0;
-        if (fd >= 0) {
+        if (any) {
             fd_set r;
             struct timeval tv;
-            FD_ZERO(&r); FD_SET(fd, &r);
+            FD_ZERO(&r);
+            if (fd >= 0) FD_SET(fd, &r);
+            for (i = 0; i < PLAT_NFD; i++) if (plat_fds[i] >= 0) FD_SET(plat_fds[i], &r);
             tv.tv_sec = 0; tv.tv_usec = 0;
-            if (select(fd + 1, &r, 0, 0, &tv) > 0) return 1;
+            if (select(mx + 1, &r, 0, 0, &tv) > 0) return 1;
         }
+        waited += 20;
+        if (plat_timeout_ms > 0 && waited >= plat_timeout_ms) return 1;     /* the timer */
     }
 }
 

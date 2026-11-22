@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* Copyright (c) 2026 XP5-ORG */
-/* i586_libgcc.c -- the two 64-bit division helpers musl pulls from libgcc.  The distro libgcc.a is built
+/* i586_libgcc.c -- the 64-bit division helpers musl pulls from libgcc.  The distro libgcc.a is built
  * with CET (endbr32) and cmov, which #UD on a P54C; defining them here keeps libgcc.a's members out of the link.
  * Plain shift-subtract: slow but only reached from printf/strtol, never the DSP path.  C89 (long long is
  * a common extension, no -pedantic diagnostics wanted for it). */
@@ -27,4 +27,12 @@ s64 __divmoddi4(s64 n, s64 d, s64 *rem)
     q = __udivmoddi4(un, ud, &r);
     if (rem) *rem = nn ? -(s64)r : (s64)r;
     return nn != dn ? -(s64)q : (s64)q;
+}
+
+/* css_pfft.c's Bluestein chirp table (k*k mod 2N, once at init) */
+s64 __moddi3(s64 n, s64 d)
+{
+    s64 r;
+    __divmoddi4(n, d, &r);
+    return r;
 }

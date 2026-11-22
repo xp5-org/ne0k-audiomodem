@@ -21,13 +21,19 @@ STRICT="-std=c89 -pedantic -Wall -Wextra -Wdeclaration-after-statement -DOFDM_C8
 if [ -n "$MUSL_PREFIX" ]; then NOSTART="-nostartfiles"; CRT0="$MUSL_PREFIX/lib/crt1.o $MUSL_PREFIX/lib/crti.o"; CRTN="$MUSL_PREFIX/lib/crtn.o"; else NOSTART=; CRT0=; CRTN=; fi
 INC="-I$O -I$T/c -I$T/CSS/c -I$HERE"
 CORES="$O/ofdm_cfg.c $O/ofdm_dem.c $O/ofdm_fft.c $O/ofdm_mod.c $O/ofdm_sym.c $O/ofdm_sync.c \
-$O/ofdm_frame.c $O/ofdm_dx.c $O/ofdm_acq.c $O/ofdm_probe.c $T/c/rs255.c $T/CSS/c/css_enc.c"
-APP="$HERE/i586_libgcc.c $HERE/dsp.c $HERE/selftest.c $HERE/bench.c $HERE/main.c $HERE/plat_fb.c"
+$O/ofdm_frame.c $O/ofdm_dx.c $O/ofdm_acq.c $O/ofdm_probe.c $O/ofdm_rxs.c $O/ofdm_rxf.c $T/c/rs255.c $T/CSS/c/css_enc.c"
+# css_pll (the C CSS receiver, port of css_decoder.decode()) is C99: built apart, linked in for CSSBENCH
+C="$T/CSS/c"
+PLL="$C/css_pll.c $C/css_corr.c $C/css_pllaux.c $C/css_retro.c $C/css_pfft.c $C/css_trk.c $C/css_dec.c"
+APP="$HERE/i586_libgcc.c $HERE/dsp.c $HERE/selftest.c $HERE/bench.c $HERE/bench_css.c $HERE/main.c $HERE/aio.c $HERE/css_live.c $HERE/drift.c $HERE/ranging.c $HERE/plat_fb.c"
 S="$WORK/stage/ne0k-nuklear"; BIN="$S/ne0k-nuklear"
 rm -rf "$WORK"; mkdir -p "$S/src" "$S/demos/udp_chat" "$OUT"
 
+echo "== compile css_pll (C99, i586) =="
+mkdir -p "$WORK/pll"; PLLO=
+for f in $PLL; do o="$WORK/pll/$(basename "$f" .c).o"; $CC -std=c99 -O2 $CPU -ffunction-sections -fdata-sections -I$C -I$T/c -c "$f" -o "$o"; PLLO="$PLLO $o"; done
 echo "== compile (strict C89, i586 static, framebuffer) =="
-$CC $STRICT -O2 $CPU -static -ffunction-sections -fdata-sections -Wl,--gc-sections $NOSTART $INC $CRT0 $CORES $APP -lm $CRTN -o "$BIN"
+$CC $STRICT -O2 $CPU -static -ffunction-sections -fdata-sections -Wl,--gc-sections $NOSTART $INC $CRT0 $CORES $APP $PLLO -lpthread -lm $CRTN -o "$BIN"
 strip "$BIN"
 $CC -std=c89 -Wall -Wno-long-long -O2 $CPU -static $NOSTART $CRT0 "$HERE/i586_libgcc.c" "$DEMOS/udp_chat/udp_chat.c" $CRTN -o "$S/demos/udp_chat/udp_chat"
 strip "$S/demos/udp_chat/udp_chat"
@@ -47,9 +53,10 @@ echo "== zip builder =="
 cc -std=c89 -pedantic -O2 "$HERE/mkzip.c" -o "$WORK/mkzip"
 
 echo "== stage =="
-for f in $CORES; do cp "$f" "$S/src/"; done
+for f in $CORES $PLL; do cp "$f" "$S/src/"; done
+cp "$C"/css_*.h "$HERE/css_bench_tab.h" "$HERE/gen_css_bench.py" "$S/src/"
 for f in "$O"/ofdm_*.h "$T/c/rs255.h" "$T/CSS/c"/css_enc.h "$HERE"/dsp.h; do cp "$f" "$S/src/"; done
-cp "$HERE/dsp.c" "$HERE/selftest.c" "$HERE/bench.c" "$HERE/main.c" "$HERE/plat.h" "$HERE/plat_fb.c" "$HERE/i586_libgcc.c" "$HERE/font.h" "$HERE/mkzip.c" \
+cp "$HERE/dsp.c" "$HERE/selftest.c" "$HERE/bench.c" "$HERE/bench_css.c" "$HERE/main.c" "$HERE/aio.c" "$HERE/aio.h" "$HERE/css_live.c" "$HERE/css_live.h" "$HERE/drift.c" "$HERE/drift.h" "$HERE/ranging.c" "$HERE/ranging.h" "$HERE/plat.h" "$HERE/plat_fb.c" "$HERE/i586_libgcc.c" "$HERE/font.h" "$HERE/mkzip.c" \
    "$HERE/build_i586fb.sh" "$HERE/prereq_i586fb.sh" "$HERE/nuklear.h" "$HERE/settings_tab.h" "$HERE/gen_settings.sh" "$S/src/"
 cp "$DEMOS/udp_chat/udp_chat.c" "$S/demos/udp_chat/"
 cp "$HERE/README.txt" "$S/README.txt"; cp "$WORK/selftest.log" "$S/selftest.log"

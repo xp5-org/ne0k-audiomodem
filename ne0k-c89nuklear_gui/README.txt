@@ -50,15 +50,62 @@ Settings
   OK, the engine is rebuilt and rolls back if the combination is rejected) and the udp.* fields.
   Grey fields are stored in ne0k-nuklear.cfg only.
 
+Real devices, remote control, headless
+  Open audio (I/O dock) or AUDIO OPEN on the control port puts the modem on a real device; the address
+  forms are the Qt app's, so the same lines work on either GUI:
+      pulse:[NAME]  alsa:[PCM]          Linux sound cards (libpulse / libasound loaded at run time)
+      ca:[N|NAME]  sd:[N|NAME]          macOS CoreAudio (DEVICES lists the indexes); empty = default
+      <any sound card>/iq  (/qi)        stereo device as I/Q: L = I, R = Q
+      iq:HOST:PORT[/cf32|/sc16]         complex baseband socket (gr_rf_medium.py node, iq_connector.py)
+      gr:HOST:PORT                      the audio modem on the GNU Radio medium (I = audio, Q = 0)
+      rtlsdr:FREQ[,g=][,p=][,d=]        local RTL-SDR FM receiver through rtl_fm (RX only)
+      cmd:"COMMAND"  file:x.wav  loop:[NOISE_DBFS][,ppm=P]  null:      (ppm=: a far end P ppm fast, for tests)
+  I/O type "GNU Radio, local" starts gnuradio/gr_rf_medium.py (shipped in this zip; needs a Python with
+  GNU Radio: apt install gnuradio, or MODEMGUI_GR_PYTHON) unless one already runs; several GUIs on one
+  machine become nodes 0, 1, ... of it.  "remote" dials Settings > Output Device host:port.
+  The receiver streams: band filter -> clock-drift resampler -> the active modem's receiver.
+    OFDM  50 ms gate (8 dB over the room floor, GATE changes it) -> burst decode.
+    CSS   the Qt app's continuous receiver (engine/css_stream.py) in C: every sample to css_pll (the C port
+          of css_decoder.decode()) and a second css_pll on the short 2-byte frames, plus css_trk (chirp
+          grids: own / peer / echo, the peer's clock).  No level gate.  Packets are css_modem's
+          [src|dst][type|seq] + payload, laid out sample for sample as css_encoder.encode() does, so the
+          C89 and Qt GUIs talk to each other.  general.node_id / peer_id address them; SET general.modem
+          css | ofdm_only picks the modem (the Modulation combo too).
+  TX is levelled to ofdm.amplitude / css.amplitude (peak).  A frame heard during our own TX is logged as
+  our own and not delivered.
+
+  Clock drift.  Two sound cards never agree on the sample rate (tens of ppm between laptops, -530 ppm on the
+  Bluetooth FM transmitter link).  The peer's clock is measured from every OFDM link frame of three or more
+  chunks (a line through the chunk frames' sync positions, ~10 ppm) and from the CSS chirp grid, and the RX
+  stream is resampled onto it (cubic), so later frames demodulate on the peer's own grid.  A burst that fails
+  is decoded once more on its measured clock.  DRIFT shows it; DRIFT AUTO (default) | OFF | RESET | <ppm>.
+
+  Ranging (the Qt app's RANGE, same burst and rows, so a C89 node ranges against a Qt node): Barker-13 CSS
+  chirp burst, each node times both bursts in its own capture (direct-path leading edge).  Modem off; on
+  one host RANGE RESPOND [secs], then RANGE INIT on the other (same band= sym=); RANGE SOLVE
+  rtt=<INIT's range.rtt_s> turn=<RESPOND's range.turnaround_s> [ppm=] [bias=] gives the distance (minus
+  the mean speaker-to-mic spacing).  Also the Range: respond / initiate buttons in the Audio I/O dock.
+
+  TCP control port (the Qt app's --control-port, same protocol: one line per command, data lines, then
+  OK / ERR):  ./ne0k-nuklear --control-port 5555 --control-bind 0.0.0.0 [--rx ADDR --tx ADDR --power]
+  HELP lists the commands: AUDIO OPEN|CLOSE, DEVICES, POWER, CAPTURE (base64 WAV of the last <= 29 s
+  heard), MIXER (OS volume via pactl / amixer / osascript), SET / GET / LIST, SEND / SENDWAIT / READ,
+  TEXT, UDP, INFO, LOG, RANGE, DRIFT.  No authentication: bind beyond 127.0.0.1 only on a trusted network
+  (remote.allow = host filter).  --headless runs without a window (and is used automatically when there
+  is no display but a control port was asked for); the log goes to stdout.
+  --selftest-live checks the streaming path through loop: with no hardware.
+
 What is real and what is labelled only
   REAL   OFDM link frame: RS coding, interleave, sync, QPSK carriers in 200-2700 Hz, CRC-16 link
-         frame, loopback through an AWGN channel, decode, EVM, spectrogram (own FFT).
-  REAL   UDP data port (datagrams in -> modem -> decoded datagrams out).
-  REAL   CSS: the chirp transmit waveform (css_enc_chirp), shown on the spectrograph.
-  LABEL  CSS receive, complex (I/Q) PHY, mesh / hub / broadcast / full duplex / test modes,
-         the virtual serial port, sound-card devices.  The controls exist so the layout matches the
-         Qt app; choosing them says so in the Log instead of pretending.
+         frame; loopback through an AWGN channel when no audio is open, or a real device as above.
+  REAL   UDP data port, data port (NE0K_DATA), serial console (NE0K_SERIAL), TCP control port.
+  REAL   CSS on an open device: css_modem packets out (css_encoder.encode() layout) and in (css_pll +
+         short-frame decoder + css_trk); the loopback demo without audio still only draws a chirp pair.
+  REAL   clock-drift tracking (OFDM chunk timing, CSS chirp grid) and two-way ranging (RANGE).
+  LABEL  the complex (I/Q) PHY (I/Q devices carry the real modem: TX as the analytic signal, RX = I),
+         mesh / hub / broadcast / full duplex / test modes, ARQ, CSS ACK / retries, the virtual serial
+         port pty.  Choosing them says so in the Log instead of pretending.
 
-No sound card: the channel is in memory (TX -> AWGN -> RX).  The source of every file is in src/
-and demos/; src/build.sh is the build script used to make this zip (it expects the ne0k-audiomodem
-checkout layout).  View > Inspect UI names lists each control with its Qt objectName.
+The source of every file is in src/ and demos/; src/build.sh is the build script used to make this zip
+(it expects the ne0k-audiomodem checkout layout).  View > Inspect UI names lists each control with its
+Qt objectName.

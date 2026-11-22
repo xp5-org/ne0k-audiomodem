@@ -178,8 +178,6 @@ int plat_next(PEvent *e)
     return 0;
 }
 
-extern int plat_extra_fd, plat_extra_fd2, plat_timeout_ms;              /* defined by main.c: a second descriptor to wake on (the serial port) */
-
 int plat_wait(int fd)
 {
     fd_set r;
@@ -188,15 +186,17 @@ int plat_wait(int fd)
     FD_ZERO(&r);
     for (i = 0; i < nin; i++) { FD_SET(infd[i], &r); if (infd[i] > m) m = infd[i]; }
     if (fd >= 0) FD_SET(fd, &r);
-    if (plat_extra_fd >= 0) { FD_SET(plat_extra_fd, &r); if (plat_extra_fd > m) m = plat_extra_fd; }
-    if (plat_extra_fd2 >= 0) { FD_SET(plat_extra_fd2, &r); if (plat_extra_fd2 > m) m = plat_extra_fd2; }
-    if (m < 0 && !scan) return 0;
+    for (i = 0; i < PLAT_NFD; i++) if (plat_fds[i] >= 0) { FD_SET(plat_fds[i], &r); if (plat_fds[i] > m) m = plat_fds[i]; }
+    if (m < 0 && !scan && plat_timeout_ms <= 0) return 0;
     tv.tv_sec = scan ? 1 : plat_timeout_ms / 1000; tv.tv_usec = scan ? 0 : (plat_timeout_ms % 1000) * 1000;
+    if (scan && plat_timeout_ms > 0 && plat_timeout_ms < 1000) { tv.tv_sec = 0; tv.tv_usec = plat_timeout_ms * 1000; }
     rc = select(m + 1, &r, 0, 0, scan || plat_timeout_ms > 0 ? &tv : 0);
     if (rc < 0) return 0;
-    if (rc == 0 && !scan) return 0;
-    if (rc == 0 && scan) { int n0 = nin; find_inputs(); if (nin != n0) resend = 1; return 0; }
-    return (fd >= 0 && FD_ISSET(fd, &r)) || (plat_extra_fd >= 0 && FD_ISSET(plat_extra_fd, &r)) || (plat_extra_fd2 >= 0 && FD_ISSET(plat_extra_fd2, &r));
+    if (rc == 0 && scan) { int n0 = nin; find_inputs(); if (nin != n0) resend = 1; return plat_timeout_ms > 0; }
+    if (rc == 0) return 1;                                   /* the timer */
+    if (fd >= 0 && FD_ISSET(fd, &r)) return 1;
+    for (i = 0; i < PLAT_NFD; i++) if (plat_fds[i] >= 0 && FD_ISSET(plat_fds[i], &r)) return 1;
+    return 0;
 }
 
 static unsigned pack(unsigned c)

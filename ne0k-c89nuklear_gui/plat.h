@@ -32,7 +32,13 @@ typedef struct {
 int plat_open(int w, int h, int min_w, int min_h, const char *title);
 /* next queued event: 1 and *e filled, 0 when the queue is empty */
 int plat_next(PEvent *e);
-/* block until input arrives or fd (>= 0) is readable; returns 1 when fd is readable */
+/* defined by main.c: more descriptors to wake on (-1 = unused: serial console, data port, audio, TCP
+   control clients) and a timer (wake after plat_timeout_ms even with nothing to read; 0 = never) */
+#define PLAT_NFD 12
+extern int plat_fds[PLAT_NFD];
+extern int plat_timeout_ms;
+/* block until input arrives, fd (>= 0) or one of plat_fds is readable, or plat_timeout_ms passes;
+   returns 1 for a readable descriptor or the timer, 0 when window input is waiting */
 int plat_wait(int fd);
 /* show a w x h 0x00RRGGBB buffer, row 0 at the top */
 void plat_present(const unsigned int *fb, int w, int h);

@@ -66,5 +66,7 @@ long rk_css_burst(rk_engine *e);
 void rk_spectrogram(rk_engine *e);                   /* fills e->spec from e->ch */
 /* bench.c: probe -> BAT generate -> want_air_s of encode+decode loopback, CPU time per stage via out() */
 int  rk_bench(int fs, double lo, double hi, double snr_db, double want_air_s, int nfft, int pilot, void (*out)(const char *));
+/* bench_css.c: C CSS encode -> AWGN -> css_pll decode, streamed; dur 0.15 / 0.3 / 0.5 s, frames 1..16, trace = symbols to print */
+int  rk_css_bench(double dur_s, int frames, double snr_db, int trace, void (*out)(const char *));
 
 #endif
