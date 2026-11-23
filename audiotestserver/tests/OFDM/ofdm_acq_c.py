@@ -117,6 +117,10 @@ def _load(path: Path):
         _ip, ctypes.c_int,                                           # bits_per_bin
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint,     # framing
         _ip, _ip, ctypes.c_int, _dp, _dp, _up]                       # tables
+    if hasattr(lib, "ofdm_dem_set_quality"):          # per-carrier quality (2026-11-22); older builds lack it
+        lib.ofdm_dem_set_quality.restype = None
+        lib.ofdm_dem_set_quality.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_double),
+                                             ctypes.POINTER(ctypes.c_double)]
     lib.ofdm_dem_frame.restype  = ctypes.c_int
     lib.ofdm_dem_frame.argtypes = [
         ctypes.c_void_p, _dp, ctypes.c_int, ctypes.c_int,
@@ -368,6 +372,12 @@ class DemodPlan:
         self._out = np.empty(self.payload_bytes, dtype=np.uint8)
         self._info = _DemOut()
         self.total_body_syms = lib.ofdm_dem_total_body_syms(self._h)
+        # per data carrier err / ref of each frame (AdaptiveDemodulator.frame_quality), when the library has it
+        self.q_err = self.q_ref = None
+        if hasattr(lib, "ofdm_dem_set_quality"):
+            n = int(dem.n_data_carriers)
+            self.q_err, self.q_ref = np.zeros(n), np.zeros(n)
+            lib.ofdm_dem_set_quality(self._h, _dp(self.q_err), _dp(self.q_ref))
 
     def frame(self, samples, frame_start):
         """Returns (descrambled_bytes, evm_linear, data_syms) or None.
@@ -404,7 +414,7 @@ def demod_frame_c(dem, samples, frame_start):
     lib = _lib_path().name
     cached = getattr(dem, "_c_demod_plan", None)
     if cached is not None and cached[0] == lib:
-        return cached[1].frame(samples, frame_start)
+        return _with_quality(dem, cached[1], samples, frame_start)
 
     plan = DemodPlan(dem, _MOD_TABLES)
     dem._c_demod_plan = (lib, plan)
@@ -412,7 +422,16 @@ def demod_frame_c(dem, samples, frame_start):
     print(f"DEM_BACKEND=c lib={lib} n_fft={dem.n_fft} "
           f"n_occ={dem.n_occupied} data_syms={dem.data_syms_per_pkt} "
           f"workspace={plan.workspace_bytes / 1024:.0f}KB", flush=True)
-    return plan.frame(samples, frame_start)
+    return _with_quality(dem, plan, samples, frame_start)
+
+
+def _with_quality(dem, plan, samples, frame_start):
+    """plan.frame, plus the frame's per-carrier err / ref on the demodulator (dem._cq, read by decode_samples into
+    frame_quality), as the numpy path leaves them."""
+    got = plan.frame(samples, frame_start)
+    if got is not None and plan.q_err is not None:
+        dem._cq = (plan.q_err.copy(), plan.q_ref.copy(), got[2])
+    return got
 
 
 # - RobustLink walk (ofdm_rl) -

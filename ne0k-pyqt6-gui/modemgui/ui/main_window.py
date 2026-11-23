@@ -22,6 +22,7 @@ from .. import APP_NAME, __version__, native
 from ..engine import OfdmData, Session
 from ..engine.diag import Diagnostics
 from ..engine.mesh_node import MeshConfig, MeshNode
+from ..engine.p2p_link import P2pLink
 from .appsettings import AppSettings
 from .bridge import EngineBridge
 from .control_column import ControlColumn
@@ -257,7 +258,10 @@ class MainWindow(QMainWindow):
                 detail = (f"CSS broadcast listener (from node {self.app.cssbcast.sender_id}): PLL "
                           f"{'locked' if b.pll_locked else 'searching'}; {b.time_line()}; packets {b.pkts}, "
                           f"text {b.rx_count} B, lost {b.lost}")
-        if m is not None and m.phy.describe(m):                      # a PHY with its own status line (complex: no neighbours)
+        if isinstance(m, P2pLink):
+            detail = m.describe()
+            self.column.link_info.detail.setStyleSheet("")
+        elif m is not None and m.phy.describe(m):                      # a PHY with its own status line (complex: no neighbours)
             detail = m.phy.describe(m)
         elif m is not None:
             links = ", ".join(f"{k} {v}" for k, v in m.link_states().items()) or "none"
@@ -613,6 +617,32 @@ class MainWindow(QMainWindow):
         if self.link:                                  # the bridge starts and stops its own mesh node
             self.link.stop(); self.link = None
             self.feed.set_link(None)
+        if self._p2p_ofdm():                           # p2p ofdm_only: the bridge runs the plain OfdmLink itself
+            g = self.app.general
+            try:
+                br = SerialBridge(self.session, dataclasses.replace(self.app.ofdm, node_id=g.node_id, peer_id=g.peer_id),
+                                  str(Path(sc.link_path).expanduser()), sc.buffer, sc.mode, sc.idle_s,
+                                  log=lambda m: self.app.diag.log_serial and (self.diag.log("serial: " + m), _echo("serial: " + m)),
+                                  ack=sc.ack, retries=sc.retries)
+                # the link's own lines always reach the debug log as the window's p2p link logs them (the bridge's
+                # log is gated by diag.log_serial), and so does each delivery
+                plog = lambda m: (self.diag.log("p2p: " + m), _echo("p2p: " + m))
+                br.link.log = lambda m, p=g.peer_id: plog(f"ofdm[{p}] {m}")
+                to_host = br.link.on_data              # the bridge's receive queue; the Log hears it too
+                br.link.on_data = lambda d, p=g.peer_id: (plog(f"ofdm rx {len(d)}B from {p}"), self._mesh_rx(p, d),
+                                                          to_host(d))
+                br.start()
+            except Exception as e:
+                self.diag.log(f"serial port failed: {type(e).__name__}: {e}")
+                self.serial_action.setChecked(False)
+                self.statusBar().showMessage(f"Serial port: {e}")
+                self._restart_link()
+                return
+            self.feed.set_link(br.link)
+            self.serial = br
+            self.serial_action.setChecked(True)
+            self.statusBar().showMessage(f"Serial port open: {br.link_path} (RTS/CTS on {br.ctl_path})")
+            return
         try:
             mesh = self._make_mesh()                   # whichever PHY the session carries (audio: CSS / OFDM, I/Q: complex)
             br = SerialBridge(self.session, mesh, str(Path(sc.link_path).expanduser()), sc.buffer,
@@ -718,6 +748,21 @@ class MainWindow(QMainWindow):
 
     # -- links -------------------------------------------------------------
 
+    def _p2p_ofdm(self) -> bool:
+        """general.topology p2p with general.modem ofdm_only on audio: one plain OfdmLink to the peer
+        (engine/p2p_link.py), mode = general.link_type.  The modem setting picks the PHY, the topology picks mesh
+        or not; a pair needs no mesh.  css / css_promote_ofdm keep the mesh node (their CSS control plane lives
+        there), and so does the complex I/Q PHY (its own links, iq_phy.py)."""
+        g = self.app.general
+        return g.topology == "p2p" and g.modem == "ofdm_only" and self._phy().name == "audio"
+
+    def _make_p2p(self) -> P2pLink:
+        g = self.app.general
+        lk = P2pLink(self.session, self.app.ofdm, g.node_id, g.peer_id,
+                     log=lambda m: (self.diag.log("p2p: " + m), _echo("p2p: " + m)))
+        lk.on_data = self._mesh_rx
+        return lk
+
     def _make_mesh(self) -> MeshNode:
         g = self.app.general
         phy = g.modem if g.modem in ("ofdm_only", "css_only") else \
@@ -788,7 +833,7 @@ class MainWindow(QMainWindow):
         if self.app.general.modem == "ofdm_broadcast" and self._phy().broadcast_carrier:   # no mesh: _power_on opens the UDP port
             return
         try:
-            link = self._make_mesh()
+            link = self._make_p2p() if self._p2p_ofdm() else self._make_mesh()
             link.start()
         except Exception as e:
             self.diag.log(f"mesh failed to start: {type(e).__name__}: {e}")
@@ -796,7 +841,8 @@ class MainWindow(QMainWindow):
             return
         self.link = link
         self.feed.set_link(link)
-        self.diag.log(f"mesh node {link.me} started ({self.app.general.modem})")
+        self.diag.log(f"{'p2p link' if isinstance(link, P2pLink) else 'mesh node'} {link.me} started "
+                      f"({self.app.general.modem})")
         self._listen_rx_host(link)
         self._schedule_blockout(link)
 
@@ -807,6 +853,7 @@ class MainWindow(QMainWindow):
         from ..engine.ident import KEYUP_TONE_HZ
         g, ham = self.app.general, self.app.ham
         self.session.sense_mode = g.carrier_detect
+        self.session.cs_mode = g.carrier_sense
         tones = ([KEYUP_TONE_HZ] if self.session.keyup_tone and g.modem != "css" else []) + \
                 ([ham.cw_tone_hz] if ham.enabled and ham.ident_mode == "ham" and ham.id_mode in ("cw", "both") else [])
         try:
@@ -827,6 +874,8 @@ class MainWindow(QMainWindow):
         is never coming.  Every path that (re)creates the mesh node must call this: the serial
         bridge builds a fresh node, and without it that node is an initiator with no responder
         anywhere on the ring, so no handshake can ever complete."""
+        if isinstance(mesh, P2pLink):                 # trained from power-on by itself: initiator or responder
+            return
         if mesh.mesh.phy_mode == "ofdm_only" and self.app.serial.rx_host and mesh.hub is None:
             mesh._ensure_rx_link(self.app.serial.rx_host)
 

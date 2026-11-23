@@ -175,6 +175,32 @@ class OfdmConfig(_Config):
     chunk_bytes: int = F(32, "Payload bytes per frame", "Half-duplex windows", "", 4, 255)
     retries: int = F(3, "Window retries", "Half-duplex windows",
                      "Resent without an ACK this many times before TX fails.", 0, 20)
+    table_adapt: bool = F(True, "Change the table during the link", "Half-duplex windows",
+                          "When the frames we receive show carriers that dropped out (a frame failed, or used "
+                          "more than half its error correction), grade a lower table for the peer's TX from the "
+                          "data itself and send it (a TBL1 control frame): the peer switches at its next frame and the link "
+                          "stays up.  On a clean link a loaded carrier goes one step up when the data shows "
+                          "room for it (next floor + 6 dB), up to the max bits per carrier; carriers at 0 come "
+                          "back by a re-probe (full duplex).  Off: we never ask; a table the peer sends is always "
+                          "applied.  Link types half and full (not backend cdx).")
+    table_fall_s: float = F(0.0, "Table step-down rate (s)", "Half-duplex windows",
+                            "Least time between two table changes before a step DOWN is sent (since the last change "
+                            "either way).  0 = at once when the frames are in trouble.", 0.0, 600.0, step=1.0)
+    table_rise_s: float = F(10.0, "Table step-up rate (s)", "Half-duplex windows",
+                            "Least time between two table changes before a step UP from the data is sent: each step "
+                            "raises a carrier one level, so this sets how fast the link climbs back.  0 = as soon "
+                            "as the frames show room.", 0.0, 600.0, step=1.0)
+    reprobe_s: float = F(60.0, "Re-probe interval (s)", "Half-duplex windows",
+                         "Full duplex: the receiver asks the peer for a fresh probe (a PRQ1 control frame) this "
+                         "often; the probe brings back only carriers now at 0 bits, the rest keep their table "
+                         "(IqLink's rule).  0 = never.", 0.0, 3600.0, step=5.0)
+    reprobe_off_s: float = F(15.0, "Re-probe interval, carriers off (s)", "Half-duplex windows",
+                             "Full duplex: the same, while a carrier the handshake loaded is at 0 bits: how fast "
+                             "dropped carriers come back.  0 = reprobe_s.", 0.0, 3600.0, step=5.0)
+    reprobe_bits: int = F(6, "Bits a carrier comes back at", "Half-duplex windows",
+                          "A carrier a re-probe brings back starts at most at this many bits (the probe's level if "
+                          "lower) and climbs from there by the step-up rate: the probe's slew limit.  6 = the "
+                          "probe's level, as IqLink.", choices=[1, 2, 3, 4, 6])
     gap_s: float = F(1.0, "Frame gap (s)", "One-way and stream",
                      "Quiet between frames so the receiver sees separate bursts.", 0, 10)
     hang_s: float = F(0.6, "Burst end after quiet (s)", "One-way and stream", "", 0.1, 10)
@@ -239,6 +265,10 @@ class OfdmConfig(_Config):
                                "estimate absorbs it: no receive setting, any QAM order.",
                                0, 20)
     carrier_db: float = F(-55.0, "Carrier threshold (dBFS)", "Receive", "", -100, 0)
+    carrier_margin_db: float = F(10.0, "Carrier margin over room (dB)", "Receive",
+                                 "Level carrier sense: the threshold rises to the measured room floor plus this, so "
+                                 "room noise over the carrier threshold does not read busy forever and hold every "
+                                 "data frame back.  0 = fixed threshold only.", 0.0, 40.0, step=1.0)
     hear_own: bool = F(False, "Decode own transmissions", "Receive", "")
     backend: str = F("python", "DSP backend", "Engine",
                      "c = libofdmacq + librs255 (process-wide). "
@@ -349,8 +379,17 @@ class GeneralConfig(_Config):
                             "signals recognised in the sound (OFDM by its cyclic prefix, CSS by its chirps, the "
                             "key-up tone and CW ID by pitch), at any level, also under louder noise: for a "
                             "microphone and speaker or a radio, where noise never drops below a threshold.  A small "
-                            "detector then runs all the time and the decoders only on what it finds.",
+                            "detector then runs all the time and the decoders only on what it finds.  The wait "
+                            "before keying up follows Carrier sense below unless that is level.",
                             choices=["level", "signal"])
+    carrier_sense: str = F("symbol", "Carrier sense before TX", "Carrier sense",
+                           "What holds a transmission back.  symbol = one of this modem's own symbols heard on the air "
+                           "(OFDM by its cyclic prefix, CSS by its chirps, the key-up tone and CW ID by pitch), "
+                           "whatever the noise level: room noise louder than the carrier threshold never stops a "
+                           "send.  level = sound over the carrier threshold, raised to the room floor plus the "
+                           "carrier margin (any loud sound holds the send back, not only stations of this modem).  "
+                           "Carrier detect = signal uses its detector for both.",
+                           choices=["symbol", "level"])
     sense_ofdm_thr: float = F(0.12, "OFDM detect threshold", "Carrier sense",
                               "signal detect: cyclic-prefix correlation (0..1) above which sound counts as OFDM.  A "
                               "clean burst reads cp/(1+cp), 0.2-0.33; noise reads under 0.05.  Lower hears weaker "

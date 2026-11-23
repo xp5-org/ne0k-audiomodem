@@ -94,7 +94,9 @@ def test_interval_elapses_and_ids_again():
     assert len(i.sent) == 2
 
 
-def test_end_of_transmission_timer_sends_a_lone_id():
+def test_frames_inside_the_interval_owe_no_id():
+    """The first frame IDs and starts the id_interval_s timer; later frames inside it, carried or timed (inline=False),
+    owe nothing: no end-of-transmission ID follows them."""
     s = Session(Registry(), FS, 1024)
     s.ident.cfg = HamConfig(enabled=True, callsign="N0CALL", id_mode="cw", id_interval_s=3600,
                             id_end_delay_s=1.0, cw_wpm=30)
@@ -102,15 +104,41 @@ def test_end_of_transmission_timer_sends_a_lone_id():
     try:
         frame = np.sin(np.arange(FS // 2) * 0.2).astype(np.float32) * 0.5
         s.play(frame)                               # first frame: ID rides with it
-        s.play(frame)                               # second: ID is now "owed" at the end
+        s.play(frame)
+        s.play(frame, ident=False)
+        time.sleep(3.0)
         assert [r for _, _, r in s.ident.sent] == ["interval"]
+    finally:
+        s.close()
+
+
+def test_near_the_mark_the_id_goes_first():
+    """A transmission that would end within ID_MARGIN_S of the interval mark (or past it) needs the ID first."""
+    from modemgui.engine.ident import ID_MARGIN_S
+    i = _ident(id_mode="cw", id_interval_s=600)
+    x = np.zeros(FS, np.float32)
+    assert i.due() and len(i.wrap(x)) > len(x)      # the start
+    assert not i.due(1.0) and i.wrap(x) is x
+    i._last_id -= 600 - ID_MARGIN_S - 5             # 5 s before the margin: a 1 s burst is fine, a 10 s one is not
+    assert not i.due(1.0) and i.due(10.0)
+    assert len(i.wrap(np.zeros(10 * FS, np.float32))) > 10 * FS
+
+
+def test_a_due_id_on_a_timed_burst_is_sent_on_its_own_after_it():
+    """A due ID that a timed burst (inline=False) could not carry is owed; timer 2 sends it once the line is quiet."""
+    s = Session(Registry(), FS, 1024)
+    s.ident.cfg = HamConfig(enabled=True, callsign="N0CALL", id_mode="cw", id_interval_s=3600,
+                            id_end_delay_s=1.0, cw_wpm=30)
+    s.open("loop:idt", "loop:idt")
+    try:
+        s.play(np.zeros(FS // 10, np.float32), ident=False)      # nothing sent yet: the ID is due, and owed
         t0 = time.monotonic()
-        while len(s.ident.sent) < 2 and time.monotonic() - t0 < 12:
-            time.sleep(0.1)
-        assert [r for _, _, r in s.ident.sent] == ["interval", "end of transmission"]
-        assert time.monotonic() - t0 >= 1.0            # waited out the quiet time
+        while not s.ident.sent and time.monotonic() - t0 < 10:
+            time.sleep(0.05)
+        assert [r for _, _, r in s.ident.sent] == ["end of transmission"]
+        assert time.monotonic() - t0 >= 0.9            # waited out the quiet time
         time.sleep(2.0)
-        assert len(s.ident.sent) == 2                # nothing more owed
+        assert len(s.ident.sent) == 1                # nothing more owed
     finally:
         s.close()
 

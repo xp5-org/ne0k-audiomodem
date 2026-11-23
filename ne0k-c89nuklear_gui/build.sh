@@ -18,7 +18,7 @@ T="$SRC/audiotestserver/tests"
 O="$T/OFDM/c"
 ARCH=$(uname -m)
 CC="${CC:-cc}"
-STRICT="-std=c89 -pedantic -Wall -Wextra -Wdeclaration-after-statement -DOFDM_C89_MATH"
+STRICT="-std=c89 -pedantic -Wall -Wextra -Wdeclaration-after-statement -DOFDM_C89_MATH -DOFDM_HS_BAT_MAX=1544"
 INC="-I$O -I$T/c -I$T/CSS/c -I$HERE"
 
 # platform: window layer, dead-code stripping, dependency lister, zip name, where the binary goes
@@ -49,12 +49,15 @@ rm -rf "$WORK"; mkdir -p "$S/src" "$S/demos/udp_chat" "$(dirname "$BIN")" "$OUT"
 
 # Core sources this build links: the OFDM link engine, RS, the CSS chirp.
 CORES="$O/ofdm_cfg.c $O/ofdm_dem.c $O/ofdm_fft.c $O/ofdm_mod.c $O/ofdm_sym.c $O/ofdm_sync.c \
-$O/ofdm_frame.c $O/ofdm_dx.c $O/ofdm_acq.c $O/ofdm_probe.c $O/ofdm_rxs.c $O/ofdm_rxf.c $T/c/rs255.c $T/CSS/c/css_enc.c"
+$O/ofdm_frame.c $O/ofdm_dx.c $O/ofdm_acq.c $O/ofdm_rl.c $O/ofdm_hs.c $O/ofdm_probe.c $O/ofdm_rxs.c $O/ofdm_rxf.c $O/ofdm_fdd.c $T/c/rs255.c $T/CSS/c/css_enc.c"
 # css_pll (the C CSS receiver, port of css_decoder.decode()) is C99: built apart, linked in for CSSBENCH
 C="$T/CSS/c"
-PLL="$C/css_pll.c $C/css_corr.c $C/css_pllaux.c $C/css_retro.c $C/css_pfft.c $C/css_trk.c $C/css_dec.c"
-APP="$HERE/dsp.c $HERE/selftest.c $HERE/bench.c $HERE/bench_css.c $HERE/main.c $HERE/css_live.c $HERE/drift.c $HERE/ranging.c $AIOSRC $PLATSRC"
+PLL="$C/css_pll.c $C/css_corr.c $C/css_pllaux.c $C/css_retro.c $C/css_pfft.c $C/css_trk.c $C/css_dec.c $C/css_mf.c $C/css_fft.c"
+APP="$HERE/dsp.c $HERE/selftest.c $HERE/bench.c $HERE/bench_css.c $HERE/main.c $HERE/css_live.c $HERE/css_mfrx.c $HERE/drift.c $HERE/ranging.c $HERE/rl_live.c $HERE/ofdm_live.c $HERE/hs_wire.c $HERE/hs_probe.c $HERE/hs_msg.c $HERE/hs_link.c $HERE/ql_frame.c $HERE/dx_filt.c $HERE/dx_ec.c $HERE/ident.c $AIOSRC $PLATSRC"
 
+echo "== keys_read.h matches the sources (gen_keys_read.sh) =="
+mkdir -p "$WORK"; sh "$HERE/gen_keys_read.sh" "$HERE" > "$WORK/keys_read.h"
+cmp -s "$WORK/keys_read.h" "$HERE/keys_read.h" || { diff "$HERE/keys_read.h" "$WORK/keys_read.h"; echo "FAIL: keys_read.h is stale (a settings key gained or lost its reader): sh gen_keys_read.sh > keys_read.h"; exit 1; }
 echo "== compile css_pll (C99) =="
 mkdir -p "$WORK/pll"; PLLO=
 for f in $PLL; do o="$WORK/pll/$(basename "$f" .c).o"; $CC -std=c99 -O2 $MACFLAGS $COMPAT -ffunction-sections -fdata-sections -I$C -I$T/c -c "$f" -o "$o"; PLLO="$PLLO $o"; done
@@ -88,8 +91,8 @@ cp "$C"/css_*.h "$HERE/css_bench_tab.h" "$HERE/gen_css_bench.py" "$S/src/"
 for f in "$O"/ofdm_*.h "$T/c/rs255.h" "$T/CSS/c"/css_enc.h "$HERE"/dsp.h; do cp "$f" "$S/src/"; done
 cp "$HERE/dsp.c" "$HERE/selftest.c" "$HERE/bench.c" "$HERE/bench_css.c" "$HERE/main.c" "$HERE/plat.h" "$HERE/plat_x11.c" "$HERE/plat_mac.c" "$HERE/font.h" \
    "$HERE/Info.plist.in" "$HERE/mkzip.c" "$HERE/build.sh" "$HERE/prereq.sh" "$S/src/"
-cp "$HERE/nuklear.h" "$HERE/settings_tab.h" "$HERE/gen_settings.sh" "$HERE/glibc_compat.h" "$S/src/"
-cp "$HERE/aio.h" "$HERE/aio.c" "$HERE/aio_mac.c" "$HERE/css_live.h" "$HERE/css_live.c" "$HERE/drift.h" "$HERE/drift.c" "$HERE/ranging.h" "$HERE/ranging.c" "$S/src/"
+cp "$HERE/nuklear.h" "$HERE/settings_tab.h" "$HERE/settings_c89.h" "$HERE/gen_settings.sh" "$HERE/keys_read.h" "$HERE/gen_keys_read.sh" "$HERE/glibc_compat.h" "$S/src/"
+cp "$HERE/aio.h" "$HERE/aio.c" "$HERE/aio_mac.c" "$HERE/css_live.h" "$HERE/css_live.c" "$HERE/css_mfrx.c" "$HERE/css_mfrx.h" "$HERE/drift.h" "$HERE/drift.c" "$HERE/ranging.h" "$HERE/ranging.c" "$HERE/rl_live.c" "$HERE/rl_live.h" "$HERE/ofdm_live.c" "$HERE/hs_wire.c" "$HERE/hs_wire.h" "$HERE/hs_probe.c" "$HERE/hs_probe.h" "$HERE/hs_msg.c" "$HERE/hs_msg.h" "$HERE/hs_link.c" "$HERE/hs_link.h" "$HERE/ql_frame.c" "$HERE/ql_frame.h" "$HERE/dx_filt.c" "$HERE/dx_filt.h" "$HERE/dx_ec.c" "$HERE/dx_ec.h" "$HERE/ident.c" "$HERE/ident.h" "$HERE/ofdm_live.h" "$S/src/"
 # GNU Radio medium for the I/O type "GNU Radio, local" (needs a Python with GNU Radio on the machine; aio_gr_local)
 mkdir -p "$S/gnuradio"
 G="$SRC/../../prereqs/gnuradio"

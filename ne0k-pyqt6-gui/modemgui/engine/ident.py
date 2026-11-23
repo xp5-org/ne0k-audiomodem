@@ -4,10 +4,13 @@
 
 Two timers drive it, both on the TX path in ``Session.play`` so CSS, OFDM and mesh all get it:
 
-* ``id_interval_s``  -- no more than this long between IDs while transmitting.  Checked on every
-  outgoing frame; the first frame of a session is an ID too.
-* ``id_end_delay_s`` -- after the last frame, once the channel has been quiet this long, an ID
-  is sent on its own (the "end of transmission" ID).  0 turns it off.
+* ``id_interval_s``  -- no more than this long between IDs while transmitting.  The first transmission of a session
+  is an ID (an OFDM link sends it on its own before its first handshake burst); after that nothing is owed until a
+  transmission would reach the interval mark (it ends within ``ID_MARGIN_S`` of it, or past it): that one carries
+  or is preceded by the ID.
+* ``id_end_delay_s`` -- only when such an ID fell due on a burst that could not carry it (a timed slot, ``inline=False``)
+  and the caller found no slot for it: once the channel has been quiet this long, it is sent on its own (the
+  "end of transmission" ID).  0 turns it off.
 
 The ID itself is sent as ``id_mode``:
 
@@ -43,6 +46,8 @@ KEYUP_TONE_HZ = 1000.0      # the steady lead tone OFDM puts before a frame (ofd
 CW_TONE_TOL_HZ = 100.0      # a CW ID must sit this close to the configured cw_tone_hz
 MIN_MARK_S = 0.015          # shortest key-down decode_cw takes as an element
 HEARD_DEDUP_S = 5.0         # several listeners (announce, one link per peer) see the same burst
+ID_MARGIN_S = 30.0          # a transmission ending this close to the id_interval_s mark (or past it) needs the ID first
+                            # (a tenth of the interval when that is shorter)
 
 
 def id_text(call: str) -> str:
@@ -268,10 +273,14 @@ class Identifier:
 
     # -- TX path -------------------------------------------------------------
 
-    def due(self) -> bool:
-        """Timer 1: an ID is owed (nothing sent yet, or the interval has run out)."""
-        return self._active() and (self._last_id is None or
-                                   time.monotonic() - self._last_id >= self.cfg.id_interval_s)
+    def _due_at(self, now: float, air: float) -> bool:
+        iv = self.cfg.id_interval_s
+        return self._last_id is None or now + air + min(ID_MARGIN_S, 0.1 * iv) >= self._last_id + iv
+
+    def due(self, air: float = 0.0) -> bool:
+        """Timer 1: an ID must go out before (or with) a transmission of ``air`` seconds: nothing sent yet, or that
+        transmission would end at or within ID_MARGIN_S (a tenth of a short interval) of the id_interval_s mark."""
+        return self._active() and self._due_at(time.monotonic(), air)
 
     def mark_sent(self, reason: str, samples: int) -> None:
         """Book an ID the caller is about to play itself (OFDM window slots)."""
@@ -284,15 +293,15 @@ class Identifier:
 
     def wrap(self, samples: np.ndarray, inline: bool = True) -> np.ndarray:
         """Put the ID around ``samples`` when the interval timer says one is due.  ``inline=False``
-        is for timed protocols that cannot take extra audio: the frame is only booked as traffic
-        (so the end-of-transmission ID still follows) and the caller finds its own slot."""
+        is for timed protocols that cannot take extra audio: a due ID is then owed (the caller finds its own slot,
+        else timer 2 sends it); inside the interval nothing is owed."""
         if not self._active():
             return samples
         now = time.monotonic()
         with self._lock:
-            due = inline and (self._last_id is None or now - self._last_id >= self.cfg.id_interval_s)
-            if not due:
-                self._owed = True
+            due = self._due_at(now, len(samples) / self._fs())
+            if not (inline and due):
+                self._owed = self._owed or due
                 out = samples
             else:
                 m, c = self.cfg.id_mode, self.cfg

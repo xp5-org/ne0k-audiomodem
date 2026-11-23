@@ -84,6 +84,12 @@ int ofdm_dem_init(ofdm_dem **d, void *mem, size_t memlen,
 int ofdm_dem_frame(ofdm_dem *d, const double *rx, int n, int frame_start,
                    unsigned char *out, int out_cap, ofdm_dem_out *info);
 
+/* Per data carrier quality of every following ofdm_dem_frame (the reference's AdaptiveDemodulator.frame_quality
+ * err / ref): err[k] / ref[k] = sum over the frame's data symbols of |eq - decision|^2 / |decision|^2 on data
+ * carrier k (0 on a 0-bit carrier).  Two caller-owned arrays of n_data_carriers, zeroed by each frame; NULL / NULL
+ * turns it off (the default).  Read by the p2p link to grade the peer's table while the link runs. */
+void ofdm_dem_set_quality(ofdm_dem *d, double *err, double *ref);
+
 /* Introspection for sizing reports. 0 on NULL. */
 int ofdm_dem_total_body_syms(const ofdm_dem *d);
 

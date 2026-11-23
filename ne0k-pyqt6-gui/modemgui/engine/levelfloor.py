@@ -19,8 +19,14 @@ import numpy as np
 
 class LevelFloor:
     def __init__(self, win_s: float, fixed_db: float, margin_db: float, hist_s: float = 5.0, pct: float = 10.0,
-                 rise_db_s: float = 0.5, rise_busy_db_s: float = 0.02):
+                 rise_db_s: float = 0.5, rise_busy_db_s: float = 0.02, hold_s: float | None = None):
         self.win_s = win_s
+        # hold_s: no burst lasts longer than this, so a level held over the threshold longer is the room and the floor
+        # jumps to it.  Without it a step up in room noise (a generator, a fan, a noisier channel) reads as one endless
+        # burst and the floor climbs at rise_busy only (0.02 dB/s: 1000 s for 20 dB).  None = no limit (CSS: a frame of
+        # 0.5 s symbols runs minutes).
+        self.hold_n = None if hold_s is None else max(1, int(round(hold_s / win_s)))
+        self._run = 0
         self.fixed_db = fixed_db
         self.margin_db = margin_db
         self.pct = pct
@@ -47,7 +53,9 @@ class LevelFloor:
             self._hist.append(self.db(rms))
             if len(self._hist) >= self._warm:
                 target = float(np.percentile(self._hist, self.pct))
-                if self.floor_db is None or target <= self.floor_db:
+                self._run = self._run + 1 if in_burst else 0
+                if self.floor_db is None or target <= self.floor_db or (
+                        self.hold_n is not None and self._run >= self.hold_n):
                     self.floor_db = target
                 else:
                     self.floor_db = min(target, self.floor_db + (self.rise_busy if in_burst else self.rise))

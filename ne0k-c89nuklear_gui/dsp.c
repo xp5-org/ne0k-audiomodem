@@ -51,7 +51,7 @@ int rk_open_p(rk_engine *e, int fs, const rk_params *p)
                         p->pilot_spacing, fs, 16, p->chunk_bytes, 1, 1.0, 20.0, 32);
     if (rc != 0) return -1;
     e->n_bins = e->cfg.n_data_carriers;
-    if (e->n_bins <= 0 || e->n_bins > 512) return -2;
+    if (e->n_bins <= 0 || e->n_bins > RK_MAX_BINS) return -2;
     for (i = 0; i < e->n_bins; i++) e->bat[i] = e->bits_per_bin;
     e->prm.tx_cfg = e->cfg;                      /* same band both ways: half duplex */
     e->prm.rx_cfg = e->cfg;

@@ -117,6 +117,36 @@ def test_ham_id_takes_a_window_slot_and_the_peer_hears_it(pair):
         sa.ident.cfg = HamConfig()
 
 
+@pytest.mark.parametrize("mode", ["oneway", "half"])
+def test_ham_id_on_from_the_start_does_not_break_the_handshake(made, mode):
+    """Ham ID on before the link starts, timer defaults (interval 600 s, end-of-transmission delay 5 s).  Each node
+    sends its ID on its own before its first handshake burst; that starts the 10-minute timer, and nothing in the
+    handshake or the data after it owes another ID, so none is keyed on top of the peer's turns: the link comes up,
+    data flows, and each node has sent exactly that one start ID."""
+    from modemgui.engine.modemcfg import HamConfig
+    reg, ends, sess = Registry(), [], []
+    for node, peer, rx, tx in ((1, 2, f"loop:id{mode}b", f"loop:id{mode}a"), (2, 1, f"loop:id{mode}a", f"loop:id{mode}b")):
+        s = Session(reg, 48000, 1024); s.open(rx, tx)
+        s.ident.cfg = HamConfig(enabled=True, callsign="N0CALL")         # id_mode cw, id_end_delay_s 5, interval 600 s
+        s.ident.reset()
+        link = OfdmLink(s, OfdmConfig(node_id=node, peer_id=peer, mode=mode))
+        link.got = []
+        link.on_data = link.got.append
+        made.append((link, s)); ends.append(link); sess.append(s)
+    a, b = ends
+    t0 = time.monotonic()
+    a.start(); b.start()
+    assert a.wait_settled(150) and b.wait_settled(30), (a.fail_reason, b.fail_reason)
+    assert a.send(b"after the handshake")
+    deadline = time.time() + 30
+    while not b.got and time.time() < deadline:
+        time.sleep(0.5)
+    assert b.got == [b"after the handshake"]
+    time.sleep(8.0)                                      # past id_end_delay_s: nothing owed, so no lone ID either
+    for s in sess:
+        assert [r for _, _, r in s.ident.sent] == ["start"], (t0, s.ident.sent)
+
+
 def test_events_cover_the_whole_exchange(pair):
     a, b, sa, sb = pair
     assert a.send(b"ping")                               # an ACK needs a data frame

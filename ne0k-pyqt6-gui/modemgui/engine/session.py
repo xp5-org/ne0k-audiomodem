@@ -30,6 +30,9 @@ def _db(x: float) -> float:
     return 20 * math.log10(x) if x > 1e-9 else -180.0
 
 
+
+CS_BATCH = 4096    # samples per carrier-sense detector push (cs_presence): ~85 ms at 48 kHz
+
 class Session:
     def __init__(self, registry: Registry | None = None, rate: int = 48000,
                  block: int = 1024, nfft: int = 2048, hop: int = 512, iq: bool = False) -> None:
@@ -47,6 +50,9 @@ class Session:
         self.ignore_busy = False            # GeneralConfig.ignore_busy: skip the energy checks before TX
         self.sense_mode = "level"           # GeneralConfig.carrier_sense: level | signal (off = ignore_busy)
         self.sense_spec = None              # cca.SenseSpec: what "our signal" is, for sense_mode signal
+        self.cs_mode = "symbol"             # GeneralConfig.carrier_sense: the wait before keying up hears our symbols
+                                            # (cca.cs_for) or, "level", the level over the room floor
+        self._cs: dict = {}                 # SenseSpec.key() -> the session's shared carrier-sense detector (cs_presence)
         self.tx_channels = "both"           # OutputConfig.tx_channels, taken into the spec at the next open()
         self.rate = rate                    # OutputConfig.sample_rate, taken into the spec at the next open()
         self.keyup_tone = True              # GeneralConfig.keyup_tone: ofdm_link.keyup() leads each burst with a tone
@@ -172,11 +178,26 @@ class Session:
         fails on exclusive-access devices that are already open in this session."""
         return loopback(self.registry, tx, rx, self.spec.rate, self.spec.block)
 
+    def cs_presence(self, spec):
+        """The session's carrier-sense detector for ``spec``: one per spec, shared by every capture of this session
+        (p2p link, mesh receiver, announce round, each mesh link) and fed once, here, from the worker's tap with our
+        own transmission muted.  A detector per capture whitened and correlated the same audio a dozen times in a
+        mesh node; the decoders starved (hub relay decodes 2 s -> 7-8 s, 2026-11-23)."""
+        from . import cca
+        with self._lock:
+            p = self._cs.get(spec.key())
+            if p is None:
+                p = self._cs[spec.key()] = cca.Presence(spec)
+                p.shared = True
+            return p
+
     # -- worker -------------------------------------------------------------
 
     def _run(self, pipe: AudioPipe, tap) -> None:
         stft = Stft(self.spec.rate, *self._stft_args, iq=self.spec.iq)
         acc = {"pk": 0.0, "ss": 0.0, "n": 0}
+        cs_buf: list[np.ndarray] = []
+        cs_n = 0
         pend_cols: list[np.ndarray] = []
         pend_tx: list[np.ndarray] = []
         pend_index: list[int] = []
@@ -205,6 +226,17 @@ class Session:
                     return
                 continue
             tx_now = b.tx_active
+            if self._cs and not self.spec.iq:
+                cs_buf.append(np.zeros(len(b.samples), np.float32) if tx_now else b.samples)
+                cs_n += len(b.samples)
+                if cs_n >= CS_BATCH:            # fewer, larger pushes: each one hands the GIL around
+                    x = np.concatenate(cs_buf)
+                    cs_buf.clear(); cs_n = 0
+                    for p in list(self._cs.values()):
+                        try:
+                            p.push(x)
+                        except Exception:       # carrier sense must never stop the meter / spectrum
+                            pass
             acc["pk"] = max(acc["pk"], b.peak)
             acc["ss"] += float(np.vdot(b.samples, b.samples).real)   # |x|^2, real or I/Q
             acc["n"] += len(b.samples)

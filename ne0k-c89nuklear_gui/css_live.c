@@ -115,6 +115,19 @@ int csl_pll_cfg(const csl_cfg *c, int sh, css_pll_cfg *o)
     return 0;
 }
 
+/* the MF receiver's configuration for this geometry (css_longrx._Scanner.cfg: seg trim 2, no dedupe) */
+int csl_mf_cfg(const csl_cfg *c, int sh, cmf_cfg *o)
+{
+    css_enc_cfg g;
+    int i;
+    if (csl_sps(c) < 64 || csl_geom(c, sh, &g) != 0) return -1;
+    cmf_defaults(o);
+    o->fs = c->fs; o->dur = c->dur; o->f_min = c->f_min; o->f_max = c->f_max; o->gap = csl_gap(c);
+    o->g = g; o->train = csl_training(c->dur); o->npre = CSL_NPRE;
+    for (i = 0; i < CSL_NPRE; i++) o->pre[i] = csl_pre[i];
+    return 0;
+}
+
 /* ------------------------------------------------------------------ TX */
 static int csl_frames(const csl_cfg *c, int n, int *sh)
 {
@@ -194,137 +207,590 @@ out:
     return total;
 }
 
-/* ------------------------------------------------------------------ RX */
-typedef struct csl_dec {
-    css_pll *p;
-    void    *mem;
-    size_t   ws;
-    int      quiet, chunk, sps_eff, buf_size, synced, rearm_due;
-    long     weak_run;
-    double   sync_score;
-    unsigned char pkt[CSL_MAX_PKT];
-    int      pkt_on, pkt_len, pkt_last, pkt_frames, pkt_rs, pkt_have_ppm;
-    double   pkt_snr, pkt_ppm;
-    long     pkt_abs;
+/* ------------------------------------------------------------------ RX
+ * css_longrx.CssLongRx without threads: one css_mfrx scanner per frame geometry (main, short) and the chirp
+ * tracker get every sample.  A scanner's hooks cut the stream into transmissions (_Burst: opened by two
+ * strong symbols, a preamble or a frame; closed by hang_s of weak symbols, the frame-aware _ended rule).  A
+ * finished transmission's chunks become packets by chunk number; one with a failed chunk, a gap, too few
+ * chunks for its length or no frame at all is re-scanned whole (tier 4: fresh decoders over its audio, both
+ * geometries, grid phase 0 and 1/2 symbol), run a slice per feed call so audio keeps flowing, and merged by
+ * chunk number; what is still missing is tier 5 (lost / delivered marked errored). */
+#define CSL_MAX_CHUNKS 256
+#define CSL_DELIV 64
+#define CSL_SEED_MAX_S 1800.0
+#define CSL_AUDIO_CAP_S 1200.0
+
+typedef struct {
+    int    seq, src_short;           /* src_short: read by the short-geometry scanner */
+    unsigned char data[256];
+    int    n;
+    long   g;                        /* RX index of the frame */
+    double snr, grid;
+    char   source[48];
+} csl_rec;
+
+typedef struct {
+    int    n_id;
+    long   a0, a1;
+    csl_rec *recs; int nrec, caprec;
+    int    errors, rescue_ok, rescue_lost, strong, preambles, tier4_added;
+    double grid;
+} csl_burst;
+
+typedef struct {
+    csl_rec *r[CSL_MAX_CHUNKS];      /* by chunk number */
+    int    have[CSL_MAX_CHUNKS], maxs, n;
+    csl_rec *recs[CSL_MAX_CHUNKS]; int nrecs;
+} csl_pk;
+
+struct csl_rx;
+typedef struct {
     struct csl_rx *rx;
-} csl_dec;
+    cmf   *d;
+    int    sh, primary, frame_syms, chunk;
+    long   base;
+    csl_burst *burst;
+    int    strong_run, weak_run, frame_end_on;
+    long   weak_from, frame_end;
+    double grid;
+    double strong_db;
+} csl_scan;
+
+typedef struct {                     /* a tier-4 job */
+    int    sc;                       /* scanner index that closed the burst */
+    csl_burst *b;
+    float *x; long nx, start;        /* the transmission's audio, padded on both sides by fs */
+    int    pass, npass;
+    cmf   *d;
+    long   pos, off;
+    csl_rec *got; int ngot, capgot;
+    long   found_total;
+    double t0;
+} csl_job;
 
 struct csl_rx {
     csl_cfg   c;
-    int       node, nd;
-    csl_dec   d[2];
+    int       node, nscan, sps_eff, head, frame_syms, hang_syms, end_syms, short_chunk, crc;
+    long      lead_n, fed, bursts_n, tier4_runs, rescued;
+    csl_scan  s[2];
     css_trk  *t;
     void     *tmem;
     size_t    tws;
-    long      fed, hang;
     float    *zero;
     int       zcap;
+    float    *aud; long aud_lo, aud_n, aud_cap;
+    struct { long g0, g1; int n; unsigned char k[CSL_MAX_PKT + 2]; } dl[CSL_DELIV];
+    int       ndl, dl0;
+    struct { double sps; long t; int on; } peer[16], lastc;
+    double    trk_x; int trk_on;
+    csl_job  *jobs[8]; int njobs;
+    int       gap, dead;             /* skip(): scanners are rebuilt at the next feed; dead = a rebuild failed */
     csl_pkt_fn on_pkt;
     csl_log_fn on_log;
     void     *user;
     csl_stats st;
-    unsigned char last_hdr[2 + CSL_MAX_PKT];
-    int       last_len;
-    long      last_abs;
 };
 
 static void rlog(csl_rx *r, const char *s) { if (r->on_log) r->on_log(r->user, s); }
 
-static void dec_finish(csl_dec *d)
+static double rx_ppm(const csl_rx *r, double grid) { return grid > 0.0 ? (grid / r->sps_eff - 1.0) * 1e6 : 0.0; }
+
+static double rx_seed(const csl_rx *r)
 {
-    csl_rx *r = d->rx;
+    long best_t = -1;
+    double best = 0.0;
+    int i;
+    long maxage = (long)(CSL_SEED_MAX_S * r->c.fs);
+    for (i = 0; i < 16; i++)
+        if (r->peer[i].on && r->fed - r->peer[i].t < maxage && r->peer[i].t > best_t) { best_t = r->peer[i].t; best = r->peer[i].sps; }
+    if (r->lastc.on && r->fed - r->lastc.t < maxage && r->lastc.t > best_t) { best_t = r->lastc.t; best = r->lastc.sps; }
+    if (best_t >= 0) return best;
+    if (r->trk_on) return r->sps_eff * (1.0 + r->trk_x * 1e-6);
+    return 0.0;
+}
+
+/* ---- packets from chunk records (_packets / _gaps / _merge) */
+static int pk_split(csl_rec *recs, int n, csl_pk *out, int maxp)
+{
+    int np = 0, i;
+    for (i = 0; i < n; i++) {
+        int s = recs[i].seq;
+        csl_pk *p = np ? &out[np - 1] : 0;
+        if (s < 0 || s >= CSL_MAX_CHUNKS) continue;
+        if (!p || s == 0 || p->have[s] || s < p->maxs) {
+            if (np == maxp) break;
+            p = &out[np++];
+            memset(p, 0, sizeof *p);
+        }
+        if (!p->have[s]) p->n++;
+        p->have[s] = 1; p->r[s] = &recs[i];
+        if (s > p->maxs) p->maxs = s;
+        if (p->nrecs < CSL_MAX_CHUNKS) p->recs[p->nrecs++] = &recs[i];
+    }
+    return np;
+}
+
+static int pk_gaps(const csl_pk *p)
+{
+    int s, g = 0;
+    if (!p->n) return 1;
+    for (s = 0; s <= p->maxs; s++) if (!p->have[s]) g++;
+    return g;
+}
+
+static int pk_merge(csl_pk *pk, int np, csl_pk *bt, int nb)
+{
+    int added = 0, i, j, s;
+    for (i = 0; i < np; i++) {
+        csl_pk *p = &pk[i], *best = 0;
+        int score = -1;
+        for (j = 0; j < nb; j++) {
+            int same = 0, diff = 0;
+            for (s = 0; s <= p->maxs; s++) {
+                if (!p->have[s] || !bt[j].have[s]) continue;
+                if (bt[j].r[s]->n == p->r[s]->n && !memcmp(bt[j].r[s]->data, p->r[s]->data, (size_t)p->r[s]->n)) same++;
+                else diff++;
+            }
+            if (diff == 0 && same > score) { best = &bt[j]; score = same; }
+        }
+        if (!best) continue;
+        for (s = 0; s <= best->maxs; s++)
+            if (best->have[s] && !p->have[s]) {
+                p->have[s] = 1; p->r[s] = best->r[s]; p->n++;
+                if (s > p->maxs) p->maxs = s;
+                if (p->nrecs < CSL_MAX_CHUNKS) p->recs[p->nrecs++] = best->r[s];
+                added++;
+            }
+    }
+    return added;
+}
+
+/* ---- delivery (_deliver) */
+static int rx_covered(const csl_rx *r, long a0, long a1)
+{
+    long tol = (long)r->frame_syms * r->sps_eff;
+    int i;
+    for (i = 0; i < r->ndl; i++) if (r->dl[i].g1 >= a0 - tol && r->dl[i].g0 <= a1 + tol) return 1;
+    return 0;
+}
+
+static void rx_deliver(csl_rx *r, int sc, const csl_burst *b, const csl_pk *p)
+{
+    unsigned char raw[CSL_MAX_PKT + 260];
+    int n = 0, s, i, gaps = pk_gaps(p), unresolved;
+    long g0 = 0, g1 = 0, tol = (long)r->frame_syms * r->sps_eff;
+    double snr = 0.0, grid;
     csl_packet pk;
-    char s[200];
-    int n, k;
-    if (!d->pkt_on) return;
-    d->pkt_on = 0;
-    n = d->pkt_len;
-    while (n > 2 && d->pkt[n - 1] == 0) n--;                  /* padding only; the header may end in 0x00 */
-    if (n < 2) {
-        if (!d->quiet) { sprintf(s, "css rx: %d frame(s) did not form a packet", d->pkt_frames); rlog(r, s); }
+    char m[300];
+    if (gaps) {
+        if (r->s[sc].primary) {
+            int k = 0;
+            sprintf(m, "css mf[main]: tier5 packet lost: chunks ");
+            for (s = 0; s <= p->maxs && k < 12; s++) if (!p->have[s]) { sprintf(m + strlen(m), "%s%d", k ? "," : "", s); k++; }
+            sprintf(m + strlen(m), " missing of 0..%d", p->maxs);
+            rlog(r, m);
+        }
         return;
     }
-    if (r->last_len == n && !memcmp(r->last_hdr, d->pkt, (size_t)n) && d->pkt_abs - r->last_abs < 3L * r->c.fs) return;
-    memcpy(r->last_hdr, d->pkt, (size_t)n); r->last_len = n; r->last_abs = d->pkt_abs;
+    for (s = 0; s <= p->maxs; s++) {
+        const csl_rec *c = p->r[s];
+        int len = c->n;
+        unsigned char tmp[260];
+        memcpy(tmp, c->data, (size_t)len);
+        if (r->short_chunk && p->n == 1 && len > r->short_chunk + r->crc) {
+            /* _unpad_short: a header-only frame read through the main geometry */
+            int nn = r->short_chunk, k = r->crc, z = 1, q;
+            for (q = nn + k; q < len; q++) if (tmp[q]) z = 0;
+            if (z) {
+                unsigned char h[260];
+                unsigned long crc;
+                int match = 1;
+                h[0] = (unsigned char)(s & 0xFF); memcpy(h + 1, tmp, (size_t)nn);
+                crc = k == 2 ? (unsigned long)css_crc16(h, nn + 1) : css_crc32(h, nn + 1);
+                for (q = 0; q < k; q++) if (tmp[nn + q] != (unsigned char)((crc >> (8 * (k - 1 - q))) & 0xFF)) match = 0;
+                if (match) len = nn;
+            }
+        }
+        if (n + len > (int)sizeof raw) break;
+        memcpy(raw + n, tmp, (size_t)len); n += len;
+    }
+    while (n > 2 && raw[n - 1] == 0) n--;     /* padding only: never the 2-byte header (a BEACON seq 0 ends in 0x00) */
+    if (n < 2) {
+        if (r->s[sc].primary) { sprintf(m, "css mf[%s]: %d chunk(s) did not form a packet", sc ? "short" : "main", p->n); rlog(r, m); }
+        return;
+    }
+    if (n > CSL_MAX_PKT + 2) n = CSL_MAX_PKT + 2;
+    for (i = 0; i < p->nrecs; i++) {
+        if (!i || p->recs[i]->g < g0) g0 = p->recs[i]->g;
+        if (!i || p->recs[i]->g > g1) g1 = p->recs[i]->g;
+        snr += p->recs[i]->snr;
+    }
+    if (!p->nrecs) { g0 = b->a0; g1 = b->a1; }
+    for (i = 0; i < r->ndl; i++)
+        if (r->dl[i].n == n && !memcmp(r->dl[i].k, raw, (size_t)n) && r->dl[i].g1 >= g0 - tol && r->dl[i].g0 <= g1 + tol) return;
+    {
+        int slot = r->ndl < CSL_DELIV ? r->ndl++ : (r->dl0++ % CSL_DELIV);
+        r->dl[slot].g0 = g0; r->dl[slot].g1 = g1; r->dl[slot].n = n; memcpy(r->dl[slot].k, raw, (size_t)n);
+    }
+    unresolved = r->s[sc].primary ? b->errors - b->tier4_added : 0;
+    if (unresolved < 0) unresolved = 0;
+    snr = p->nrecs ? snr / p->nrecs : 0.0;
+    grid = p->nrecs && p->recs[p->nrecs - 1]->grid > 0.0 ? p->recs[p->nrecs - 1]->grid : b->grid;
     memset(&pk, 0, sizeof pk);
-    pk.src = d->pkt[0] >> 4; pk.dst = d->pkt[0] & 15; pk.type = d->pkt[1] >> 4; pk.seq = d->pkt[1] & 15;
-    pk.len = n - 2; memcpy(pk.data, d->pkt + 2, (size_t)pk.len); pk.data[pk.len] = 0;
-    pk.frames = d->pkt_frames; pk.rs_errors = d->pkt_rs; pk.snr_db = d->pkt_frames ? d->pkt_snr / d->pkt_frames : 0.0;
-    pk.sync_score = d->sync_score; pk.decoder = d->quiet; pk.abs_end = d->pkt_abs;
-    pk.have_ppm = d->pkt_have_ppm; pk.ppm = d->pkt_ppm;
-    (void)k;
+    pk.src = raw[0] >> 4; pk.dst = raw[0] & 15; pk.type = raw[1] >> 4; pk.seq = raw[1] & 15;
+    pk.len = n - 2; memcpy(pk.data, raw + 2, (size_t)pk.len); pk.data[pk.len < CSL_MAX_PKT ? pk.len : CSL_MAX_PKT - 1] = 0;
+    pk.frames = p->nrecs; pk.errored = unresolved; pk.snr_db = snr; pk.sync_score = 1.0; pk.decoder = sc;
+    pk.abs_end = g1; pk.rs_errors = 0;
+    if (grid > 0.0) {
+        pk.have_ppm = 1; pk.ppm = ((double)r->sps_eff / grid - 1.0) * 1e6;      /* the sender fast = positive */
+        r->st.have_peer_ppm = 1; r->st.peer_ppm = pk.ppm;
+        if (pk.src != r->node) { r->peer[pk.src & 15].sps = grid; r->peer[pk.src & 15].t = r->fed; r->peer[pk.src & 15].on = 1; }
+    }
+    {
+        int nl = 0, nt3 = 0, nt4 = 0, np = 0;
+        for (i = 0; i < p->nrecs; i++) {
+            const char *so = p->recs[i]->source;
+            if (!strncmp(so, "tier4", 5)) nt4++; else if (strstr(so, "prev")) np++; else if (strcmp(so, "mf")) nt3++; else nl++;
+        }
+        sprintf(m, "css rx src=%d seq=%d %s ok=%d snr=%.1fdB frames=%d/%derr grid %+.1f ppm via live %d tier3 %d prev %d tier4 %d [%s] %dB",
+                pk.src, pk.seq, csl_type_name(pk.type), unresolved == 0, snr, pk.frames, unresolved, rx_ppm(r, grid), nl, nt3, np, nt4,
+                sc ? "short" : "main", n);
+        rlog(r, m);
+    }
     r->st.packets++;
     if (r->on_pkt) r->on_pkt(r->user, &pk);
 }
 
-static void cb_sym(void *u, const css_pll_sym *s)
+/* ---- tier 4 (_tier4 / _finish), a slice at a time */
+static void job_free(csl_job *j)
 {
-    csl_dec *d = (csl_dec *)u;
-    csl_rx *r = d->rx;
-    /* weak = no chirp decision: |conf| (up vs down MF energy) sits near 0 on noise and ~0.9 on a chirp.
-       The MF "snr" is no use here: on whitened noise its peak still reads ~12 dB. */
-    int weak = fabs(s->conf) < 0.35;
-    if (!d->quiet && s->sync_found && r->t) css_trk_decoder_peak(r->t, s->abs_start + s->nr - d->buf_size + s->found_peak);
-    d->weak_run = weak ? d->weak_run + s->nr : 0;
-    if (d->weak_run >= r->hang && (d->pkt_on || d->synced)) { d->rearm_due = 1; d->weak_run = 0; }
+    if (!j) return;
+    cmf_free(j->d);
+    if (j->b) free(j->b->recs);
+    free(j->b); free(j->x); free(j->got); free(j);
 }
 
-static void cb_frame(void *u, const css_pll_frame *f)
+static void b_add(csl_burst *b, const csl_rec *rc)
 {
-    csl_dec *d = (csl_dec *)u;
-    csl_rx *r = d->rx;
-    char s[160];
-    if (!d->quiet) r->st.frames++;
-    if (f->seq == 0 || !d->pkt_on || f->seq != d->pkt_last + 1) {
-        if (f->seq != 0) {
-            if (d->pkt_on && !d->quiet) { sprintf(s, "css rx: chunk gap (got %d after %d) -- partial dropped", f->seq, d->pkt_last); rlog(r, s); }
-            d->pkt_on = 0;
-            return;
+    if (b->nrec == b->caprec) {
+        int nc = b->caprec ? 2 * b->caprec : 8;
+        csl_rec *q = (csl_rec *)realloc(b->recs, sizeof(csl_rec) * (size_t)nc);
+        if (!q) return;
+        b->recs = q; b->caprec = nc;
+    }
+    b->recs[b->nrec++] = *rc;
+}
+
+/* a tier-4 chunk joins the burst in stream order (by RX index), so the chunk-number split sees one packet */
+static void b_insert(csl_burst *b, const csl_rec *rc)
+{
+    int i;
+    b_add(b, rc);
+    if (b->nrec < 2 || b->recs[b->nrec - 1].seq != rc->seq) return;
+    for (i = b->nrec - 1; i > 0 && b->recs[i - 1].g > b->recs[i].g; i--) {
+        csl_rec t = b->recs[i - 1];
+        b->recs[i - 1] = b->recs[i]; b->recs[i] = t;
+    }
+}
+
+static void finish(csl_rx *r, csl_job *j, int tier4_done)
+{
+    csl_pk *pk = (csl_pk *)calloc(16, sizeof(csl_pk));
+    int np, i;
+    char m[200];
+    csl_burst *b = j->b;
+    if (!pk) return;
+    np = pk_split(b->recs, b->nrec, pk, 16);
+    if (tier4_done) {
+        sprintf(m, "css mf[%s]: tier4 re-scan of %.0fs: %ld chunk(s) read, live had %d, %d failed live, %d added",
+                j->sc ? "short" : "main", (double)j->nx / r->c.fs, j->found_total, b->nrec - b->tier4_added, b->errors, b->tier4_added);
+        rlog(r, m);
+    }
+    for (i = 0; i < np; i++) rx_deliver(r, j->sc, b, &pk[i]);
+    if (!np && j->x && !rx_covered(r, b->a0, b->a1)) {
+        sprintf(m, "css mf[%s]: transmission %.1fs, %d strong symbols, %d preamble(s): no chunks decoded (tier 5)",
+                j->sc ? "short" : "main", (double)(b->a1 - b->a0) / r->c.fs, b->strong, b->preambles);
+        rlog(r, m);
+    }
+    free(pk);
+}
+
+static void job_frame(void *u, const cmf_frame *f)
+{
+    csl_job *j = (csl_job *)u;
+    csl_rec rc;
+    if (j->ngot == j->capgot) {
+        int nc = j->capgot ? 2 * j->capgot : 16;
+        csl_rec *q = (csl_rec *)realloc(j->got, sizeof(csl_rec) * (size_t)nc);
+        if (!q) return;
+        j->got = q; j->capgot = nc;
+    }
+    memset(&rc, 0, sizeof rc);
+    rc.seq = f->seq; rc.n = f->ndata > 256 ? 256 : f->ndata; memcpy(rc.data, f->data, (size_t)rc.n);
+    rc.g = j->off + f->at_sample; rc.snr = f->snr_db; rc.grid = f->grid_sps;
+    sprintf(rc.source, "tier4_%.40s", f->source);
+    j->got[j->ngot++] = rc;
+}
+
+static int job_start_pass(csl_rx *r, csl_job *j)
+{
+    cmf_cfg mc;
+    cmf_cb cb;
+    char err[160];
+    int geo = j->pass / 2, shift = j->pass % 2, sh = geo == 0 ? 0 : 1;
+    if (csl_mf_cfg(&r->c, sh, &mc) != 0) return -1;
+    mc.seed_sps = j->b->grid > 0.0 ? j->b->grid : rx_seed(r);
+    mc.min_snr_db = r->s[geo < r->nscan ? geo : 0].strong_db;     /* the filter's own floor, measured once per geometry */
+    memset(&cb, 0, sizeof cb);
+    cb.user = j; cb.on_frame = job_frame;
+    j->d = cmf_new(&mc, &cb, err, sizeof err);
+    if (!j->d) return -1;
+    j->ngot = 0; j->pos = 0;
+    j->off = j->start - r->c.fs - (shift ? r->sps_eff / 2 : 0);
+    if (shift) {
+        float *z = (float *)calloc((size_t)(r->sps_eff / 2), sizeof(float));
+        if (z) { cmf_push(j->d, z, r->sps_eff / 2); free(z); }
+    }
+    return 0;
+}
+
+/* one pass ended: merge, decide whether another is worth it.  1 = the job is done */
+static int job_pass_done(csl_job *j)
+{
+    csl_pk *pk = (csl_pk *)calloc(32, sizeof(csl_pk)), *bt;
+    int np, nb, i, done = 0, gaps = 0;
+    csl_burst *b = j->b;
+    if (!pk) return 1;
+    bt = pk + 16;
+    j->found_total += j->ngot;
+    np = pk_split(b->recs, b->nrec, pk, 16);
+    if (!np) {
+        if (j->ngot) {
+            for (i = 0; i < j->ngot; i++) b_add(b, &j->got[i]);
+            b->tier4_added += j->ngot;
+            done = 1;
         }
-        dec_finish(d);
-        d->pkt_on = 1; d->pkt_len = 0; d->pkt_frames = 0; d->pkt_rs = 0; d->pkt_snr = 0.0; d->pkt_last = -1; d->pkt_have_ppm = 0; d->pkt_ppm = 0.0;
+    } else {
+        int added, s, nadd = 0;
+        const csl_rec *add[CSL_MAX_CHUNKS];
+        nb = pk_split(j->got, j->ngot, bt, 16);
+        added = pk_merge(pk, np, bt, nb);
+        /* the merged chunks are the ones that now point into this pass's records: copy them into the burst */
+        for (i = 0; i < np; i++)
+            for (s = 0; s <= pk[i].maxs; s++)
+                if (pk[i].have[s] && pk[i].r[s] >= j->got && pk[i].r[s] < j->got + j->ngot && nadd < CSL_MAX_CHUNKS)
+                    add[nadd++] = pk[i].r[s];
+        for (i = 0; i < nadd; i++) b_insert(b, add[i]);
+        b->tier4_added += added;
+        np = pk_split(b->recs, b->nrec, pk, 16);
+        for (i = 0; i < np; i++) gaps += pk_gaps(&pk[i]);
+        if (!gaps && b->tier4_added >= b->errors) done = 1;
     }
-    if (d->pkt_len + f->ndata <= CSL_MAX_PKT - 1) { memcpy(d->pkt + d->pkt_len, f->data, (size_t)f->ndata); d->pkt_len += f->ndata; }
-    d->pkt_frames++; d->pkt_rs += f->rs_errors; d->pkt_snr += f->snr_db; d->pkt_last = f->seq;
-    d->pkt_abs = r->fed;
-    /* the header (chunk 0) names the sender: label the decoder's grid now, while it is still tracked (with short
-       symbols the grid retires before the quiet that ends the packet), and read the sender's clock off it */
-    if (d->pkt_len >= 1 && (d->pkt[0] >> 4) != r->node && r->t) {
-        css_trk_grid gr;
-        int k, src = d->pkt[0] >> 4;
-        css_trk_decoder_frame(r->t, src);
-        for (k = 0; k < CSS_TRK_MAX_GRIDS; k++)
-            if (css_trk_get_grid(r->t, k, &gr) == 0 && gr.active && gr.label == CSS_TRK_PEER && gr.peer == src && gr.period > 0.0) {
-                d->pkt_have_ppm = 1; d->pkt_ppm = ((double)d->sps_eff / gr.period - 1.0) * 1e6;   /* the sender fast = positive */
-                r->st.have_peer_ppm = 1; r->st.peer_ppm = d->pkt_ppm;
-            }
+    free(pk);
+    cmf_free(j->d); j->d = 0;
+    j->pass++;
+    return done || j->pass >= j->npass;
+}
+
+/* run queued tier-4 work for up to budget samples of decoding */
+static void jobs_run(csl_rx *r, long budget)
+{
+    while (r->njobs && budget > 0) {
+        csl_job *j = r->jobs[0];
+        if (!j->d && job_start_pass(r, j) != 0) j->pass = j->npass;
+        if (j->d) {
+            long k = j->nx - j->pos;
+            if (k > budget) k = budget;
+            if (k > 0) { cmf_push(j->d, j->x + j->pos, k); j->pos += k; budget -= k; }
+            if (j->pos < j->nx) continue;
+            cmf_flush(j->d);
+            if (!job_pass_done(j)) continue;
+        }
+        finish(r, j, 1);
+        memmove(r->jobs, r->jobs + 1, sizeof(csl_job *) * (size_t)(r->njobs - 1));
+        r->njobs--;
+        job_free(j);
     }
 }
 
-static void cb_event(void *u, int kind, long sym, int a, int b, double x, double y)
+static int want_tier4(const csl_rx *r, const csl_burst *b)
 {
-    csl_dec *d = (csl_dec *)u;
-    csl_rx *r = d->rx;
-    char s[200];
-    (void)sym;
-    if (kind == CSS_EV_SYNC_ACQUIRED) { d->synced = 1; d->sync_score = x; }
-    if (kind == CSS_EV_RESYNC) d->synced = 0;
-    if (d->quiet) return;
-    switch (kind) {
-    case CSS_EV_SYNC_ACQUIRED:
-        r->st.syncs++; r->st.last_sync_score = x;
-        sprintf(s, "css rx: preamble sync score %.2f lag %d", x, a); rlog(r, s); break;
-    case CSS_EV_FRAME_ERROR:
-        r->st.frame_errors++;
-        sprintf(s, "css rx: frame %d failed (%s) snr %.1f dB", a, b ? "RS" : "CRC", x); rlog(r, s); break;
-    case CSS_EV_PHASE_STEP:
-        if (b) { sprintf(s, "css rx: phase step %+d smp (%+.2f ms), snr %.1f -> %.1f dB", a, a * 1e3 / r->c.fs, y, x); rlog(r, s); }
+    csl_pk *pk = (csl_pk *)calloc(16, sizeof(csl_pk));
+    int np, i, w = 0;
+    long expected = b->strong / (r->frame_syms > 1 ? r->frame_syms : 1);
+    if (!pk) return 0;
+    np = pk_split(b->recs, b->nrec, pk, 16);
+    if (b->errors) w = 1;
+    for (i = 0; i < np; i++) if (pk_gaps(&pk[i])) w = 1;
+    if (!w) {
+        if (!np) w = b->preambles > 0 || b->strong >= r->head;
+        else w = b->nrec < expected;
+    }
+    free(pk);
+    return w;
+}
+
+static void burst_done(csl_rx *r, int sc, csl_burst *b)
+{
+    csl_scan *s = &r->s[sc];
+    csl_job *j = (csl_job *)calloc(1, sizeof(csl_job));
+    int t4;
+    if (!j) { free(b->recs); free(b); return; }
+    j->sc = sc; j->b = b;
+    if (b->grid > 0.0 && s->primary) { r->lastc.sps = b->grid; r->lastc.t = r->fed; r->lastc.on = 1; }
+    t4 = s->primary && want_tier4(r, b);
+    if (t4) {
+        long a0 = b->a0, a1 = b->a1 + r->sps_eff, i, k;
+        if (a0 < r->aud_lo) a0 = r->aud_lo;
+        if (a1 > r->aud_lo + r->aud_n) a1 = r->aud_lo + r->aud_n;
+        if (a1 > a0) {
+            j->nx = (a1 - a0) + 2L * r->c.fs;
+            j->x = (float *)calloc((size_t)j->nx, sizeof(float));
+            if (j->x) {
+                for (i = a0, k = r->c.fs; i < a1; i++, k++) j->x[k] = r->aud[i - r->aud_lo];
+                j->start = a0;
+            }
+        }
+    }
+    if (j->x) {
+        csl_pk *pk = (csl_pk *)calloc(16, sizeof(csl_pk));
+        int np = pk ? pk_split(b->recs, b->nrec, pk, 16) : 0;
+        free(pk);
+        if (!np && rx_covered(r, b->a0, b->a1)) { free(j->x); j->x = 0; j->nx = 0; }
+    }
+    if (j->x && r->njobs < 8) {
+        j->npass = 2 * r->nscan;
+        r->tier4_runs++; r->st.tier4++;
+        r->jobs[r->njobs++] = j;
+        return;
+    }
+    finish(r, j, 0);
+    job_free(j);
+}
+
+/* ---- scanner hooks (css_longrx._Scanner) */
+static csl_burst *sc_open(csl_scan *s, long abs_)
+{
+    csl_rx *r = s->rx;
+    if (!s->burst) {
+        long a0 = s->base + abs_ - r->lead_n;
+        s->burst = (csl_burst *)calloc(1, sizeof(csl_burst));
+        if (!s->burst) return 0;
+        r->bursts_n++; r->st.bursts++;
+        s->burst->n_id = (int)r->bursts_n;
+        s->burst->a0 = a0 > 0 ? a0 : 0; s->burst->a1 = s->burst->a0;
+        if (s->primary) {
+            char m[120];
+            sprintf(m, "css rx: chirps found, grid %+.0f ppm", rx_ppm(r, s->grid));
+            rlog(r, m);
+        }
+    }
+    return s->burst;
+}
+
+static void sc_close(csl_scan *s, long abs_)
+{
+    csl_burst *b = s->burst;
+    if (!b) return;
+    b->a1 = s->base + abs_;
+    s->burst = 0;
+    s->frame_end_on = 0;
+    burst_done(s->rx, (int)(s - s->rx->s), b);
+}
+
+static int sc_ended(csl_scan *s, const cmf_sym *y)
+{
+    csl_rx *r = s->rx;
+    if (s->weak_run >= r->hang_syms + s->frame_syms) return 1;
+    if (!s->frame_end_on) return s->burst->preambles == 0;
+    return y->state != CMF_COLLECT && s->weak_from - s->frame_end <= 2 && s->weak_run >= r->end_syms;
+}
+
+static void sc_symbol(void *u, const cmf_sym *y)
+{
+    csl_scan *s = (csl_scan *)u;
+    csl_rx *r = s->rx;
+    s->grid = y->grid_sps;
+    if (y->strong) {
+        s->strong_run++; s->weak_run = 0;
+        if (!s->burst && s->strong_run >= 2) sc_open(s, y->abs - (long)r->sps_eff);
+        if (s->burst) { s->burst->strong++; s->burst->grid = y->grid_sps; }
+    } else {
+        s->strong_run = 0; s->weak_run++;
+        if (s->weak_run == 1) s->weak_from = y->sym;
+        if (s->burst && s->weak_run >= r->hang_syms && sc_ended(s, y)) sc_close(s, y->abs);
+    }
+    if (s->primary) r->st.synced = s->burst != 0 && y->strong;
+}
+
+static void sc_event(void *u, const cmf_ev *e)
+{
+    csl_scan *s = (csl_scan *)u;
+    csl_rx *r = s->rx;
+    char m[200];
+    csl_burst *b;
+    switch (e->kind) {
+    case CMF_EV_PREAMBLE:
+        b = sc_open(s, e->abs);
+        if (b) b->preambles++;
+        if (s->primary) { r->st.syncs++; r->st.last_sync_score = 1.0; }
         break;
-    case CSS_EV_RETRO_GATE: rlog(r, "css rx: retro timing gate tripped, re-acquiring"); break;
+    case CMF_EV_FRAME:
+        s->frame_end_on = 1; s->frame_end = e->end_sym;
+        break;
+    case CMF_EV_FRAME_ERROR:
+        s->frame_end_on = 1; s->frame_end = e->end_sym;
+        if (s->burst) s->burst->errors++;
+        if (s->primary) r->st.frame_errors++;
+        break;
+    case CMF_EV_RESCAN:
+        if (s->burst) { if (e->ok) s->burst->rescue_ok++; else s->burst->rescue_lost++; }
+        if (s->primary && e->ok) { r->rescued++; r->st.rescued++; sprintf(m, "css rx: tier3 rescan recovered chunk (%s)", e->how); rlog(r, m); }
+        break;
+    case CMF_EV_RELOCK:
+        if (s->primary) r->st.relocks++;
+        break;
     default: break;
     }
 }
 
+static void sc_frame(void *u, const cmf_frame *f)
+{
+    csl_scan *s = (csl_scan *)u;
+    csl_rx *r = s->rx;
+    csl_rec rc;
+    csl_burst *b;
+    char m[260];
+    memset(&rc, 0, sizeof rc);
+    rc.seq = f->seq; rc.n = f->ndata > 256 ? 256 : f->ndata; memcpy(rc.data, f->data, (size_t)rc.n);
+    rc.g = s->base + f->at_sample; rc.snr = f->snr_db; rc.grid = f->grid_sps; rc.src_short = s->sh;
+    sprintf(rc.source, "%.47s", f->source);
+    b = sc_open(s, f->at_sample);
+    if (!b) return;
+    b_add(b, &rc);
+    if (s->primary) r->st.frames++;
+    sprintf(m, "css rx chunk %d [%s] via %s snr=%.1fdB grid %+.1f ppm doubt=%d", f->seq, s->sh ? "short" : "main", f->source,
+            f->snr_db, rx_ppm(r, f->grid_sps), f->doubt);
+    rlog(r, m);
+    if (!s->primary && f->seq == 0) {
+        /* a header-only frame is a whole packet: hand it up now, not at the end of the transmission */
+        csl_pk p;
+        memset(&p, 0, sizeof p);
+        p.have[0] = 1; p.r[0] = &b->recs[b->nrec - 1]; p.n = 1; p.maxs = 0; p.recs[0] = p.r[0]; p.nrecs = 1;
+        rx_deliver(r, 1, b, &p);
+    }
+}
+
+static void sc_log(void *u, int level, const char *str)
+{
+    csl_scan *s = (csl_scan *)u;
+    char m[700];
+    if (level != 0 || !s->primary) return;
+    sprintf(m, "css mf[%s]: %.600s", s->sh ? "short" : "main", str);
+    rlog(s->rx, m);
+}
+
+/* ---- tracker */
 static void cb_chirp(void *u, const css_trk_chirp *c)
 {
     csl_rx *r = (csl_rx *)u;
@@ -341,7 +807,7 @@ static void cb_trk(void *u, int kind, long abs, int a, int b, double x, double y
     (void)abs;
     s[0] = 0;
     switch (kind) {
-    case CSS_TRK_EV_LOCK: sprintf(s, "css pll: grid %d locked, %+.0f ppm (sender vs our clock)", a, -x); break;
+    case CSS_TRK_EV_LOCK: r->trk_x = x; r->trk_on = 1; sprintf(s, "css pll: grid %d locked, %+.0f ppm (sender vs our clock)", a, -x); break;
     case CSS_TRK_EV_LOST: sprintf(s, "css pll: grid %d lost after %d chirps", a, b); break;
     case CSS_TRK_EV_PHASE_STEP: sprintf(s, "css pll: grid %d phase step %+.0f smp (%+.2f ms)", a, x, y * 1e3); break;
     case CSS_TRK_EV_COLLISION: sprintf(s, "css pll: COLLISION grids %d and %d (%+.1f dB)", a, b, x); break;
@@ -354,27 +820,25 @@ static void cb_trk(void *u, int kind, long abs, int a, int b, double x, double y
     if (s[0]) rlog(r, s);
 }
 
-static int dec_init(csl_rx *r, csl_dec *d, int sh, char *err, int errlen)
+/* ---- construction / feeding */
+static int sc_init(csl_rx *r, int k, int sh, char *err, int errlen)
 {
-    css_pll_cfg pc;
-    css_pll_cb cb;
-    char m[160];
-    memset(d, 0, sizeof *d);
-    d->rx = r; d->quiet = sh;
-    if (csl_pll_cfg(&r->c, sh, &pc) != 0) { sprintf(m, "css rx: bad geometry (symbol %.3f s at %d Hz)", r->c.dur, r->c.fs); goto bad; }
-    d->chunk = pc.chunk_size; d->sps_eff = pc.sps_eff; d->buf_size = pc.buf_size;
-    d->ws = css_pll_workspace(&pc);
-    d->mem = d->ws ? malloc(d->ws) : 0;
+    csl_scan *s = &r->s[k];
+    cmf_cfg mc;
+    cmf_cb cb;
+    memset(s, 0, sizeof *s);
+    s->rx = r; s->sh = sh; s->primary = k == 0; s->base = r->fed;
+    if (csl_mf_cfg(&r->c, sh, &mc) != 0) { sprintf(err, "%.*s", errlen - 1, "css rx: bad geometry"); return -1; }
+    mc.seed_sps = rx_seed(r);
+    if (k > 0) mc.min_snr_db = r->s[0].strong_db;   /* the same filter (sps, track, segments): its floor once */
+    s->frame_syms = mc.train + mc.npre + mc.g.frame_symbols;
+    s->chunk = mc.g.chunk_size;
     memset(&cb, 0, sizeof cb);
-    cb.user = d; cb.on_symbol = cb_sym; cb.on_frame = cb_frame; cb.on_event = cb_event;
-    if (!d->mem || css_pll_init(&d->p, d->mem, d->ws, &pc, &cb) != 0) {
-        sprintf(m, "css rx: decoder init failed (workspace %lu bytes)", (unsigned long)d->ws); goto bad;
-    }
+    cb.user = s; cb.on_symbol = sc_symbol; cb.on_event = sc_event; cb.on_frame = sc_frame; cb.on_log = sc_log;
+    s->d = cmf_new(&mc, &cb, err, errlen);
+    if (!s->d) return -1;
+    s->strong_db = cmf_strong_db(s->d);
     return 0;
-bad:
-    free(d->mem); d->mem = 0; d->p = 0;
-    sprintf(err, "%.*s", errlen - 1, m);
-    return -1;
 }
 
 csl_rx *csl_rx_new(const csl_cfg *c, int node_id, csl_pkt_fn on_pkt, csl_log_fn on_log, void *user, char *err, int errlen)
@@ -382,47 +846,117 @@ csl_rx *csl_rx_new(const csl_cfg *c, int node_id, csl_pkt_fn on_pkt, csl_log_fn 
     csl_rx *r = (csl_rx *)calloc(1, sizeof(csl_rx));
     css_trk_cfg tc;
     css_trk_cb tb;
-    long minh;
+    css_enc_cfg g;
+    char m[300];
     if (!r) { sprintf(err, "%.*s", errlen - 1, "css rx: out of memory"); return 0; }
     r->c = *c; r->node = node_id; r->on_pkt = on_pkt; r->on_log = on_log; r->user = user;
-    if (dec_init(r, &r->d[0], 0, err, errlen) != 0) { free(r); return 0; }
-    r->nd = 1;
-    if (c->short_frames && c->chunk > 2 && dec_init(r, &r->d[1], 1, err, errlen) == 0) r->nd = 2;
-    r->hang = (long)(c->hang_s * c->fs);
-    minh = 3L * csl_sps_eff(c);
-    if (r->hang < minh) r->hang = minh;
+    if (csl_geom(c, 0, &g) != 0 || csl_sps(c) < 64) { sprintf(err, "%.*s", errlen - 1, "css rx: bad geometry"); free(r); return 0; }
+    r->sps_eff = csl_sps_eff(c);
+    r->crc = c->crc;
+    r->head = csl_training(c->dur) + CSL_NPRE;
+    r->frame_syms = r->head + g.frame_symbols;
+    r->hang_syms = (int)ceil(c->hang_s * c->fs / r->sps_eff); if (r->hang_syms < 3) r->hang_syms = 3;
+    r->end_syms = r->hang_syms > csl_training(c->dur) ? r->hang_syms : csl_training(c->dur);
+    r->lead_n = (long)(r->head + 2) * r->sps_eff + c->fs / 2;
+    if (sc_init(r, 0, 0, err, errlen) != 0) { free(r); return 0; }
+    r->nscan = 1;
+    if (c->short_frames && c->chunk > 2) {
+        if (sc_init(r, 1, 1, err, errlen) == 0) { r->nscan = 2; r->short_chunk = 2; }
+    }
     css_trk_defaults(&tc, c->fs, c->dur, c->f_min, c->f_max, csl_sps(c) ? (double)csl_gap(c) / csl_sps(c) : 0.0);
     r->tws = css_trk_workspace(&tc);
     r->tmem = r->tws ? malloc(r->tws) : 0;
     memset(&tb, 0, sizeof tb);
     tb.user = r; tb.on_chirp = cb_chirp; tb.on_event = cb_trk;
     if (!r->tmem || css_trk_init(&r->t, r->tmem, r->tws, &tc, &tb) != 0) { free(r->tmem); r->tmem = 0; r->t = 0; }
-    r->st.workspace = r->d[0].ws + (r->nd > 1 ? r->d[1].ws : 0) + r->tws;
+    r->st.workspace = cmf_bytes(r->s[0].d) + (r->nscan > 1 ? cmf_bytes(r->s[1].d) : 0) + r->tws;
+    sprintf(m, "css rx: continuous multi-tier MF receiver (tiers 1-5, no level gate) on %d geometr%s + chirp tracker, sps_eff=%d, "
+            "frame %.1fs, end after %d weak symbols, strong >= %.1f dB", r->nscan, r->nscan == 1 ? "y" : "ies", r->sps_eff,
+            (double)r->frame_syms * r->sps_eff / c->fs, r->end_syms, r->s[0].strong_db);
+    rlog(r, m);
     return r;
 }
 
 void csl_rx_free(csl_rx *r)
 {
+    int i;
     if (!r) return;
-    free(r->d[0].mem); free(r->d[1].mem); free(r->tmem); free(r->zero); free(r);
+    for (i = 0; i < r->nscan; i++) {
+        cmf_free(r->s[i].d);
+        if (r->s[i].burst) { free(r->s[i].burst->recs); free(r->s[i].burst); }
+    }
+    for (i = 0; i < r->njobs; i++) job_free(r->jobs[i]);
+    free(r->tmem); free(r->zero); free(r->aud); free(r);
+}
+
+static void aud_append(csl_rx *r, const float *y, int n)
+{
+    long keep = r->fed - (r->lead_n > 2L * r->c.fs ? r->lead_n : 2L * r->c.fs), capk;
+    int i;
+    for (i = 0; i < r->nscan; i++) if (r->s[i].burst && r->s[i].burst->a0 < keep) keep = r->s[i].burst->a0;
+    capk = r->fed + n - (long)(CSL_AUDIO_CAP_S * r->c.fs);
+    if (keep < capk) keep = capk;
+    if (keep > r->aud_lo) {
+        long drop = keep - r->aud_lo;
+        if (drop > r->aud_n) drop = r->aud_n;
+        memmove(r->aud, r->aud + drop, sizeof(float) * (size_t)(r->aud_n - drop));
+        r->aud_n -= drop; r->aud_lo += drop;
+    }
+    if (r->aud_n == 0) r->aud_lo = r->fed;
+    if (r->aud_n + n > r->aud_cap) {
+        long nc = r->aud_cap ? 2 * r->aud_cap : 8L * r->c.fs;
+        float *q;
+        while (nc < r->aud_n + n) nc *= 2;
+        q = (float *)realloc(r->aud, sizeof(float) * (size_t)nc);
+        if (!q) return;
+        r->aud = q; r->aud_cap = nc;
+    }
+    memcpy(r->aud + r->aud_n, y, sizeof(float) * (size_t)n);
+    r->aud_n += n;
 }
 
 void csl_rx_feed(csl_rx *r, const float *x, int n, int tx_active)
 {
     const float *in = x;
     int k;
-    if (!r || n <= 0) return;
+    if (!r || n <= 0 || r->dead) return;
+    if (r->gap) {                    /* audio resumes after a skip: fresh scanners on the new timebase */
+        char err[120];
+        for (k = 0; k < r->nscan; k++) {
+            cmf_free(r->s[k].d); r->s[k].d = 0;
+            if (sc_init(r, k, k > 0, err, sizeof err) != 0) { r->dead = 1; rlog(r, "css rx: rebuild after skip failed"); return; }
+        }
+        r->gap = 0;
+    }
     if (r->t) css_trk_push(r->t, x, n);
     if (tx_active && !r->c.hear_own) {
         if (r->zcap < n) { free(r->zero); r->zero = (float *)calloc((size_t)n, sizeof(float)); r->zcap = r->zero ? n : 0; }
         if (r->zero) in = r->zero;
     }
+    for (k = 0; k < r->nscan; k++) cmf_push(r->s[k].d, in, n);
+    aud_append(r, in, n);
     r->fed += n;
-    for (k = 0; k < r->nd; k++) {
-        csl_dec *d = &r->d[k];
-        css_pll_push(d->p, in, n);
-        if (d->rearm_due) { d->rearm_due = 0; dec_finish(d); css_pll_rearm(d->p); d->synced = 0; }
+    /* tier 4: a few times real time per call, so a re-scan finishes in a fraction of its transmission's length */
+    if (r->njobs) jobs_run(r, 6L * n + r->sps_eff);
+}
+
+/* n samples this receiver never gets (css.power_save): the timebase jumps, the tracker and the scanners start
+ * over at the next feed, a transmission that was open is closed (and its tier 4 run) first. */
+void csl_rx_skip(csl_rx *r, long n)
+{
+    int k;
+    if (!r || n <= 0 || r->dead) return;
+    if (!r->gap) {
+        for (k = 0; k < r->nscan; k++) {
+            cmf_flush(r->s[k].d);
+            if (r->s[k].burst) sc_close(&r->s[k], cmf_read(r->s[k].d));
+        }
+        r->gap = 1;
     }
+    if (r->t) css_trk_skip(r->t, n);
+    r->fed += n; r->st.skipped += n;
+    r->aud_n = 0;                    /* the history ends at the gap; aud_append restarts it at fed */
+    if (r->njobs) jobs_run(r, 6L * n);
 }
 
 void csl_rx_tx(csl_rx *r, long abs_first, int nsym, const unsigned char *dirs)
@@ -430,8 +964,26 @@ void csl_rx_tx(csl_rx *r, long abs_first, int nsym, const unsigned char *dirs)
     if (r && r->t && nsym > 0) css_trk_tx(r->t, abs_first, nsym, dirs);
 }
 
+void csl_rx_drain(csl_rx *r)
+{
+    int k;
+    if (!r) return;
+    for (k = 0; k < r->nscan; k++) {
+        cmf_flush(r->s[k].d);
+        if (r->s[k].burst) sc_close(&r->s[k], cmf_read(r->s[k].d));
+    }
+    while (r->njobs) jobs_run(r, 1L << 30);
+}
+
 long csl_rx_abs(const csl_rx *r) { return r ? r->fed : 0; }
-int  csl_rx_busy(const csl_rx *r) { return r && r->t ? css_trk_busy(r->t) : 0; }
+int  csl_rx_busy(const csl_rx *r)
+{
+    int k;
+    if (!r) return 0;
+    if (r->t && css_trk_busy(r->t)) return 1;
+    for (k = 0; k < r->nscan; k++) if (r->s[k].burst) return 1;
+    return 0;
+}
 
 void csl_rx_stats(const csl_rx *r, csl_stats *s)
 {
@@ -440,9 +992,11 @@ void csl_rx_stats(const csl_rx *r, csl_stats *s)
     memset(s, 0, sizeof *s);
     if (!r) return;
     *s = r->st;
-    s->synced = r->d[0].synced;
-    if (r->t) {
-        s->busy = css_trk_busy(r->t);
-        for (k = 0; k < CSS_TRK_MAX_GRIDS; k++) if (css_trk_get_grid(r->t, k, &g) == 0 && g.active) s->grids++;
-    }
+    s->busy = csl_rx_busy(r);
+    s->acquired = cmf_acquired(r->s[0].d);
+    s->grid_ppm = rx_ppm(r, cmf_grid_sps(r->s[0].d));
+    s->in_burst = r->s[0].burst != 0;
+    s->tier4_pending = r->njobs;
+    s->strong_db = r->s[0].strong_db;
+    if (r->t) for (k = 0; k < CSS_TRK_MAX_GRIDS; k++) if (css_trk_get_grid(r->t, k, &g) == 0 && g.active) s->grids++;
 }

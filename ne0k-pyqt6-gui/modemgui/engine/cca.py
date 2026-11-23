@@ -93,6 +93,7 @@ class Presence:
         self._psd_new = self._psd_dirty = 0
         self._last_flag = -10**9                              # last block with any flag
         self._fir = self._design(None)
+        self._fir_f: dict = {}                       # nfft -> rfft of _fir (cleared when the filter is redesigned)
         self._fir_tail = np.zeros(WHITEN_TAPS - 1, np.float64)
         self.whitened = False
         self._lags = sorted({int(n) for n, _ in spec.ofdm})
@@ -207,10 +208,18 @@ class Presence:
         if self._psd_new >= WHITEN_REFRESH and len(self._psd) >= WHITEN_MIN:
             self._psd_new = 0
             self._fir = self._design(np.median(np.asarray(self._psd), axis=0))
+            self._fir_f = {}
             self.whitened = True
         z = np.concatenate([self._fir_tail, x])
         self._fir_tail = z[-(WHITEN_TAPS - 1):]
-        return self._fftconvolve(z, self._fir, "valid")
+        # fftconvolve(z, fir, "valid") with the filter's spectrum kept per FFT size: one forward and one inverse
+        # transform per push instead of three plus scipy's shape handling (the detector runs on every sample of
+        # every session; a 3-node in-process mesh starved its decoders at ~4x this cost, 2026-11-23)
+        nfft = 1 << int(len(z) - 1).bit_length()
+        H = self._fir_f.get(nfft)
+        if H is None:
+            H = self._fir_f[nfft] = np.fft.rfft(self._fir, nfft)
+        return np.fft.irfft(np.fft.rfft(z, nfft) * H, nfft)[WHITEN_TAPS - 1:len(z)]
 
     def _ofdm(self, block: np.ndarray) -> bool:
         """CP autocorrelation over the last WIN_BLOCKS blocks, best lag; narrowband candidates rejected."""
@@ -298,6 +307,28 @@ def for_session(session) -> Presence | None:
     if getattr(session, "sense_mode", "level") != "signal" or spec is None:
         return None
     return Presence(spec)
+
+
+def cs_for(session, ofdm=None, css=None, tones: tuple = ()) -> Presence | None:
+    """The carrier-sense detector for a capture: "may I key up?" is answered by OUR symbols on the air (OFDM cyclic
+    prefix, CSS chirps, the key-up tone / CW ID by pitch), not by level, so room noise of any loudness never holds a
+    transmission back.  The session's own detector spec when it has one (signal mode, or the GUI's carrier settings),
+    else one made from the link's own config.  None when ``session.cs_mode`` is ``level`` (the level room floor is
+    then the carrier sense) or no spec can be made.  This is carrier sense only: burst gates follow
+    ``session.sense_mode`` (for_session) as before."""
+    if getattr(session, "cs_mode", "symbol") != "symbol":
+        return None
+    spec = getattr(session, "sense_spec", None)
+    try:
+        if spec is None and (ofdm is not None or css is not None):
+            spec = spec_from_config(ofdm, css, tones=tuple(tones))
+        if spec is None:
+            return None
+        if callable(getattr(session, "cs_presence", None)):
+            return session.cs_presence(spec)      # one per session, fed by the session (Presence.shared)
+        return Presence(spec)                     # no session worker (tests): the capture feeds it
+    except Exception:
+        return None
 
 
 def present_s(spec: SenseSpec, x: np.ndarray) -> float:

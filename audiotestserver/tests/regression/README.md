@@ -1,13 +1,13 @@
-> This directory holds several suites. `css_regress.py` (below) is the CSS
+> This directory holds several suites. `css_regress.py`, below, is the CSS
 > decoder safety net; `css_enc_regress.py`, `css_dec_regress.py` and
-> `css_sm_regress.py` guard the CSS C port (see below);
+> `css_sm_regress.py` guard the CSS C port, see below;
 > `ofdm_acq_regress.py` guards the OFDM acquisition C port;
 > `ofdm_rl_regress.py` guards the RobustLink walk C port (`ofdm_rl`);
 > `ofdmhs_collide_regress.py`, `mesh_fallback_regress.py`,
 > `capture_survival_regress.py` and `node_boot_smoke.py` cover the MAC timeline,
 > mesh fallback, capture survival and node startup respectively.
-> Two cross-cutting modules live one level up: `tests/cbackend.py` (which C core
-> this host can load) and `tests/benchlib.py` (the scored impulse benchmark).
+> Two cross-cutting modules live one level up: `tests/cbackend.py`, which C core
+> this host can load, and `tests/benchlib.py`, the scored impulse benchmark.
 
 # C backends: which binary, for which CPU (`tests/cbackend.py`)
 
@@ -33,11 +33,10 @@ matches this CPU.
 
 ```bash
 make -C tests/c && make -C tests/CSS/c && make -C tests/OFDM/c both
-```
-
-(`tests/CSS/c/Makefile` is new. `libcssmf.so` used to be a committed binary with
+``` --
+`tests/CSS/c/Makefile` is new. `libcssmf.so` used to be a committed binary with
 no build rule, so there was no way to tell edited C from compiled C and no way
-for a second CPU type to get a working copy at all.) The build products are
+for a second CPU type to get a working copy at all. -- The build products are
 gitignored; `make clean` removes only this host's, since a blanket `rm` on the
 shared mount would delete the other nodes' working builds.
 
@@ -79,7 +78,7 @@ Three axes, swept separately so a regression is attributable:
   (100 ms) or as a fraction of a symbol (up to 3/4).
 * **alignment** — start, middle or end of the symbol it hits.
 
-**Each (width, alignment) cell scores 0-100 = the highest coverage percentage
+**Each -- width, alignment -- cell scores 0-100 = the highest coverage percentage
 that still decoded.** Surviving 1-in-1 is 100, surviving only 1-in-10 is 10,
 failing 1-in-10 is 0. The headline is the mean over cells; the worst cell is
 carried alongside, because a mean can hold up while one alignment collapses.
@@ -107,14 +106,14 @@ Two things worth knowing before reading a score:
   correct 8 of, and there is no interleaver, so a single burst is fatal. The
   benchmark runs a clean control first and refuses to report a score if the
   unimpaired path did not decode; below a zero score it walks a sub-10%
-  `FLOOR_LADDER` purely to say *how* it failed ("survives 1.00%" vs "a single
-  burst is fatal"). The floor levels never affect the score.
+  `FLOOR_LADDER` purely to say *how* it failed, "survives 1.00%" vs "a single
+  burst is fatal". The floor levels never affect the score.
 
 # OFDM acquisition backend suite (`ofdm_acq_regress.py`)
 
 Holds the three implementations of `_grid_coherence_scan` to each other: the
-numpy reference (default, and the benchmark), the C core built in double, and
-the C core built in float32 (the 32-bit target — RP2350 / CMSIS-DSP).
+numpy reference -- default, and the benchmark -- the C core built in double, and
+the C core built in float32, the 32-bit target — RP2350 / CMSIS-DSP.
 
 ```
 make -C tests/OFDM/c both                          # build first, or it SKIPs
@@ -148,13 +147,13 @@ OFDM_ACQ_BACKEND=c python tests/OFDM/ofdm_handshake.py simtest
 # RobustLink walk backend suite (`ofdm_rl_regress.py`)
 
 `tests/OFDM/c/ofdm_rl.c` is the RobustLink frame walk after acquisition:
-MRC, re-sync, every keyword option (`track` resync/dd/clock, `mrc`
-white/noise, `fec` rs/cc with its re-estimation passes) and Reed-Solomon.
-`OFDM_ACQ_BACKEND=c` routes `RobustLink._walk_bits` and `_q_coherence` to it
-(banner `RL_BACKEND=c …`). The suite decodes synthetic captures (echo, clock
-offset, a noise hump at 1.5-2.5 kHz) both ways under every option and grades
+MRC, re-sync, every keyword option -- `track` resync/dd/clock, `mrc`
+white/noise, `fec` rs/cc with its re-estimation passes -- and Reed-Solomon.
+`OFDM_ACQ_BACKEND=c` routes `RobustLink._walk_bits` and `_q_coherence` to it,
+banner `RL_BACKEND=c …`. The suite decodes synthetic captures -- echo, clock
+offset, a noise hump at 1.5-2.5 kHz -- both ways under every option and grades
 decisions: same frames decode, byte-identical payloads, same `frame_start`,
-EVM within 0.5 pt (1.0 for float32), same number of re-estimation passes;
+EVM within 0.5 pt, 1.0 for float32, same number of re-estimation passes;
 plus edge cases and the transmit bit layout (`ofdm_rl_frame_bits`) bit-exact.
 
 ```
@@ -163,15 +162,15 @@ python tests/regression/ofdm_rl_regress.py         # both C precisions
 python tests/regression/ofdm_rl_regress.py --lib 32 -v
 ```
 
-The coded walk sizes its workspace for `OFDM_RL_MAX_PAYLOAD` bytes (default
-64): a header announcing more is rejected (`OFDM_RL_EBIG`) where the numpy
+The coded walk sizes its workspace for `OFDM_RL_MAX_PAYLOAD` bytes, default
+64: a header announcing more is rejected (`OFDM_RL_EBIG`) where the numpy
 walk accepts up to 4096.
 
 # CSS decoder regression suite
 
 Safety net for `tests/css_decoder.py` refactors. Replays synthetic encodes and
-real mic recordings through the decoder offline (mocked `sounddevice`, no
-hardware) and asserts expected decoded text.
+real mic recordings through the decoder offline -- mocked `sounddevice`, no
+hardware -- and asserts expected decoded text.
 
 ```
 python tests/regression/css_regress.py          # full suite (~2-4 min)
@@ -183,12 +182,12 @@ python tests/regression/css_regress.py --label distance --label quiet
 
 Exit code 0 = all pass. Run before and after ANY decoder change.
 
-**Adding a case from the UI (preferred).** The server's **Reports** tab lists
-every run in `results/`. Review one, give it a verdict (`valid`,
-`expected_fail`, `bug`, `junk`), tag the conditions, set the expected text, then
+**Adding a case from the UI, preferred.** The server's **Reports** tab lists
+every run in `results/`. Review one, give it a verdict -- `valid`,
+`expected_fail`, `bug`, `junk` -- tag the conditions, set the expected text, then
 hit **Add to regression suite**. Labels are free-form and entirely user-driven —
-nothing is applied by default; type a new one (`distance`, `quiet`,
-`impulse_noise`, …) and it joins the picker for later runs. Promotion:
+nothing is applied by default; type a new one -- `distance`, `quiet`,
+`impulse_noise`, … -- and it joins the picker for later runs. Promotion:
 
 * copies the run's capture WAV + `css_info.json` into
   `fixtures/runs/<case>/` — so the case survives deleting the results dir;
@@ -199,7 +198,7 @@ Labels ride along into `cases.json`, so `--label distance` runs just the
 distance cases. Deleting a run from the Reports tab is blocked while it backs a
 suite case — remove it from the suite first.
 
-Runs with a 0-byte capture WAV (capture-thread failure) can't be promoted; the
+Runs with a 0-byte capture WAV, capture-thread failure, can't be promoted; the
 tab shows them as `n/a` with the reason.
 
 **Adding a case by hand:** add the `run_id` to the loop at the bottom of
@@ -207,14 +206,14 @@ tab shows them as `n/a` with the reason.
 `decode_result_laptop.json`. Unlike promotion this reads `results/` in place,
 so the case breaks if the run is deleted.
 
-**Fixtures** (`fixtures/`): `li2.wav`/`co2.wav` (real mic, 1.0s symbols,
-validated the MF-direction fix), `fw.wav` (freewheel/wake 15s-suspend).
-These WAVs (and their `*_info.json`) are **gitignored — local disk only**
-(ZFS-snapshotted, not in git). A fresh clone has no fixtures, so the mic cases
+**Fixtures** (`fixtures/`): `li2.wav`/`co2.wav` -- real mic, 1.0s symbols,
+validated the MF-direction fix -- `fw.wav`, freewheel/wake 15s-suspend.
+These WAVs, and their `*_info.json`, are **gitignored — local disk only** --
+ZFS-snapshotted, not in git. A fresh clone has no fixtures, so the mic cases
 report `SKIP` and only the synthetic cases run; drop the WAVs back into
 `fixtures/` to re-enable them. WAVs are copied to a local temp cache before
-opening (opening directly on the Z: SMB share can raise a file-open "System
-error").
+opening -- opening directly on the Z: SMB share can raise a file-open "System
+error".
 
 
 # CSS C-port suites (`css_enc_regress.py`, `css_dec_regress.py`, `css_sm_regress.py`)
@@ -231,9 +230,9 @@ python tests/regression/css_sm_regress.py --show wake_15s
 ```
 
 **`css_enc_regress`** and **`css_dec_regress`** are equivalence suites: they
-hand the same bytes to the C and to the Python and compare, stage by stage
-(CRC, bit packing, convolutional encode, interleave, chirp / deinterleave,
-Viterbi, differential decode, CRC check). Both grade in two precision stages —
+hand the same bytes to the C and to the Python and compare, stage by stage --
+CRC, bit packing, convolutional encode, interleave, chirp / deinterleave,
+Viterbi, differential decode, CRC check. Both grade in two precision stages —
 the `libcssenc64` build against Python's float64 arithmetic, where any
 difference is a *port* bug, then the shipping float32 build against that,
 where a difference is a *precision* effect. As measured today the float32
@@ -246,8 +245,8 @@ tracking loop in `decode_longsym_mf` is a state machine over a stream and has
 no pure function to compare against. It runs the decoder on nine synthetic
 inputs, parses the `MF_*` log lines into a normalised event trace, and diffs
 that against a checked-in golden with per-field tolerances — exact on the
-integers the state machine *decided* (symbol index, sequence number, grid
-anchor, accept/reject verdict), tolerant on the floats that merely describe
+integers the state machine *decided* -- symbol index, sequence number, grid
+anchor, accept/reject verdict -- tolerant on the floats that merely describe
 those decisions. `css_regress.py` only ever asserted the final decoded string,
 which a port can reach two symbols late, via a relock that should not have
 fired, and still pass.
@@ -262,8 +261,8 @@ by some case, including `MF_RELOCK` and `MF_LOCK_SUSPECT`.
 ## Finding the hard cases (`css_sm_sweep.py`)
 
 The false-lock watchdog resisted hand-picked inputs, so `css_sm_sweep.py`
-searches for them instead — a grid of perturbation families (`shift`,
-`excise`, `echo`, `decoy`, `prelude`) swept over offsets expressed as
+searches for them instead — a grid of perturbation families -- `shift`,
+`excise`, `echo`, `decoy`, `prelude` -- swept over offsets expressed as
 fractions of a symbol slot, run across every core.
 
 ```

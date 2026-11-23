@@ -81,6 +81,13 @@ long ofdm_dx_tx_frame(ofdm_dx *dx, int seq, int ack, const unsigned char *data,
 int ofdm_dx_rx_frame(ofdm_dx *dx, const double *rx, int n,
                      unsigned char *data, ofdm_dx_rxinfo *info);
 
+/* Frame starts only (no demodulation) at acquisition pass `pass` (0 loosest ..
+ * 2 strictest, the same passes ofdm_dx_rx_frame tries): ascending sample
+ * offsets into rx[0..n), at most max_starts.  For a gate-free streaming
+ * receiver that must know WHERE frames are before it decodes.  Returns the
+ * count, or -1 on bad args. */
+int ofdm_dx_find(ofdm_dx *dx, const double *rx, int n, int pass, int *starts, int max_starts);
+
 /* Geometry for sizing capture buffers and timers. */
 long ofdm_dx_rx_frame_samples(const ofdm_dx *dx);   /* one RX OFDM frame */
 const ofdm_cfg *ofdm_dx_tx_cfg(const ofdm_dx *dx);

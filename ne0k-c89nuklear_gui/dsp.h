@@ -16,6 +16,7 @@
 #define RK_SPEC_COLS   160
 #define RK_SPEC_ROWS   64          /* 0 .. 6 kHz at fs=48000, nfft=512 */
 #define RK_MAX_MSG     200
+#define RK_MAX_BINS    2048        /* data carriers: 8192 points reach 9 kHz */
 
 typedef struct {                     /* the OFDM settings the engine really honours */
     int    n_fft;
@@ -29,7 +30,7 @@ typedef struct {
     void     *mem;
     ofdm_dx_params prm;
     ofdm_cfg  cfg;
-    int       bat[512];
+    int       bat[RK_MAX_BINS];
     int       n_bins;
     int       bits_per_bin;
     int       fs;

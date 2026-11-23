@@ -1910,6 +1910,13 @@ class AdaptiveModulator:
 # -
 
 class AdaptiveDemodulator:
+    # frame_quality (set by decode_samples): one dict per frame candidate the SC search found, decoded or not --
+    # start, ok (RS + seq decoded), n_sym (data symbols demodulated), headroom_pct (RS correction left, 0 when not
+    # ok) and per data carrier err / ref: the decision-directed error power and decision power summed over those
+    # symbols (0 on a 0-bit carrier).  10*log10(ref/err) is the carrier's SNR on the data itself, in the terms of
+    # SNR_FLOOR_DB.  Both cores fill it (the C core through ofdm_dem_set_quality; a libofdmacq built before
+    # 2026-11-22 lacks it, and a frame it demodulated has no entry).
+    frame_quality: list = []
     """
     OFDM demodulator matching AdaptiveModulator's superframe structure.
 
@@ -2066,13 +2073,21 @@ class AdaptiveDemodulator:
                                 score=lambda pos: match[pos][1])
         stats:  list[dict]      = []
         chunks: dict[int, bytes] = {}
+        self.frame_quality = []
 
         for d in peaks:
             # Snap onto the true frame start before demodulating: the SC
             # metric's plateau leaves a systematic LATE bias that costs whole
             # frames.  See _refine_frame_start.
             d = match[d][0] if d in match else self._refine_frame_start(samples, d)
+            self._cq = None
             st = self._decode_frame(samples, d)
+            if self._cq is not None:
+                q_err, q_ref, n_sym = self._cq
+                self.frame_quality.append({
+                    "start": int(d), "ok": st is not None, "n_sym": int(n_sym),
+                    "headroom_pct": st["ecc_headroom_pct"] if st is not None else 0.0,
+                    "err": q_err, "ref": q_ref})
             if st is None:
                 continue
             seq = st['seq']
@@ -2185,6 +2200,11 @@ class AdaptiveDemodulator:
         evm_acc  = 0.0
         data_cnt = 0
         body_sym = 0   # symbol counter within body (CE already consumed)
+        # Per data carrier, decision-directed: sum |eq - decision|^2 and |decision|^2 over the frame's data symbols.
+        # Read by the link (frame_quality) to grade the peer's table while the link runs; see the module note at
+        # AdaptiveDemodulator.frame_quality.  The C core fills the same through ofdm_dem_set_quality.
+        q_err = np.zeros(self.n_data_carriers)
+        q_ref = np.zeros(self.n_data_carriers)
 
         for _ in range(self.data_syms_per_pkt + n_syncs):
             if pos + CP + N > len(samples):
@@ -2263,6 +2283,8 @@ class AdaptiveDemodulator:
                 idx = int(np.argmin(np.abs(eq - pts) ** 2))
                 sym_bits.extend(bts[idx].tolist())
                 ref_syms.append(pts[idx])
+                q_err[data_i - 1] += abs(eq - pts[idx]) ** 2
+                q_ref[data_i - 1] += abs(pts[idx]) ** 2
 
             if eq_syms:
                 eq_arr  = np.array(eq_syms)
@@ -2276,6 +2298,7 @@ class AdaptiveDemodulator:
 
         if data_cnt == 0:
             return None
+        self._cq = (q_err, q_ref, data_cnt)
 
         scr_bits = np.concatenate(all_bits)[: self.payload_bytes * 8]
         raw_bits = scr_bits ^ _prbs(len(scr_bits), _SEED_DATA)

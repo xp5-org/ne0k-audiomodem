@@ -47,7 +47,8 @@ import numpy as np
 
 from .ident import KEYUP_TONE_HZ
 from . import cca
-from .ofdm_link import _Capture, _imports, _quiet, keyup, KEYUP_LEAD_S
+from .levelfloor import LevelFloor
+from .ofdm_link import LEVEL_HOLD_S, _Capture, _imports, _quiet, keyup, KEYUP_LEAD_S
 
 FLAG_CATCHUP = 1
 FLAG_PASS = 2            # "my turn is done, nothing to train" -- advances everyone's turn like a GO does
@@ -144,7 +145,10 @@ class AnnounceRound:
         self.go_count = 0
         self._lock = threading.Lock()
         self._stop = threading.Event()
-        self._cap = _Capture(cfg.fs, keep_s=40.0, sense=cca.for_session(session))
+        self._cap = _Capture(cfg.fs, keep_s=40.0, sense=cca.for_session(session),
+                             level=LevelFloor(0.05, cfg.carrier_db, float(getattr(cfg, "carrier_margin_db", 10.0)),
+                                              hold_s=LEVEL_HOLD_S),
+                             cs=cca.cs_for(session, cfg, tones=(KEYUP_TONE_HZ,) if getattr(session, "keyup_tone", True) else ()))
         self._tap = None
         self._threads: list[threading.Thread] = []
         self._tx_until = 0.0
@@ -262,6 +266,7 @@ class AnnounceRound:
             x = b.samples
             if b.tx_active:
                 x = np.zeros_like(x)                 # never decode our own transmission
+            self._cap.muted = bool(b.tx_active)
             self._cap.add(x)
 
     def _thr(self) -> float:
@@ -269,7 +274,7 @@ class AnnounceRound:
 
     def _clear(self, quiet_s: float = 0.8) -> bool:
         return time.monotonic() >= self._tx_until and (getattr(self.session, "ignore_busy", False)
-                                                        or not self._cap.busy(quiet_s, self._thr()))
+                                                        or not self._cap.cs_busy(quiet_s, self._thr()))
 
     # -- receive: driven by _rx below, or by the node's MeshReceiver (shared_rx) -----------------
 

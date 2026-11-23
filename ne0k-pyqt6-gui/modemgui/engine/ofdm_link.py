@@ -91,6 +91,8 @@ from . import carrier_schedule, cpustats
 from .ident import KEYUP_TONE_HZ
 from .modemcfg import OfdmConfig
 from . import cca
+from .linktable import RxTableTracker, describe_change
+from .levelfloor import LevelFloor
 
 BACKEND = "python"
 HDR = 6                             # addr, seq, ack, len, crc16
@@ -108,6 +110,26 @@ BCAST_IDLE_S = 10.0                 # bcast sender: unkey after this long with n
 BCAST_BACKLOG_S = 20.0              # bcast sender: older queued bytes beyond this much air time are dropped
 BCAST_LOG_S = 10.0                  # bcast: one progress line per this long
 EC_LOG_S = 10.0                     # duplex ec stream: one progress line per this long
+TABLE_SENDS = 4                     # half: a table update is sent this many times while the peer is not seen using it
+LEVEL_HOLD_S = 12.0                 # level carrier sense: over the threshold longer than any burst (probe 5 s + 2 s key-up,
+                                    # a frame under a window) = the room got louder: the floor jumps to it (LevelFloor hold_s)
+TABLE_KEEP = 3                      # half: tables sent but not yet seen in use, kept as decode candidates
+# half: a table update for the peer's TX, carried as the data of an ACK-type frame (like RSV1 / STA1 below):
+# magic, generation, crc16 of the table it replaces, the wire table, crc16 of all that
+TBL_MAGIC = b"TBL1"
+_TBL = struct.Struct(">BH")
+# full duplex: a TBL1 longer than one stream chunk's data (duplex ec on 200-2700 Hz: 46 carriers, 27 B > 26 B) goes as
+# fragments in consecutive filler chunks: magic, generation, index << 4 | count, then the next piece of the TBL1.  The
+# receiver joins them by generation and reads the result as a TBL1 (its own crc16 covers the whole).  A TBL1 that fits
+# goes whole, as before, so half and fdd are unchanged on the wire.
+TBF_MAGIC = b"TBF1"
+TBF_HDR = len(TBF_MAGIC) + 2
+TBF_MAX = 15
+# full duplex: the receiver of a direction asks its sender for a fresh probe (the way back up for carriers at 0 bits,
+# IqLink's STAT flag 8), carried like TBL1 as the data of a filler chunk: magic, request id, crc16 of both.  The
+# sender plays the handshake probe on its own TX band once per id, between two chunks of its stream.
+PRQ_MAGIC = b"PRQ1"
+PRQ_SENDS = 3                       # a re-probe request is sent this many times while no probe is heard
 _TESTS = Path(os.environ.get("MODEMGUI_TESTS_DIR",
                              Path(__file__).resolve().parents[3] / "audiotestserver" / "tests"))
 _dsp_lock = threading.Lock()        # redirect_stdout is process-global: one DSP call at a time
@@ -289,9 +311,15 @@ def unpack_frame(raw: bytes):
 class _Capture:
     """Rolling mono capture with absolute sample indices and a monotonic-time mapping."""
 
-    def __init__(self, fs: int, keep_s: float = 120.0, sense=None) -> None:
+    def __init__(self, fs: int, keep_s: float = 120.0, sense=None, level: LevelFloor | None = None, cs=None) -> None:
         self.fs, self.keep = fs, int(keep_s * fs)
         self.sense = sense                  # cca.Presence: "busy" = one of our signals, not a level (or None)
+        self.cs = sense if sense is not None else cs   # carrier sense before keying up: cca.Presence (cs_for) or None
+        self.level = level                  # level carrier sense: the threshold follows the room floor (None = fixed)
+        self.muted = False                  # set by the caller before add(): this block is our own TX, muted
+        self._lv_rem = np.zeros(0, np.float32)
+        self._lv_mut = 0                    # muted samples in _lv_rem
+        self._lv_busy = False
         self._chunks: collections.deque = collections.deque()
         self._start = 0
         self.n = 0
@@ -307,6 +335,49 @@ class _Capture:
                 self._start += len(self._chunks.popleft())
         if self.sense is not None:
             self.sense.push(x)              # stage 1 runs on every sample, once, here
+        else:
+            if self.cs is not None:
+                if not getattr(self.cs, "shared", False):
+                    self.cs.push(x)             # a session's shared detector is fed by the session (cs_presence)
+            elif self.level is not None:        # the room floor is the carrier sense only without a detector
+                self._level_feed(x, self.muted)
+
+    def _level_feed(self, x: np.ndarray, muted: bool) -> None:
+        """50 ms windows into the room floor.  A window holding any of our own muted TX is skipped: it is not the
+        room, and the floor follows the room DOWN at once.  Digital silence (an idle wire line) IS the room: the floor
+        falls to it and the threshold stays carrier_db."""
+        lv = self.level
+        win = int(lv.win_s * self.fs)
+        i, n = 0, len(x)
+        while i < n:
+            k = min(win - len(self._lv_rem), n - i)
+            self._lv_rem = np.concatenate([self._lv_rem, np.asarray(x[i:i + k], np.float32)])
+            self._lv_mut += k if muted else 0
+            i += k
+            if len(self._lv_rem) == win:
+                if not self._lv_mut:
+                    rms = float(np.sqrt(np.mean(self._lv_rem.astype(np.float64) ** 2)))
+                    self._lv_busy = rms > lv.update(rms, self._lv_busy)
+                self._lv_rem = np.zeros(0, np.float32)
+                self._lv_mut = 0
+
+    def cs_busy(self, look_s: float, fixed: float) -> bool:
+        """Carrier sense before keying up: one of our symbols in the last ``look_s`` (cs), else (cs_mode level) the
+        level over the room-floor threshold ``thr(fixed)``."""
+        if self.cs is not None:
+            return self.cs.busy(look_s)
+        x = self.get(self.n - int(look_s * self.fs))
+        return len(x) > 0 and float(np.sqrt(np.mean(x * x))) > self.thr(fixed)
+
+    def cs_kind(self) -> str:
+        return "signal" if self.sense is not None else "symbol" if self.cs is not None else "level"
+
+    def thr(self, fixed: float) -> float:
+        """Level carrier threshold (linear RMS): ``max(fixed, room floor + margin)``, or ``fixed`` with no floor."""
+        lv = self.level
+        if lv is None or lv.margin_db <= 0 or lv.floor_db is None:
+            return fixed
+        return max(fixed, 10 ** ((lv.floor_db + lv.margin_db) / 20))
 
     def busy_blocks(self, i0: int, i1: int | None, thr: float, blk: int) -> tuple[int, np.ndarray]:
         """(first index, busy flag per ``blk`` samples) for capture [i0, i1): one of our signals is there (signal
@@ -346,6 +417,23 @@ class _Capture:
     def idx_of(self, t: float) -> int:
         n, tr = self._ref
         return int(n - (tr - t) * self.fs)
+
+
+def _cs_tones(session) -> tuple:
+    """Our steady pitches for the carrier-sense detector when the session has no spec of its own: the key-up tone."""
+    from .ident import KEYUP_TONE_HZ
+    return (KEYUP_TONE_HZ,) if getattr(session, "keyup_tone", True) else ()
+
+
+def carrier_state(cap: _Capture, fixed: float) -> str:
+    """Carrier sense for INFO: by symbols (cca) or by level (threshold, and the room floor it follows)."""
+    if cap.cs is not None:
+        sp = cap.cs.spec
+        return (f"{cap.cs_kind()}: ofdm {'/'.join(f'{n}+{c}' for n, c in sp.ofdm) or '-'} thr {sp.ofdm_thr:g}"
+                f"{' chirp' if sp.chirp else ''}{' tones ' + '/'.join(f'{t:g}' for t in sp.tones) if sp.tones else ''}")
+    lv = cap.level
+    fl = -120.0 if lv is None or lv.floor_db is None else lv.floor_db
+    return f"level: thr {20 * np.log10(cap.thr(fixed)):.1f} dBFS floor {fl:.1f} dBFS"
 
 
 class OfdmLink:
@@ -400,7 +488,9 @@ class OfdmLink:
         self._go_end = None                             # monotonic time the responder saw GO (set by the handshake; None when up from a preset)
         self.tx_frames = self.rx_frames = 0
         self.foreign_frames = 0                        # good frames between other stations (shared channel)
-        self._cap = _Capture(c.fs, sense=cca.for_session(session))
+        self._cap = _Capture(c.fs, sense=cca.for_session(session),
+                             level=LevelFloor(0.05, c.carrier_db, float(c.carrier_margin_db), hold_s=LEVEL_HOLD_S),
+                             cs=cca.cs_for(session, c, tones=_cs_tones(session)))
         self._tap = None
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -412,6 +502,16 @@ class OfdmLink:
         self._owe_ack = False
         self._resend_go = False
         self._tx_bat = self._rx_bat = None
+        # Table change during the link (half; see "Table change" in _rx_window): the wire tables and a generation per
+        # direction, the grader for the peer's TX, our update for the peer's TX that it has not been seen using yet,
+        # whether our next TX window owes it, and the rest of a payload split when a lower table shrank the window.
+        self._tx_wire = self._rx_wire = b""
+        self.tx_gen = self.rx_gen = 0
+        self._tracker: RxTableTracker | None = None
+        self._rx_pend: list[dict] = []          # newest first: {bat, wire, gen, sent}
+        self._table_due = False
+        self.table_changes_tx = self.table_changes_rx = 0
+        self._tail: bytes | None = None
         self._band = (c.freq_lo, c.freq_hi)
         self._tx_band = self._rx_band = self._band      # sub-bands once up in full mode
         self._filt = None                               # (far_cfg, my_cfg) in full mode
@@ -425,6 +525,18 @@ class OfdmLink:
         self._ec_srtt = self._ec_rttvar = None
         self.ec_acked_bytes = self.ec_rx_bytes = 0
         self._ec_duty_mine = 1.0
+        self._ec_tbl_q: list[bytes] = []                 # TBL1 fragments still to go, one per chunk (_ec_tx)
+        self._tbf: dict = {}                             # gen -> {"n", "parts"}: fragments heard (_tbf_take)
+        # re-probe (full duplex): ours for the peer's TX {id, sends, t, i0} and whether the next chunk carries it; the
+        # table the last probe gave (IqLink _neg_rx); a probe the peer asked of us; the last id we probed for
+        self._prq: dict | None = None
+        self._prq_due = False
+        self._prq_id = 0
+        self._probe_t = 0.0
+        self._neg_rx = None
+        self._probe_go: int | None = None
+        self._probe_done: int | None = None
+        self._ec_hold_until = 0.0                        # resend timers wait while the peer probes for us
         self._cdx_base = None                           # capture index the engine's sample 0 sits at
         self._cdx_box = None                            # {"evt", "ok"} of the send in progress
         self._send_lock = threading.Lock()
@@ -546,14 +658,27 @@ class OfdmLink:
             # never decode our own transmission: mute it, except in full duplex once the far end can talk over it
             # (fdd: the own-band filter removes it; ec: the canceller, trained at the end of the handshake)
             full_rx = self.cfg.mode == "full" and (ec is None or self.up)
-            if b.tx_active and not (self.cfg.hear_own or full_rx):
+            mute = b.tx_active and not (self.cfg.hear_own or full_rx)
+            if mute:
                 x = np.zeros_like(x)
+            self._cap.muted = bool(mute)
             self._cap.add(x)
             if self._cdx is not None:
                 self._cdx_rx(x)
 
     def _thr(self) -> float:
         return 10 ** (self.cfg.carrier_db / 20)
+
+    def _cs_thr(self) -> float:
+        """Carrier sense threshold for keying up: ofdm.carrier_db, raised to the room floor + ofdm.carrier_margin_db
+        (LevelFloor, as CSS).  With room noise over carrier_db a fixed threshold read busy forever and every DATA frame
+        waited out _defer_for_air's 40 s (half windows fell minutes behind; found live 2026-11-22).  Only the waits
+        before OUR transmissions use it; finding received bursts keeps carrier_db (_thr), so a wrong floor can at
+        worst key us over someone, never lose a frame we receive."""
+        return self._cap.thr(self._thr())
+
+    def carrier_state(self) -> str:
+        return carrier_state(self._cap, self._thr())
 
     def _bursts(self, i0: int, i1: int | None = None, gap_s: float = 0.5):
         """Contiguous busy spans (idx0, idx1) in the capture, 50 ms RMS gate.  Callers poll this
@@ -619,6 +744,13 @@ class OfdmLink:
             return False                          # GeneralConfig.ignore_busy: microphone use, noise always present
         return self._cap.busy(look_s, self._thr())
 
+    def _cs_busy(self, look_s: float = 0.4) -> bool:
+        """Carrier sense before keying up: our symbols on the air (cca, cs_for), or with cs_mode level the level over
+        the room-floor threshold (_cs_thr)."""
+        if getattr(self.session, "ignore_busy", False):
+            return False
+        return self._cap.cs_busy(look_s, self._thr())
+
     def _note_rx(self, i0: int, i1: int, detail: str) -> None:
         t0, t1 = self._cap.t_of(i0), self._cap.t_of(i1)
         self._ev("lock", t0, t0, detail)
@@ -633,12 +765,14 @@ class OfdmLink:
         bursts to end, then hold off a few hundred ms by node id so two waiting nodes do not key together."""
         end = time.monotonic() + max_s
         while time.monotonic() < end and not self._stop.is_set():
-            if self._air_busy(0.6):
+            if self._cs_busy(0.6):
                 self._stop.wait(0.2)
                 continue
             self._stop.wait((self.cfg.node_id % 8) * 0.25)
-            if not self._air_busy(0.6):
+            if not self._cs_busy(0.6):
                 return
+        if not self._stop.is_set():
+            self.log(f"carrier sense: channel still busy after {max_s:.0f} s ({self.carrier_state()}), sending anyway")
 
     def _play(self, audio: np.ndarray, what: str, ident: bool = False) -> float:
         if what.startswith(("DATA", "STREAM")) and self.cfg.mode != "full":
@@ -704,8 +838,17 @@ class OfdmLink:
                                  band=band)
         t_turn = time.monotonic()
         deadline = t_turn + 15.0                # never talk over the peer's tail
-        while self._air_busy() and time.monotonic() < deadline and not self._stop.is_set():
+        while self._cs_busy() and time.monotonic() < deadline and not self._stop.is_set():
             time.sleep(0.25)
+        idt = getattr(self.session, "ident", None)
+        if idt is not None and idt.due(len(audio) / c.fs):
+            # ham: the ID goes on its own before the burst -- the start ID before our first handshake burst, which
+            # starts the id_interval_s timer, and again only if a burst would reach the interval mark
+            air = idt.send_now("start" if not idt.sent else "interval")
+            pipe = self.session.pipe
+            if pipe:
+                pipe.wait_tx(air + 10)
+            time.sleep(0.3)
         self._play(audio, what)
         if act[0] == "send_msg" and act[1] == H.MSG_GO:
             self._go_end = time.monotonic()
@@ -765,7 +908,11 @@ class OfdmLink:
         c = self.cfg
         self._tx_bat = H.data_bat(my_tx_bat, c.fs, self._band, c.chunk_bytes)
         self._rx_bat = H.data_bat(peer_tx_bat, c.fs, self._band, c.chunk_bytes)
+        self._tx_wire, self._rx_wire = bytes(my_tx_bat), bytes(peer_tx_bat)
+        self.tx_gen = self.rx_gen = 0
         m = c.mode
+        if m == "half" and c.table_adapt:
+            self._tracker = self._new_tracker()
         self._setup_schedule(H)
         if m == "full":
             self._setup_duplex(H)
@@ -773,6 +920,13 @@ class OfdmLink:
                 self.log("c engine: its data plane is fdd only (own-band filter); duplex ec runs the python one")
             elif c.backend == "cdx":
                 self._start_cdx()
+            if c.table_adapt:
+                if self._cdx is not None:
+                    self.log("table: no table change on the c engine's fdd data plane (backend cdx)")
+                else:
+                    # the same grading as half, fed by the stream listener; the update rides our stream (_ec_tx)
+                    self._tracker = self._new_tracker()
+                    self._probe_t, self._neg_rx = time.monotonic(), self._rx_bat.copy()
         self.capacity = (self._capacity(H) if m == "half"
                          else c.chunk_bytes - HDR if m == "full" and self._cdx is None
                          else 255 - HDR if m in ("oneway", "full", "arq")
@@ -945,7 +1099,7 @@ class OfdmLink:
         c = self.cfg
         with self._lock:
             if self._inflight is None and self._pending is not None:
-                data = self._pending[0]
+                data = self._take_locked(self._pending[0])     # a table change may have shrunk the window
                 self._inflight = dict(seq=self._tx_seq, data=data, sends=0)
                 self._tx_seq = (self._tx_seq + 1) & 0xFF
             f = self._inflight
@@ -1006,6 +1160,21 @@ class OfdmLink:
             return
         if self._window_id():
             return
+        if self._table_due and self._rx_pend:
+            # our update for the peer's TX takes this window's frame (it carries our ACK too); our own payload, if
+            # any, waits a window
+            p = self._rx_pend[0]
+            p["sent"] += 1
+            self._table_due = False
+            with self._lock:
+                seq, ack = (self._tx_seq - 1) & 0xFF, self._rx_next
+                self._owe_ack = False
+            with _quiet("encode"):
+                audio = self._frame_audio(H, self._pack(seq, ack, self._tbl_payload(p)))
+            self.tx_frames += 1
+            self._play(audio, f"TABLE gen={p['gen']} ack={ack}")
+            self.log(f"window {k} tx TABLE gen={p['gen']} ack={ack} (send {p['sent']})")
+            return
         fr = self._next_frame()
         if fr is None:
             return
@@ -1025,18 +1194,38 @@ class OfdmLink:
             return
         a, b = spans[0][0], spans[-1][1]
         cap = self._cap.get(i0, i1)
-        with _quiet("decode"):
-            dem = H_dem(H, c, self._rx_bat, self._rx_band)
-            stats, chunks = dem.decode_samples(cap)
-        fr = self._frame_from(chunks)
+        # Table change: while updates for the peer's TX are out, its frames may come at any of them or the current
+        # table -- newest first (decoding at one is the peer's confirmation).  Wrong-table attempts cannot pass RS + the
+        # frame CRC.  The newest candidate's figures are the ones graded: it is the table the peer is most likely on.
+        tables = [(p["bat"], p) for p in self._rx_pend] + [(self._rx_bat, None)]
+        fr, at, quality, chunks, stats = None, None, [], {}, []
+        for i, (bat, p) in enumerate(tables):
+            with _quiet("decode"):
+                dem = H_dem(H, c, bat, self._rx_band)
+                stats, chunks = dem.decode_samples(cap)
+            if i == 0:
+                quality = list(getattr(dem, "frame_quality", None) or [])
+            fr = self._frame_from(chunks)
+            if fr is not None:
+                at = p
+                break
         if fr is False:
             return
         t0, t1 = self._cap.t_of(a), self._cap.t_of(b)
         if fr is None:
+            if self._rx_pend:
+                self._table_unseen(decoded=False)
+            self._grade(quality)
             self._ev("err", t0, t1, f"undecodable window ({len(chunks)} chunks)")
             self.log(f"rx window undecodable ({len(chunks)} chunks)")
             self._maybe_msg(H, cap)
             return
+        if at is not None:
+            self._table_confirmed(at)
+        elif self._rx_pend:
+            self._table_unseen(decoded=True)
+        else:
+            self._grade(quality)
         seq, ack, data = fr
         if self.rx_filter and not self.rx_filter({"seq": seq, "ack": ack, "len": len(data)}):
             self.log(f"rx seq={seq} dropped by filter")
@@ -1059,16 +1248,209 @@ class OfdmLink:
             self.log("initiator missed GO -- resending in the next window")
             self._resend_go = True
 
+    # -- table change during the link (half) --------------------------------
+    #
+    # The receiver of a direction grades the peer's TX table from the frames it demodulates (linktable.py: only
+    # lowers; on a decoded frame that ate half its RS correction, or on two failed windows in a row) and sends the new
+    # table in its own TX window as a TBL1 control frame: the data of an ACK-type frame (seq = last sent, ack = next
+    # expected), at its own TX table -- the other direction, which the dropout at this end does not touch.  The peer
+    # applies any update with a NEWER generation than its own at its next frame.  The receiver keeps every table it
+    # sent as a decode candidate (newest first, then the current one) until a frame decodes at one of them: that is
+    # the confirmation, and older candidates go.  It only knows the peer did NOT switch when a frame decodes at the
+    # current table; an undecodable window says nothing about which table the peer is on, so nothing is dropped then
+    # (2026-11-22 c89 <-> Qt: dropping an update after 4 undecodable windows, while the peer HAD switched, left the
+    # two ends on different tables for good).  An update is resent up to TABLE_SENDS times; a new grading (on failed
+    # windows) starts from the lowest of the candidates and gets the next generation.  The link stays up throughout.
+    # (A handshake-modem message was tried first: ~2.9 s of RobustLink + the 2 s key-up lead does not fit a 5 s
+    # window's 3 s.)
+
+    def _new_tracker(self) -> RxTableTracker:
+        c = self.cfg
+        return RxTableTracker(self._rx_bat, max_bits=int(c.max_bits_per_bin), fall_s=float(c.table_fall_s),
+                              rise_s=float(c.table_rise_s))
+
+    def _grade(self, quality: list, lost: int = 0) -> None:
+        if self._tracker is None or not quality:
+            return
+        base = self._rx_bat
+        for p in self._rx_pend:                    # the peer may be on any of them: start from the lowest
+            base = np.minimum(base, p["bat"])
+        if not np.array_equal(base, self._tracker.bat):
+            self._tracker.reset(base)
+        # a step up only from a settled table: nothing out for the peer's TX, no probe asked for
+        new, why = self._tracker.observe(quality, lost, up=not self._rx_pend and getattr(self, "_prq", None) is None)
+        if new is None:
+            if "no table left" in why:
+                self.log(f"table: {why}")
+            return
+        self._ask_table(base, new, why, "show room" if (new >= base).all() else "in trouble")
+
+    def _ask_table(self, base, new, why: str, how: str) -> None:
+        """Queue ``new`` for the peer's TX as the next generation (half's update, also full duplex's stream)."""
+        from ofdm_modem import bat_to_bytes
+        wire = bat_to_bytes(new)
+        size = len(TBL_MAGIC) + _TBL.size + len(wire) + 2
+        room = max(0, self.capacity)
+        if size > room and not (self.cfg.mode == "full" and room > TBF_HDR
+                                and -(-size // (room - TBF_HDR)) <= TBF_MAX):
+            self.log(f"table: a {len(wire)} B table does not fit one of our frames ({self.capacity} B a window): "
+                     "table change off for this link")
+            self._tracker = None
+            return
+        gen = ((self._rx_pend[0]["gen"] if self._rx_pend else self.rx_gen) + 1) & 0xFF
+        self._rx_pend.insert(0, dict(bat=new, wire=wire, gen=gen, sent=0))
+        del self._rx_pend[TABLE_KEEP:]
+        self._table_due = True
+        self._tracker.changed()
+        self.log(f"table: frames from {self.cfg.peer_id} {how} ({why}); asking for gen {gen}: "
+                 f"{describe_change(base, new)}")
+        now = time.monotonic()
+        self._ev("retry", now, now, f"table gen {gen} for the peer's TX")
+
+    def _tbl_payload(self, p: dict) -> bytes:
+        from ofdm_handshake import crc16
+        body = TBL_MAGIC + _TBL.pack(p["gen"], crc16(self._rx_wire)) + p["wire"]
+        return body + crc16(body).to_bytes(2, "big")
+
+    @staticmethod
+    def _tbl_parse(data: bytes):
+        """(gen, proof, wire) of a TBL1 control frame, else None (user data that happens to start alike)."""
+        if data[:4] != TBL_MAGIC or len(data) < 4 + _TBL.size + 1 + 2:
+            return None
+        from ofdm_handshake import crc16
+        if crc16(data[:-2]) != int.from_bytes(data[-2:], "big"):
+            return None
+        gen, proof = _TBL.unpack(data[4:4 + _TBL.size])
+        return gen, proof, bytes(data[4 + _TBL.size:-2])
+
+    @staticmethod
+    def _tbl_split(body: bytes, gen: int, room: int) -> list[bytes]:
+        """A TBL1 as the chunk data that carries it: itself when it fits ``room``, else TBF1 fragments."""
+        if len(body) <= room:
+            return [body]
+        step = room - TBF_HDR
+        parts = [body[i:i + step] for i in range(0, len(body), step)]
+        if len(parts) > TBF_MAX:
+            raise ValueError(f"TBL1 of {len(body)} B needs {len(parts)} fragments (max {TBF_MAX})")
+        return [TBF_MAGIC + bytes([gen & 0xFF, (i << 4) | len(parts)]) + q for i, q in enumerate(parts)]
+
+    def _tbf_take(self, data: bytes) -> bytes | None:
+        """A TBF1 fragment heard: the whole TBL1 once every piece of its generation is in, else None.  Only the newest
+        few generations are kept (a lost fragment is sent again with the whole update)."""
+        if data[:4] != TBF_MAGIC or len(data) < TBF_HDR + 1:
+            return None
+        gen, ic = data[4], data[5]
+        i, n = ic >> 4, ic & 0xF
+        if not 1 <= n <= TBF_MAX or i >= n:
+            return None
+        e = self._tbf.get(gen)
+        if e is None or e["n"] != n:
+            e = self._tbf[gen] = {"n": n, "parts": {}}
+            for g in list(self._tbf)[:-4]:
+                del self._tbf[g]
+        e["parts"][i] = bytes(data[TBF_HDR:])
+        if len(e["parts"]) < n:
+            return None
+        del self._tbf[gen]
+        return b"".join(e["parts"][k] for k in range(n))
+
+    def _table_confirmed(self, p: dict) -> None:
+        i = next(k for k, q in enumerate(self._rx_pend) if q is p)
+        del self._rx_pend[i:]                      # it and the older ones; newer ones may still come
+        self._table_due = bool(self._rx_pend) and self._rx_pend[0]["sent"] < TABLE_SENDS
+        self._rx_bat, self._rx_wire, self.rx_gen = p["bat"], p["wire"], p["gen"]
+        self.table_changes_rx += 1
+        if self._tracker is not None:
+            self._tracker.reset(self._rx_bat)
+        if self.cfg.mode == "full":
+            self._ec_rx_len = None                  # _ec_fill sizes the peer's chunks from its table
+            self._ec_rates(_imports()[0])
+        self.log(f"table: {self.cfg.peer_id} is sending at gen {p['gen']} ({int((p['bat'] > 0).sum())} carriers, "
+                 f"{int(p['bat'].sum())} bits/symbol); link stays up")
+
+    def _table_unseen(self, decoded: bool, settled: bool = True) -> None:
+        """No frame at a candidate.  decoded: one came at the current table, so the peer took none of them.
+        settled=False (full duplex: our last send of the update is still within a round trip, so a chunk at the
+        current table proves nothing yet): keep it."""
+        if decoded and not settled:
+            return
+        if decoded:
+            del self._rx_pend[1:]                  # the peer moves forward only: the older ones never landed
+        p = self._rx_pend[0]
+        if p["sent"] < TABLE_SENDS:
+            self._table_due = p["sent"] > 0        # sent, but not seen in use: again
+        elif decoded:
+            self.log(f"table: gen {p['gen']} not taken up after {p['sent']} sends (frames still come at gen "
+                     f"{self.rx_gen}), dropped; graded again on trouble")
+            self._rx_pend.clear()
+            self._table_due = False
+        else:
+            self._table_due = False                # stop sending; still a decode candidate (the peer may be on it)
+
+    def _on_table(self, H, gen: int, proof: int, wire: bytes) -> None:
+        """The peer graded our TX: switch at our next frame, if it is newer than the table we send at.  (proof, the
+        crc16 of the table the peer last saw us use, is not checked: after a switch it did not see, the peer's next
+        update names our old table, and refusing it left the ends apart for good.)"""
+        c = self.cfg
+        if not 0 < ((gen - self.tx_gen) & 0xFF) < 128:
+            return                                  # the one we are on (sent again before it saw us use it), or older
+        try:
+            new = H.data_bat(wire, c.fs, self._tx_band, c.chunk_bytes)       # fdd: our sub-band
+        except Exception as e:
+            self.log(f"table: TBL1 gen {gen} unreadable ({e}), ignored")
+            return
+        if not new.any():
+            self.log(f"table: TBL1 gen {gen} has no carriers, ignored")
+            return
+        old, old_cap = self._tx_bat, self.capacity
+        self._tx_bat = new
+        if c.mode == "half":
+            try:
+                cap = self._capacity(H)
+            except RuntimeError as e:
+                self._tx_bat = old
+                self.log(f"table: TBL1 gen {gen} refused: {e}")
+                return
+            self.capacity = cap
+        self._tx_wire, self.tx_gen = wire, gen
+        self.table_changes_tx += 1
+        if c.mode == "full":
+            self._ec_rates(H)                       # chunk airtime and the ec duty follow the table
+        with self._lock:
+            f = self._inflight
+            if f:
+                f["sends"] = max(0, f["sends"] - 1)    # the peer spent that window on the update, not a lost frame
+                f["data"] = self._take_locked(f["data"])
+        self.log(f"table: {self.cfg.peer_id} graded our TX, now gen {gen}: {describe_change(old, new)}"
+                 + (f"; capacity {old_cap} -> {self.capacity} B" if self.capacity != old_cap else ""))
+
+    def _take_locked(self, data: bytes) -> bytes:
+        """The part of a payload that fits the window now; the rest waits in _tail (a lower table shrank it)."""
+        cap = max(1, self.capacity)
+        if len(data) <= cap:
+            return data
+        self._tail = data[cap:] + (self._tail or b"")
+        self.log(f"table: payload split, {cap} B now and {len(self._tail)} B in the next frame")
+        return data[:cap]
+
     def _on_frame(self, seq: int, ack: int, data: bytes) -> None:
         deliver = None
+        tbl = self._tbl_parse(data) if self.cfg.mode == "half" and data else None
+        if tbl is not None:
+            data = b""                             # a control frame: its ACK counts, its data is not ours to deliver
         with self._lock:
             f = self._inflight
             if f and ack == ((f["seq"] + 1) & 0xFF):
                 now = time.monotonic()
                 self._ev("ack", now, now, f"seq={f['seq']}")
                 self._inflight = None
-                self._complete_locked(True)
-                self._ack_evt.set()
+                if self._tail:                     # the rest of a payload a table change split
+                    rest, self._tail = self._tail, None
+                    self._inflight = dict(seq=self._tx_seq, data=self._take_locked(rest), sends=0)
+                    self._tx_seq = (self._tx_seq + 1) & 0xFF
+                else:
+                    self._complete_locked(True)
+                    self._ack_evt.set()
             if data:
                 self._owe_ack = True              # also for a duplicate: our ACK may be the lost one
                 if seq == ((self._rx_next - 1) & 0xFF):
@@ -1081,12 +1463,16 @@ class OfdmLink:
                     self._mel_rx_prev = self._mel_rx_n
                     self._mel_rx_n += self._chunks_of(data)
                     deliver = data
+        if tbl is not None:
+            H, _ = _imports()
+            self._on_table(H, *tbl)
         if deliver is not None and self.on_data:
             self.on_data(deliver)
 
     # -- send ---------------------------------------------------------------
 
     def _complete_locked(self, ok: bool) -> None:
+        self._tail = None
         p, self._pending = self._pending, None
         if p:
             p[2]["ok"] = ok
@@ -1140,9 +1526,9 @@ class OfdmLink:
             self._sleep_until(self.epoch + 4.0)
         if c.sender == "both":                   # turn-taking: let the peer's burst end before ours starts
             end = time.monotonic() + 30.0
-            while self._air_busy(c.hang_s) and time.monotonic() < end and not self._stop.is_set():
+            while self._cs_busy(c.hang_s) and time.monotonic() < end and not self._stop.is_set():
                 self._stop.wait(0.1)
-            if self._air_busy(1.5):              # the peer just finished: its sink tail still mutes its receiver
+            if self._cs_busy(1.5):              # the peer just finished: its sink tail still mutes its receiver
                 self._stop.wait(0.6)
         with self._txlock:
             if c.mode == "stream":
@@ -1564,6 +1950,26 @@ class OfdmLink:
     def _share(self) -> float:
         return self.cfg.responder_share()[0]
 
+    def _ec_rates(self, H):
+        """duplex ec: payload bytes/s of each direction's continuous carrier (from the chunk length its table gives)
+        and the data duty they set; again after every table change, since a chunk's airtime follows its table.
+        fdd keeps duty 1 (each end has its own band)."""
+        c = self.cfg
+        initiator = self.role == "initiator"
+        r_tx = (c.chunk_bytes - HDR) * c.fs / len(self._ec_chunk_audio(H, b"", 0))
+        r_rx = (c.chunk_bytes - HDR) * c.fs / len(self._ec_chunk_audio(H, b"", 0, bat=self._rx_bat,
+                                                                       band=self._rx_band))
+        rate_i, rate_r = (r_tx, r_rx) if initiator else (r_rx, r_tx)
+        if c.duplex != "ec":
+            return rate_i, rate_r, 1.0, 1.0, rate_r / (rate_i + rate_r)
+        d_i, d_r = self._ec_duty(rate_i, rate_r, *c.responder_share())
+        self._ec_duty_mine = d_i if initiator else d_r
+        share = rate_r * d_r / (rate_i * d_i + rate_r * d_r)
+        if not isinstance(getattr(self, "plan", None), dict):
+            self.plan = {}
+        self.plan.update({"duty": (d_i, d_r), "rates": (rate_i, rate_r), "share": share})
+        return rate_i, rate_r, d_i, d_r, share
+
     def _setup_ec(self, H) -> None:
         """duplex ec: the whole band both ways, each direction on the table measured for it; the canceller trains
         on the echo of our own probe (the longest thing we played in the handshake, the far end listening)."""
@@ -1573,18 +1979,12 @@ class OfdmLink:
         self._tx_band = self._rx_band = self._band
         self._filt = None
         self._dup_cfgs = (full, full)
-        # payload bytes/s of each direction's continuous carrier, from the chunk length its table gives
-        r_tx = (c.chunk_bytes - HDR) * c.fs / len(self._ec_chunk_audio(H, b"", 0))
-        r_rx = (c.chunk_bytes - HDR) * c.fs / len(self._ec_chunk_audio(H, b"", 0, bat=self._rx_bat))
-        rate_i, rate_r = (r_tx, r_rx) if initiator else (r_rx, r_tx)
-        d_i, d_r = self._ec_duty(rate_i, rate_r, *c.responder_share())
-        self._ec_duty_mine = d_i if initiator else d_r
-        share = rate_r * d_r / (rate_i * d_i + rate_r * d_r)
+        rate_i, rate_r, d_i, d_r, share = self._ec_rates(H)
         st = (self._ec.train() if self._ec is not None and c.ec_taps > 0
               else {"on": False, "why": "ec_taps=0"})
         if self._ec is not None and c.ec_taps <= 0:
             self._ec.on = False
-        self.plan = {"duplex": "ec", "echo": st, "duty": (d_i, d_r), "rates": (rate_i, rate_r), "share": share}
+        self.plan.update({"duplex": "ec", "echo": st})
         echo = (f"canceller on: delay {st['delay_ms']} ms, {st['taps']} taps, training ERLE {st['erle_db']} dB, "
                 f"corr {st['corr']}" if st.get("on") else f"canceller off ({st.get('why')}"
                 + (f", corr {st['corr']}" if "corr" in st else "") + ")")
@@ -1782,6 +2182,8 @@ class OfdmLink:
         if not self._ec_win:
             return None
         old = next(iter(self._ec_win.values()))
+        if old["sent"] is not None and now < getattr(self, "_ec_hold_until", 0.0):
+            old["sent"] = max(old["sent"], now)          # the peer is probing for us: its ACKs pause, nothing is lost
         if old["sent"] is not None and now >= old["sent"] + self._ec_rto():
             if old["sends"] > c.retries:
                 del self._ec_win[old["seq"]]
@@ -1823,8 +2225,26 @@ class OfdmLink:
                 box["evt"].set()
 
     def _on_frame_ec(self, seq: int, ack: int, data: bytes) -> None:
-        """A chunk from the peer's stream: its ack clears our window, its data goes into the receive window."""
+        """A chunk from the peer's stream: its ack clears our window, its data goes into the receive window.  A TBL1
+        (the peer graded our TX) rides a filler's seq: read it first, it is no data of ours to deliver."""
         c, now, out = self.cfg, time.monotonic(), []
+        tbl = None
+        if data[:4] == TBF_MAGIC:
+            whole = self._tbf_take(data)
+            data = b""
+            tbl = self._tbl_parse(whole) if whole else None
+        elif data[:4] == PRQ_MAGIC:
+            rid = self._prq_parse(data)
+            if rid is not None:
+                data = b""
+                if rid != getattr(self, "_probe_done", None):
+                    self._probe_go = rid            # the next chunk boundary plays our probe (_ec_tx)
+        elif data:
+            tbl = self._tbl_parse(data)
+            if tbl is not None:
+                data = b""
+        if tbl is not None:
+            self._on_table(_imports()[0], *tbl)     # taken whatever our table_adapt (as half)
         with self._lock:
             self._ec_acked_locked(ack, now)
             if data:
@@ -1864,11 +2284,34 @@ class OfdmLink:
         cseq, t_log = 0, time.monotonic()
         duty = min(1.0, max(1e-3, self._ec_duty_mine))
         credit = 1.0
-        tot = dict(chunks=0, data=0, fill=0, resend=0, underrun=0)
+        tot = dict(chunks=0, data=0, fill=0, resend=0, underrun=0, table=0, probe=0)
+        gen = self.tx_gen
         if duty < 1.0:
             self.log(f"{self._tag} data duty: {duty:.2f} of chunks may carry data (responder share {self._share():.2f})")
         try:
             while not self._stop.is_set():
+                if self.tx_gen != gen:                         # the peer graded our TX: chunks are a new length
+                    gen = self.tx_gen
+                    n_one = len(self._ec_chunk_audio(H, b"", 0))
+                    self.phy_bps = (c.chunk_bytes - HDR) * 8 * fs / n_one
+                    duty = min(1.0, max(1e-3, self._ec_duty_mine))
+                    self.log(f"{self._tag} carrier at gen {gen}: {n_one / fs:.2f} s per chunk, "
+                             f"{self.phy_bps:.0f} bit/s payload, data duty {duty:.2f}")
+                if getattr(self, "_probe_go", None) is not None:
+                    # the peer asked for a probe (PRQ1): the handshake probe on our TX band, between two chunks (its
+                    # chunk counter does not move, so the peer counts no chunk lost)
+                    rid, self._probe_go = self._probe_go, None
+                    self._probe_done = rid
+                    pa = H.make_probe_audio(fs, self._tx_band)
+                    pa, _ = H.scale_hs_tx(pa, c.amplitude, fs, is_probe=True, band=self._tx_band)
+                    t0 = time.monotonic() + pipe.tx_pending / fs
+                    self.session._keyup_end = t0 + len(pa) / fs
+                    self.session.play(pa, ident=False)
+                    tot["probe"] += 1
+                    self._ev("tx", t0, t0 + len(pa) / fs, f"probe (re-probe id={rid})")
+                    self.log(f"{self._tag} tx probe for re-probe id={rid}: {len(pa) / fs:.1f} s on "
+                             f"{self._tx_band[0]:.0f}-{self._tx_band[1]:.0f} Hz, stream resumes after it")
+                    continue
                 pending = pipe.tx_pending
                 if pending > n_one // 2:                       # one chunk ahead is enough
                     self._stop.wait(min(0.05, (pending - n_one // 2) / fs))
@@ -1880,10 +2323,39 @@ class OfdmLink:
                 credit = min(1.0, credit + duty)
                 with self._lock:
                     nxt, last = self._rx_next, (self._tx_seq - 1) & 0xFF
-                    send = self._ec_pick_locked(now, t0 + n_one / fs) if credit >= 1.0 - 1e-9 else None
+                    frag = None
+                    if not self._ec_tbl_q:
+                        tbl = self._ec_table_due_locked(now)
+                        if tbl is not None:
+                            self._ec_tbl_q = self._tbl_split(self._tbl_payload(tbl), tbl["gen"], c.chunk_bytes - HDR)
+                            self._ec_tbl_what = f"TBL1 gen={tbl['gen']} (send {tbl['sent']})"
+                    if self._ec_tbl_q:
+                        frag = self._ec_tbl_q.pop(0)
+                        n_left = len(self._ec_tbl_q)
+                    elif getattr(self, "_prq_due", False) and self._prq is not None:
+                        q = self._prq
+                        self._prq_due = False
+                        q["sends"] += 1
+                        q["t"], q["i0"] = now, self._cap.n
+                        # the peer's probe starts at most a chunk + a poll from now and lasts probe_duration_s; its
+                        # ACKs to us pause for that long
+                        self._ec_hold_until = now + self._ec_rto() + c.probe_duration_s + 2 * c.stream_poll_s
+                        frag = self._prq_payload(q["id"])
+                        self._ec_tbl_what = f"PRQ1 id={q['id']} (send {q['sends']})"
+                    send = (self._ec_pick_locked(now, t0 + n_one / fs) if frag is None and credit >= 1.0 - 1e-9
+                            else None)
                     self._owe_ack = False
                     inflight = len(self._ec_win)
-                if send is not None:
+                if frag is not None:
+                    # our update for the peer's TX takes this chunk (it carries our ACK too): a filler's seq with TBL1
+                    # (or one TBF1 piece of it) as its data, which the peer reads before it would drop an old seq
+                    body = self._pack(last, nxt, frag)
+                    tot["table"] += 1
+                    what = self._ec_tbl_what + (f" piece {frag[5] >> 4}/{frag[5] & 0xF}"
+                                                if frag[:4] == TBF_MAGIC else "")
+                    self._ev("tx", t0, t0 + n_one / fs, what)
+                    self.log(f"tx {what} (stream chunk {cseq})")
+                elif send is not None:
                     credit -= 1.0
                     body = self._pack(send["seq"], nxt, send["data"])
                     what = f"DATA seq={send['seq']} ack={nxt} {len(send['data'])}B"
@@ -1910,7 +2382,8 @@ class OfdmLink:
                     t_log = now
                     self.log(f"{self._tag} tx: chunks={tot['chunks']} data={tot['data']} filler={tot['fill']} "
                              f"resends={tot['resend']} underruns={tot['underrun']} acked_bytes={self.ec_acked_bytes} "
-                             f"in_flight={inflight} queued={len(self._ec_q)} rto={self._ec_rto():.1f}")
+                             f"tables={tot['table']} probes={tot['probe']} in_flight={inflight} queued={len(self._ec_q)} "
+                             f"rto={self._ec_rto():.1f}")
         finally:
             self.log(f"{self._tag} carrier down: chunks={tot['chunks']} data={tot['data']} filler={tot['fill']} "
                      f"resends={tot['resend']} underruns={tot['underrun']} acked_bytes={self.ec_acked_bytes}")
@@ -1920,6 +2393,175 @@ class OfdmLink:
             for f in left:
                 f["box"]["ok"] = False
                 f["box"]["evt"].set()
+
+    def _ec_table_due_locked(self, now: float):
+        """Our update for the peer's TX, when this chunk should carry it: due, and the last send of it had a round
+        trip to land (the stream has no window to wait for)."""
+        if not (self._table_due and self._rx_pend):
+            return None
+        p = self._rx_pend[0]
+        if p.get("t") is not None and now - p["t"] < self._ec_rto():
+            return None
+        p["sent"] += 1
+        p["t"] = now
+        self._table_due = False
+        return p
+
+    def _ec_decode(self, H, i0: int):
+        """The stream listener's decode from capture index i0 on: (base, stats, chunks, quality, at, cur).  While
+        updates for the peer's TX are out its chunks may come at any of them or at the current table (it switches at
+        a chunk boundary), so each table is tried, newest first, and the chunks merged by chunk counter (a wrong
+        table cannot pass RS + CRC).  quality: frame_quality at the newest table (the one graded, as half);
+        at: the candidate a chunk decoded at (the peer's confirmation), cur: a chunk decoded at the current table."""
+        c = self.cfg
+        base = max(i0, self._cap._start)
+        x = self._rx_get(i0, None)
+        tables = [(p["bat"], p) for p in self._rx_pend] + [(self._rx_bat, None)]
+        stats, chunks, quality, at, cur = [], {}, [], None, False
+        for i, (bat, p) in enumerate(tables):
+            dem = H_dem(H, c, bat, self._rx_band)
+            with _quiet("decode"):
+                st, ch = dem.decode_samples(x)
+            if i == 0:
+                quality = list(getattr(dem, "frame_quality", None) or [])
+            new = {k: v for k, v in ch.items() if k not in chunks}
+            if new:
+                if p is None:
+                    cur = True
+                elif at is None:
+                    at = p
+            chunks.update(new)
+            stats += [s_ for s_ in st if s_.get("seq") in new]
+        return base, stats, chunks, quality, at, cur
+
+    def _ec_table_rx(self, chunks: dict, quality: list, at, cur: bool, lost: int = 0) -> None:
+        """Table bookkeeping after a stream poll: half's rules (_rx_window), with chunks for frames and a poll for a
+        window; ``lost``: chunks the counter says this poll missed (RxTableTracker.observe)."""
+        if self._tracker is None:
+            return
+        if at is not None:
+            self._table_confirmed(at)
+        elif self._rx_pend:
+            if cur:
+                p = self._rx_pend[0]
+                self._table_unseen(True, settled=p.get("t") is not None
+                                   and time.monotonic() - p["t"] >= 2 * self._ec_rto())
+            elif not chunks:
+                self._table_unseen(False)
+                self._grade(quality, lost)
+        else:
+            self._grade(quality, lost)
+
+    # Re-probe (FRAME_TIMING 3.7a B2, IqLink's _probe_flags / _probe_table): the way back up for carriers at 0 bits,
+    # which the data cannot measure.  The receiver of a direction asks its sender for the handshake probe (PRQ1 in a
+    # filler chunk) every reprobe_s, or every reprobe_off_s while a carrier the last probe loaded is at 0; the sender
+    # plays it on its own TX band between two chunks; the receiver grades it with the handshake's probe grading on
+    # its RX band and merges it IqLink's way: only carriers now at 0 take the probe's value (at most reprobe_bits,
+    # the slew limit), the rest keep theirs, and the result goes out as the next TBL1 generation.  The data step-up
+    # (RxTableTracker, table_rise_s) then climbs from there.
+
+    @staticmethod
+    def _prq_payload(rid: int) -> bytes:
+        from ofdm_handshake import crc16
+        body = PRQ_MAGIC + bytes([rid & 0xFF])
+        return body + crc16(body).to_bytes(2, "big")
+
+    @staticmethod
+    def _prq_parse(data: bytes) -> int | None:
+        if data[:4] != PRQ_MAGIC or len(data) != 7:
+            return None
+        from ofdm_handshake import crc16
+        return data[4] if crc16(data[:5]) == int.from_bytes(data[5:7], "big") else None
+
+    def _ec_reprobe(self, H, now: float) -> None:
+        """Stream listener, each poll: ask for a re-probe when one is due, look for the probe asked for, merge it."""
+        c, fs = self.cfg, self.cfg.fs
+        every = float(c.reprobe_s or 0.0)
+        if self._tracker is None or every <= 0:
+            return
+        q = self._prq
+        if q is None:
+            if self._rx_pend:
+                return                               # an update is out: probe once the peer is on it
+            neg = self._neg_rx if self._neg_rx is not None else self._rx_bat
+            zeroed = bool(((np.asarray(self._rx_bat) == 0) & (np.asarray(neg) > 0)).any())
+            due = (float(c.reprobe_off_s) or every) if zeroed else every
+            if now - self._probe_t < due:
+                return
+            self._prq_id = (self._prq_id + 1) & 0xFF
+            self._prq = dict(id=self._prq_id, sends=0, t=None, i0=None, tried=0.0)
+            self._prq_due = True
+            self.log(f"{self._tag} re-probe: asking {c.peer_id} for a probe (id {self._prq_id}, "
+                     f"{'carriers at 0' if zeroed else 'routine'}, every {due:.0f} s)")
+            return
+        if q["t"] is None:
+            return                                   # not on the air yet
+        n_probe = int(c.probe_duration_s * fs)
+        have = self._cap.n - q["i0"]
+        if have >= n_probe + fs and now - q["tried"] >= 2.0:
+            q["tried"] = now
+            got = self._ec_find_probe(H, q["i0"])
+            if got is not None:
+                self._prq, self._probe_t = None, now
+                self._ec_hold_until = 0.0
+                self._probe_merge(H, got)
+                return
+        if now - q["t"] > c.probe_duration_s + 2 * self._ec_rto() + 2 * c.stream_poll_s + 2.0:
+            if q["sends"] < PRQ_SENDS:
+                # no probe heard (the request was lost, or the probe could not be graded: it may have gone out under
+                # the very fade that zeroed the carriers): ask again under a NEW id, since the peer plays one probe
+                # per id
+                self._prq_id = (self._prq_id + 1) & 0xFF
+                q["id"], q["t"] = self._prq_id, None
+                self._prq_due = True
+                self.log(f"{self._tag} re-probe: no probe heard, asking again (id {q['id']})")
+            else:
+                self.log(f"{self._tag} re-probe: no probe heard after {q['sends']} requests; the next request "
+                         "follows the re-probe interval")
+                self._prq, self._probe_t = None, now
+
+    def _ec_find_probe(self, H, i0: int):
+        """The peer's probe in the capture from i0 (as the handshake's probe decode, on our RX band), or None."""
+        c, fs = self.cfg, self.cfg.fs
+        x = self._rx_get(max(i0, self._cap._start), None)
+        x = x[-int((c.probe_duration_s + 12.0) * fs):]
+        full = int(H.hs_cfg(fs, self._rx_band)["n_probe_syms"])
+        near_full = max(12, int(0.6 * full))
+        with _quiet("decode"):
+            try:
+                got = H.try_decode_probe(x, fs, rates=(fs,), min_syms=near_full, band=self._rx_band)
+            except Exception as e:
+                self.log(f"{self._tag} re-probe: probe decode failed ({type(e).__name__}: {e})")
+                return None
+        if not got or got[2].get("n_active", 1) == 0:
+            return None
+        if got[2].get("tail_s", 99.0) < 0.5:
+            return None                              # still playing
+        return got
+
+    def _probe_merge(self, H, got) -> None:
+        c = self.cfg
+        _, bat_bytes, info = got
+        try:
+            pb = H.data_bat(bat_bytes, c.fs, self._rx_band, c.chunk_bytes)
+        except Exception as e:
+            self.log(f"{self._tag} re-probe: probe table unreadable ({e})")
+            return
+        cur = np.asarray(self._rx_bat)
+        if pb.shape != cur.shape:
+            self.log(f"{self._tag} re-probe: probe table has {len(pb)} carriers, ours {len(cur)}: ignored")
+            return
+        self.log(f"{self._tag} re-probe: probe from {c.peer_id} heard: {info.get('bat_summary')} snr median "
+                 f"{info.get('snr_median_db')} dB")
+        self._neg_rx = pb.copy()
+        # only carriers now at 0 take the probe's value (a probe in a fade must not hand out a near-empty table, nor
+        # one at a fade peak raise every carrier), and at most reprobe_bits: they climb from there by the step-up
+        cap = min(int(c.reprobe_bits), int(c.max_bits_per_bin))
+        new = np.where(cur > 0, cur, np.minimum(pb, cap)).astype(cur.dtype)
+        if np.array_equal(new, cur):
+            self.log(f"{self._tag} re-probe: nothing to bring back")
+            return
+        self._ask_table(cur, new, f"re-probe, {int(((cur == 0) & (new > 0)).sum())} carrier(s) back", "re-probed")
 
     def _send_ec(self, data: bytes) -> bool:
         """Queue the pieces for the window and wait until the peer has acked all of them (False as soon as one
@@ -1995,10 +2637,11 @@ class OfdmLink:
             if now - st["t_poll"] < c.stream_poll_s:
                 continue
             st["t_poll"] = now
-            base, stats, chunks = self._decode_from(H, st["frm"] - int(0.2 * fs), None, raw_retry=False)
+            base, stats, chunks, quality, at, cur = self._ec_decode(H, st["frm"] - int(0.2 * fs))
             evm = {s["seq"]: s.get("evm_pct", 0.0) for s in stats if s.get("seq") in chunks}
             got = sorted((base + int(s["frame_start"]), s["seq"]) for s in stats if s.get("seq") in chunks)
             got = self._ec_fill(H, got, chunks, evm)
+            lost0 = st["lost"]
             for start, cs in got:
                 if st["last"] is None:
                     self.log(f"{self._tag}: lock at chunk {cs}")
@@ -2024,12 +2667,22 @@ class OfdmLink:
                 if self.rx_filter and not self.rx_filter({"seq": seq, "ack": ack, "len": len(data)}):
                     self.log(f"rx seq={seq} dropped by filter")
                     continue
-                if data:
+                tbl = self._tbl_parse(data) if data else None
+                if data[:4] == PRQ_MAGIC and self._prq_parse(data) is not None:
+                    self._ev("rx", t0, t0, f"PRQ1 id={data[4]} evm={evm.get(cs, 0.0):.1f}%")
+                elif data[:4] == TBF_MAGIC and len(data) >= TBF_HDR:
+                    self._ev("rx", t0, t0, f"TBF1 gen={data[4]} piece {data[5] >> 4}/{data[5] & 0xF} "
+                                           f"evm={evm.get(cs, 0.0):.1f}%")
+                elif tbl is not None:
+                    self._ev("rx", t0, t0, f"TBL1 gen={tbl[0]} evm={evm.get(cs, 0.0):.1f}%")
+                elif data:
                     self.rx_frames += 1
                     st["data"] += 1
                     self._ev("rx", t0, t0, f"DATA seq={seq} ack={ack} {len(data)}B evm={evm.get(cs, 0.0):.1f}%")
                 self.last_activity = time.monotonic()
                 self._on_frame_ec(seq, ack, data)
+            self._ec_table_rx(chunks, quality, at, cur, st["lost"] - lost0)
+            self._ec_reprobe(H, now)
             if not got:
                 if n - st["frm"] > 6 * fs:
                     st["frm"] = n - 2 * fs
@@ -2182,7 +2835,7 @@ class OfdmLink:
                     if attempt:
                         self._stop.wait(random.uniform(0.0, 2.0 * c.gap_s + 1.0))
                     end = time.monotonic() + 30.0
-                    while self._air_busy(c.hang_s) and time.monotonic() < end and not self._stop.is_set():
+                    while self._cs_busy(c.hang_s) and time.monotonic() < end and not self._stop.is_set():
                         self._stop.wait(0.1)
                 with self._lock:
                     nxt = self._rx_next

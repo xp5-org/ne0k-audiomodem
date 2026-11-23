@@ -35,7 +35,8 @@ from typing import Callable
 import numpy as np
 
 from . import cca
-from .ofdm_link import BROADCAST_ID, _Capture, _imports, _quiet, unpack_frame
+from .levelfloor import LevelFloor
+from .ofdm_link import BROADCAST_ID, LEVEL_HOLD_S, _Capture, _cs_tones, _imports, _quiet, carrier_state, unpack_frame
 
 BURST_END_S = 0.8          # quiet that closes a burst (as AnnounceRound)
 SPLIT_GAP_S = 0.7          # inner quiet that separates two transmissions inside one closed burst: above a CW
@@ -62,7 +63,10 @@ class MeshReceiver:
         self._in_burst = False
         self.bursts = self.frames = self.foreign = self.undecodable = self.msgs = 0
         self.decode_s = 0.0
-        self._cap = _Capture(cfg.fs, keep_s=60.0, sense=cca.for_session(session))
+        self._cap = _Capture(cfg.fs, keep_s=60.0, sense=cca.for_session(session),
+                             level=LevelFloor(0.05, cfg.carrier_db, float(getattr(cfg, "carrier_margin_db", 10.0)),
+                                              hold_s=LEVEL_HOLD_S),
+                             cs=cca.cs_for(session, cfg, tones=_cs_tones(session)))
         self._tap = None
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -96,8 +100,10 @@ class MeshReceiver:
             if b is None:
                 continue
             x = b.samples
-            if b.tx_active and not self.cfg.hear_own:
+            mute = b.tx_active and not self.cfg.hear_own
+            if mute:
                 x = np.zeros_like(x)             # never decode our own transmission
+            self._cap.muted = bool(mute)
             self._cap.add(x)
 
     def _thr(self) -> float:
@@ -153,8 +159,16 @@ class MeshReceiver:
                     self.announce.rx_done(None, 0.0)
 
     def channel_busy(self, settle_s: float = 0.4) -> bool:
-        """Carrier sense: a burst is open, or energy was on the air within ``settle_s``."""
-        return self._in_burst or time.monotonic() - self._last_busy < settle_s
+        """Carrier sense: one of our symbols on the air within the last 0.1 s + ``settle_s`` (cca, cs_for), not level:
+        the level burst gate (carrier_detect level) reads room noise over carrier_db as one endless burst, and the
+        node never keyed again.  With cs_mode level: the level over the room-floor threshold.  carrier_detect signal:
+        the burst gate's own detector, as before (a burst open, or one of our signals within settle_s)."""
+        if self._cap.sense is not None:
+            return self._in_burst or time.monotonic() - self._last_busy < settle_s
+        return self._cap.cs_busy(0.1 + settle_s, self._thr())
+
+    def carrier_state(self) -> str:
+        return carrier_state(self._cap, self._thr())
 
     # -- one burst -----------------------------------------------------------
 

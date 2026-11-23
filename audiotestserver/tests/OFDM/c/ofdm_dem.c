@@ -50,6 +50,7 @@ struct ofdm_dem {
     ofdm_cpx  *pts;       /* n_pts_total                             */
     unsigned char *tbits; /* n_bits_total                            */
     unsigned char *bits;  /* payload_bytes*8 scratch                 */
+    double    *q_err, *q_ref;  /* caller's n_data_carriers arrays, or NULL (ofdm_dem_set_quality) */
 };
 
 static size_t al8(size_t v) { return (v + 7u) & ~(size_t)7u; }
@@ -176,6 +177,7 @@ int ofdm_dem_init(ofdm_dem **dp, void *mem, size_t memlen,
     d->payload_bytes = payload_bytes; d->prbs_seed = prbs_seed;
     d->pilot_re = (ofdm_real)pilot_re; d->pilot_im = (ofdm_real)pilot_im;
     d->n_tabs = n_tabs;
+    d->q_err = d->q_ref = 0;
 
     /* SYNC count is ceil(data/period), NOT an integer divide -- a SYNC is
      * inserted BEFORE every period-th data symbol, so 5 data at period 32 is
@@ -215,6 +217,13 @@ int ofdm_dem_init(ofdm_dem **dp, void *mem, size_t memlen,
 
     *dp = d;
     return 0;
+}
+
+void ofdm_dem_set_quality(ofdm_dem *d, double *err, double *ref)
+{
+    if (!d) return;
+    d->q_err = (err && ref) ? err : 0;
+    d->q_ref = (err && ref) ? ref : 0;
 }
 
 int ofdm_dem_total_body_syms(const ofdm_dem *d) { return d ? d->total_body : 0; }
@@ -378,6 +387,8 @@ int ofdm_dem_frame(ofdm_dem *d, const double *rx, int n, int frame_start,
     if (frame_start + d->sym * (d->total_body + 1) > n) return -2;
     scale = (ofdm_real)(1.0 / sqrt((double)d->n_fft));
 
+    if (d->q_err)
+        for (i = 0; i < d->n_data_carriers; i++) d->q_err[i] = d->q_ref[i] = 0.0;
     pos = frame_start + d->sym;          /* skip the SC preamble */
     sym_fft(d, rx, pos);
     estimate_h(d, d->ce, 0);
@@ -477,6 +488,10 @@ int ofdm_dem_frame(ofdm_dem *d, const double *rx, int n, int frame_start,
                     err_sum += e * e;
                     ref_sum += rr * rr;
                     cnt++;
+                    if (d->q_err) {
+                        d->q_err[data_i - 1] += e * e;
+                        d->q_ref[data_i - 1] += rr * rr;
+                    }
                 }
             }
             if (cnt > 0)

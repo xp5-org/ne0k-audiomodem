@@ -92,15 +92,17 @@ class SerialBridge:
         # (4-byte length, MiB capacity), so its serial buffer is limited only by what the link reports.
         # A p2p full-duplex MeshNode (ofdm mode full) splits a send into frames on its own sliding window, so it
         # takes big buffers too, and a FIFO port keeps that window full.
-        big = ((isinstance(cfg, OfdmConfig) and cfg.mode in ("oneway", "stream"))
+        # A plain full-duplex OfdmLink (p2p ofdm_only, mode full: engine/p2p_link.py) does the same on the one link.
+        big = ((isinstance(cfg, OfdmConfig) and cfg.mode in ("oneway", "stream", "full"))
                or (isinstance(cfg, MeshNode) and getattr(cfg, "one_link", False)))   # full duplex, or the complex PHY
         if not 1 <= buf_size <= (MAX_BIG_BUF if big else MAX_BUF):
             raise ValueError(f"buf_size must be 1..{MAX_BIG_BUF if big else MAX_BUF}")
         if mode not in ("rts", "auto", "fifo"):
             raise ValueError("mode must be 'rts', 'auto' or 'fifo'")
         if mode == "fifo" and not big:
-            raise ValueError("mode 'fifo' needs an OFDM link in oneway or stream mode, or a full-duplex mesh p2p link")
+            raise ValueError("mode 'fifo' needs an OFDM link in oneway, stream or full mode, or a full-duplex mesh p2p link")
         self.fifo = mode == "fifo"
+        self.big = big
         self._chain = False                      # fifo: bytes arrived while the last burst was on the air
         self.mesh = isinstance(cfg, MeshNode)
         if self.mesh and dst is None:
@@ -211,7 +213,7 @@ class SerialBridge:
         self._notify(f"RETRY {k}")
 
     def _ofdm_state(self, st: str) -> None:
-        if st == "up":
+        if st == "up" and not (self.big and self.link.cfg.mode == "full"):   # full splits a send over its window
             self.buf_size = min(self.buf_size, self.link.capacity)
             self.log(f"buf={self.buf_size} window capacity={self.link.capacity}B")
         self._notify(f"CD {int(st == 'up')}")

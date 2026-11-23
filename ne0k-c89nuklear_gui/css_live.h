@@ -8,16 +8,17 @@
  * taper, tail), so the two GUIs decode each other.  Header-only packets go out in the short 2-byte
  * geometry when css.short_frames is on.
  *
- * RX: the Qt app's CssStreamRx (engine/css_stream.py) in C: every sample goes to css_pll (the C port of
- * css_decoder.decode()) and, for short frames, a second css_pll on the 2-byte geometry, plus css_trk
- * (the running chirp-grid bank: OWN / PEER / ECHO labels, the peer's clock in ppm).  No level gate: our
- * own transmission is fed as silence unless hear_own.  Frames are reassembled into packets by their
- * chunk seq (chunk 0 starts one); a packet ends at the next chunk 0 or when the decoder reads hang_s of
- * weak symbols, which also re-arms it.  The decoder configuration is css_pll_c.build_cfg()'s, worked out
- * here from the CSS settings (css_live_cfg). */
+ * RX: the Qt app's CssLongRx (engine/css_longrx.py) in C, the continuous multi-tier matched-filter receiver
+ * at every symbol length: every sample goes to one css_mfrx scanner per frame geometry (main and, with
+ * short_frames, the 2-byte header-only one) and to css_trk (the chirp-grid bank: OWN / PEER / ECHO labels,
+ * carrier sense, the peer's clock).  No level gate: our own transmission is fed as silence unless hear_own.
+ * The scanners decide where a transmission starts and ends; its chunks become packets by chunk number
+ * (chunk 0 starts one); tier 4 re-scans a transmission with a missing chunk; tier 5 reports the loss.
+ * css_pll (decode()) stays for CSSBENCH; csl_pll_cfg is its configuration. */
 #ifndef CSS_LIVE_H
 #define CSS_LIVE_H
 #include "css_pll.h"
+#include "css_mfrx.h"
 
 #define CSL_MAX_PKT 512
 
@@ -30,6 +31,7 @@ typedef struct {
 
 typedef struct {
     int    src, dst, type, seq, len, frames, rs_errors, decoder;   /* decoder 0 main, 1 short */
+    int    errored;              /* live CRC failures tier 4 did not make up for (tier 5: may be short) */
     double snr_db, sync_score;
     int    have_ppm;
     double ppm;                  /* the sender's clock against ours (its chirp grid), when tracked */
@@ -42,6 +44,8 @@ int  csl_pack(int src, int dst, int type, int seq, const unsigned char *pl, int 
 
 /* decode() configuration for this geometry (short: the 2-byte chunk); 0 ok */
 int  csl_pll_cfg(const csl_cfg *c, int short_geom, css_pll_cfg *out);
+/* the multi-tier MF receiver's configuration for this geometry; 0 ok */
+int  csl_mf_cfg(const csl_cfg *c, int short_geom, cmf_cfg *out);
 
 /* TX.  Samples for an n-byte packet; build fills out[cap] (unit peak; the caller scales), the offset of
  * the first chirp and up to dircap chirp directions (1 up / 0 down) for the tracker.  <0 on error. */
@@ -58,14 +62,18 @@ csl_rx *csl_rx_new(const csl_cfg *c, int node_id, csl_pkt_fn on_pkt, csl_log_fn 
                    char *err, int errlen);
 void csl_rx_free(csl_rx *r);
 void csl_rx_feed(csl_rx *r, const float *x, int n, int tx_active);
+void csl_rx_skip(csl_rx *r, long n);         /* n samples never fed (power save): the timebase jumps over them */
 void csl_rx_tx(csl_rx *r, long abs_first, int nsym, const unsigned char *dirs);   /* our TX, RX timebase */
 long csl_rx_abs(const csl_rx *r);            /* samples fed so far */
-int  csl_rx_busy(const csl_rx *r);           /* chirp carrier sense */
+int  csl_rx_busy(const csl_rx *r);           /* carrier sense: chirps tracked, or a scanner inside a transmission */
+void csl_rx_drain(csl_rx *r);                /* end of the audio (offline replays): close, run tier 4, deliver */
 
 typedef struct {
+    long   skipped;              /* samples power save never fed */
     long   syncs, frames, frame_errors, packets, own, peer, echo, unknown;
-    int    synced, grids, busy;
-    double last_sync_score, peer_ppm, own_lag_s;
+    long   bursts, tier4, rescued, relocks;
+    int    synced, grids, busy, acquired, in_burst, tier4_pending;
+    double last_sync_score, peer_ppm, own_lag_s, grid_ppm, strong_db;
     int    have_peer_ppm;
     size_t workspace;
 } csl_stats;

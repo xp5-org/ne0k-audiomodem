@@ -309,6 +309,12 @@ static int dx_complete(const struct ofdm_dx *dx)
     return crc == (((unsigned)dx->frame[3] << 8) | dx->frame[4]);
 }
 
+int ofdm_dx_find(ofdm_dx *dx, const double *rx, int n, int pass, int *starts, int max_starts)
+{
+    if (!dx || !rx || !starts || n < 0 || max_starts <= 0 || pass < 0 || pass >= N_PASSES) return -1;
+    return ofdm_sync_find(dx->sync, rx, n, dx->r_body, PASS_THR[pass], PASS_NCC[pass], starts, max_starts);
+}
+
 int ofdm_dx_rx_frame(ofdm_dx *dx, const double *rx, int n,
                      unsigned char *data, ofdm_dx_rxinfo *info)
 {

@@ -65,6 +65,15 @@ struct ofdm_probe {
 
 static size_t al8(size_t v) { return (v + 7u) & ~(size_t)7u; }
 
+/* Carriers the coherence scan keys on: the OFDM_COH_CARRIERS strongest, or all of
+ * them when the grid has fewer (n_fft 512 over 200-2700 Hz has 26).  The Python
+ * reference clamps the same way (ofdm_acq_c.py k = min(top_k, n_occupied)); the
+ * acquisition planner refuses top_k > n_occupied. */
+static int coh_k(const ofdm_cfg *c)
+{
+    return OFDM_COH_CARRIERS < c->n_occupied ? OFDM_COH_CARRIERS : c->n_occupied;
+}
+
 static int acq_step_for(const ofdm_cfg *c)
 {
     int a = c->symbol_samples, b = c->cp_len / 2, g;
@@ -93,7 +102,7 @@ size_t ofdm_probe_workspace(const ofdm_cfg *c, int n_probe_syms,
     if (symw == 0) return 0;
     step = acq_step_for(c);
     acqw = ofdm_acq_workspace(c->n_fft, c->cp_len, c->n_occupied,
-                              OFDM_COH_SCAN_SYMS, step, OFDM_COH_CARRIERS);
+                              OFDM_COH_SCAN_SYMS, step, coh_k(c));
     if (acqw == 0) return 0;
     half = c->n_fft / 2 + 1;
     T    = c->taper_samples;
@@ -141,7 +150,7 @@ int ofdm_probe_init(ofdm_probe **pp, void *mem, size_t memlen,
     fftw = ofdm_fft_workspace(c->n_fft);
     step = acq_step_for(c);
     acqw = ofdm_acq_workspace(c->n_fft, c->cp_len, c->n_occupied,
-                              OFDM_COH_SCAN_SYMS, step, OFDM_COH_CARRIERS);
+                              OFDM_COH_SCAN_SYMS, step, coh_k(c));
     half = c->n_fft / 2 + 1;
     T    = c->taper_samples;
     row  = al8((size_t)c->n_occupied * sizeof(double));
@@ -225,7 +234,7 @@ int ofdm_probe_init(ofdm_probe **pp, void *mem, size_t memlen,
         }
         rc = ofdm_acq_init(&p->acq, q, acqw, kr, ki, 0,
                            c->n_fft, c->cp_len, c->bin_lo, c->n_occupied,
-                           OFDM_COH_SCAN_SYMS, step, OFDM_COH_CARRIERS);
+                           OFDM_COH_SCAN_SYMS, step, coh_k(c));
         if (rc != 0) return -3;
     }
     *pp = p;

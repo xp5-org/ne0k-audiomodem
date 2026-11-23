@@ -23,6 +23,7 @@ from .. import native
 from ..audio import SINK, SOURCE, hostmixer
 from ..engine import batstore, calibrate, lineprobe, linesweep, ofdmgrid, ranging, volcal
 from ..engine.control import ControlError, ControlHost, direct
+from ..engine.p2p_link import P2pLink
 from .appsettings import SECTIONS
 
 
@@ -147,7 +148,21 @@ class GuiHost(ControlHost):
         rows += [("modem", "on" if w.modem_on else "off"), ("modem.mode", g.modem), ("modem.topology", g.topology),
                  ("modem.node_id", g.node_id), ("modem.peer_id", g.peer_id)]
         m = w.link
-        if m is not None:
+        lk = (m.link if isinstance(m, P2pLink) else
+              w.serial.link if w.serial is not None and getattr(w.serial, "ofdm", False) else None)
+        if isinstance(m, P2pLink) or lk is not None:  # p2p ofdm_only: one plain OfdmLink (engine/p2p_link.py)
+            g = w.app.general
+            rows += [("link", f"p2p node {g.node_id} -> {g.peer_id}"),
+                     ("link.states", f"{g.peer_id}/{w.app.ofdm.mode} {lk.state if lk is not None else 'none'}")]
+            if isinstance(m, P2pLink):
+                rows += [("link.tx", m.tx_count), ("link.rx", m.rx_count)]
+            if lk is not None:
+                rows += [("link.role", lk.role), ("link.mode", lk.cfg.mode),
+                         ("link.capacity", lk.capacity if lk.up else 0),
+                         ("link.table", f"tx gen {lk.tx_gen} / rx gen {lk.rx_gen}"
+                                        f" ({lk.table_changes_tx}/{lk.table_changes_rx} changes)"),
+                         ("link.carrier", lk.carrier_state())]
+        elif m is not None:
             rows += [("link", "mesh node %d" % m.me),
                      ("link.states", ", ".join(f"{k} {v}" for k, v in m.link_states().items()) or "none"),
                      ("link.neighbors", ", ".join(f"{n} ({snr:.0f} dB)" for n, (snr, _) in sorted(m.neighbors.items()))
