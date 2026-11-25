@@ -7,6 +7,10 @@ Frame structure (no FEC):   [seq(1)] [data(chunk_size)] [crc32(4)]
 Frame structure (RS only):  [seq(1)] [data(chunk_size)] [crc32(4)] [rs_parity(2*t)]
 Frame structure (RS+IL):    interleave( conv( diff( [seq...crc...rs_parity] ) ) )
 
+The seq byte: bits 0-6 are the chunk number, bit 7 marks the packet's last chunk when the sender runs with
+last_flag (a packet then holds at most 128 chunks).  Without last_flag bit 7 stays clear and a packet holds at
+most 128 chunks too: receivers read bit 7 as the last-chunk mark whoever sent the frame.
+
 Encoding pipeline (in order):
   1. RS encode
   2. Differential encode  (diff_encode=true: each bit XOR'd with previous output)
@@ -75,6 +79,8 @@ import zlib
 from pathlib import Path
 
 import numpy as np
+
+from css_fec import SEQ_CHUNKS, SEQ_LAST
 
 # css_encoder runs as a standalone subprocess from tests/CSS/, so reach
 # shared.py (at the repo root) by adding THAT to sys.path -- two levels up,
@@ -513,6 +519,11 @@ def encode(cfg):
 
         # Preamble is emitted before EVERY frame, not just once at the start.
         num_frames = 0
+        last_flag = bool(cfg.get("last_flag", False))
+        n_chunks = -(-len(raw_data) // chunk_size)
+        if n_chunks > SEQ_CHUNKS:
+            raise ValueError(f"{len(raw_data)} bytes = {n_chunks} chunks of {chunk_size}: "
+                             f"a packet holds at most {SEQ_CHUNKS} (bit 7 of seq is the last-chunk mark)")
         for i in range(0, len(raw_data), chunk_size):
             # Training sequence: alternating up/down chirps before the Barker
             # preamble.  The decoder's timing PLL converges on these; the Barker
@@ -562,7 +573,9 @@ def encode(cfg):
             # window and causing a guaranteed CRC failure on the last frame.
             if actual_chunk_len < chunk_size:
                 chunk = chunk + b'\x00' * (chunk_size - actual_chunk_len)
-            seq_num = (i // chunk_size) % 256
+            seq_num = i // chunk_size
+            if last_flag and i + chunk_size >= len(raw_data):
+                seq_num |= SEQ_LAST
             if enc_c is not None:
                 inner = enc_c.enc_inner(enc_g, seq_num, chunk)
                 frame = rs_encode_frame(inner, rs_codec)

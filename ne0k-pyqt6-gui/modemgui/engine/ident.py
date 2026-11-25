@@ -19,6 +19,11 @@ The ID itself is sent as ``id_mode``:
 * ``ascii`` -- binary-coded ASCII in front of the frame, as AFSK (8N1, LSB first):
   ``SYN SYN STX "DE <CALL>" ETX``, then ``ascii_gap_s`` of silence, then the normal framing.
 * ``both``  -- both of the above.
+* ``ofdm``  -- an OFDM frame of its own in front of the frame: the handshake modem's RobustLink message MSG_IDENT,
+  body = the callsign, 1-12 of A-Z 0-9 / -, always at the most robust step: one bit over the whole band, about
+  37 bps.  Behind the key-up lead tone, then ``ascii_gap_s`` of silence.  An OFDM receiver decodes it with
+  ``try_decode_msg`` and logs ``DE <CALL>``; a 12-character callsign is about 7 s on the air.  CSS links do not
+  decode it.
 
 No Qt here: the UI and the CLI edit ``HamConfig`` and hand it over.
 """
@@ -48,6 +53,66 @@ MIN_MARK_S = 0.015          # shortest key-down decode_cw takes as an element
 HEARD_DEDUP_S = 5.0         # several listeners (announce, one link per peer) see the same burst
 ID_MARGIN_S = 30.0          # a transmission ending this close to the id_interval_s mark (or past it) needs the ID first
                             # (a tenth of the interval when that is shorter)
+
+
+def _hs():
+    from .ofdm_link import _imports
+    return _imports()[0]
+
+
+def ofdm_id_frame(call: str, fs: int, band=None, amplitude: float = 0.6) -> np.ndarray:
+    """MSG_IDENT on RobustLink at G = 1, scaled like a handshake message (scale_hs_tx).  No key-up lead."""
+    H = _hs()
+    audio = H.make_msg_audio(fs, H.MSG_IDENT, 0, H.ident_body(call), band)
+    audio, _ = H.scale_hs_tx(audio, amplitude, fs, is_probe=False, band=band)
+    return np.asarray(audio, np.float32)
+
+
+def ofdm_id_air_s(fs: int, band=None) -> tuple[float, float]:
+    """Airtime of an OFDM ID frame for the shortest and the longest callsign, without the key-up lead."""
+    key = (fs, band)
+    if key not in _AIR:
+        H = _hs()
+        _AIR[key] = tuple(len(H.make_msg_audio(fs, H.MSG_IDENT, 0, b"A" * n, band)) / fs
+                          for n in (1, H.IDENT_MAX_CALL))
+    return _AIR[key]
+
+
+_AIR: dict = {}
+
+
+def decode_ofdm_id(pcm: np.ndarray, fs: int, band=None):
+    """(callsign, end) for an OFDM ID in ``pcm``: end = the sample index just past the frame.  None when there is none."""
+    H = _hs()
+    st: dict = {}
+    got = H.try_decode_msg(np.asarray(pcm, np.float64), fs, rates=(fs,), band=band, fast_ok=False, stats_out=st)
+    if not got or got[1] != H.MSG_IDENT:
+        return None
+    call = H.ident_call(got[3])
+    if call is None:
+        return None
+    air = len(H.make_msg_audio(fs, H.MSG_IDENT, got[2], got[3], band))
+    return call, int(st.get("frame_start", 0)) + air
+
+
+def after_keyup(x: np.ndarray, fs: int) -> int:
+    """Index where a key-up lead tone at the start of ``x`` ends: 0 when none starts within its first 0.3 s."""
+    hop = int(0.05 * fs)
+    win = np.hanning(hop)
+
+    def tone(k: int) -> bool:
+        s = np.abs(np.fft.rfft(x[k:k + hop] * win)) ** 2
+        pk = int(s.argmax())
+        return abs(pk * fs / hop - KEYUP_TONE_HZ) <= 50 and s[max(0, pk - 2):pk + 3].sum() > 0.6 * s.sum()
+
+    k = 0
+    while k + hop <= min(len(x), int(0.3 * fs)) and not tone(k):
+        k += hop
+    if k + hop > min(len(x), int(0.3 * fs)):
+        return 0
+    while k + hop <= len(x) and tone(k):
+        k += hop
+    return k
 
 
 def id_text(call: str) -> str:
@@ -232,6 +297,8 @@ class Identifier:
     def __init__(self, session, cfg: HamConfig | None = None, log=lambda m: None) -> None:
         self.session, self.cfg, self.log = session, cfg or HamConfig(), log
         self.channel_busy = lambda: False
+        self.ofdm_band = None                               # id_mode ofdm: the OFDM link's (freq_lo, freq_hi)
+        self.ofdm_amp = 0.6                                 # ... and its amplitude, OfdmConfig.amplitude
         self._lock = threading.Lock()
         self._last_id: float | None = None
         self._owed = False
@@ -257,12 +324,32 @@ class Identifier:
         c = self.cfg
         return ascii_audio(c.callsign, self._fs(), c.ascii_baud, c.id_amplitude)
 
+    def ofdm(self, lead: bool = True) -> np.ndarray:
+        """The OFDM ID frame, behind the session's key-up lead tone unless ``lead`` is False: a caller that keys
+        it up itself."""
+        try:
+            pcm = ofdm_id_frame(self.cfg.callsign, self._fs(), self.ofdm_band, self.ofdm_amp)
+        except ValueError as e:                     # a callsign MSG_IDENT cannot carry still goes out, as binary ASCII
+            if not getattr(self, "_ofdm_said", False):
+                self._ofdm_said = True
+                self.log(f"ident: {e}; sent as binary ASCII")
+            return self.ascii()
+        if not lead:
+            return pcm
+        from .ofdm_link import keyup_lead
+        n = int(keyup_lead(self.session) * self._fs())
+        amp = float(np.max(np.abs(pcm))) if len(pcm) else 0.3
+        pad = amp * np.sin(2 * np.pi * KEYUP_TONE_HZ * np.arange(n) / self._fs())
+        return np.concatenate([pad.astype(np.float32), pcm])
+
     def _gap(self, s: float) -> np.ndarray:
         return np.zeros(int(s * self._fs()), np.float32)
 
-    def standalone(self) -> np.ndarray:
-        """The ID by itself: what the end-of-transmission and manual IDs send."""
+    def standalone(self, lead: bool = True) -> np.ndarray:
+        """The ID by itself: what the end-of-transmission and manual IDs send.  ``lead`` as for ``ofdm``."""
         m, parts = self.cfg.id_mode, []
+        if m == "ofdm":
+            return self.ofdm(lead)
         if m in ("ascii", "both"):
             parts += [self.ascii()]
         if m == "both":
@@ -305,7 +392,8 @@ class Identifier:
                 out = samples
             else:
                 m, c = self.cfg.id_mode, self.cfg
-                pre = np.concatenate([self.ascii(), self._gap(c.ascii_gap_s)]) if m in ("ascii", "both") else None
+                pre = (np.concatenate([self.ascii(), self._gap(c.ascii_gap_s)]) if m in ("ascii", "both")
+                       else np.concatenate([self.ofdm(), self._gap(c.ascii_gap_s)]) if m == "ofdm" else None)
                 post = np.concatenate([self._gap(c.cw_gap_s), self.cw()]) if m in ("cw", "both") else None
                 out = np.concatenate([x for x in (pre, samples, post) if x is not None])
                 self._last_id, self._owed = now, False
@@ -327,6 +415,9 @@ class Identifier:
         pcm = self.standalone()
         self.mark_sent(reason, len(pcm))
         self.session.play_raw(pcm)
+        # the transmit end, as ofdm_link.keyup marks it: the next burst keeps OWN_GAP_S after the ID, so receivers
+        # see the ID as a burst of its own
+        self.session._keyup_end = max(getattr(self.session, "_keyup_end", 0.0), time.monotonic()) + len(pcm) / self._fs()
         return len(pcm) / self._fs()
 
     # -- receive ----------------------------------------------------------------
@@ -360,6 +451,26 @@ class Identifier:
         if emit:
             emit(f"ID heard: {text} ({kind})")
         return True
+
+    def note_heard_ofdm(self, call: str, emit=None) -> bool:
+        """Log another station's OFDM ID (MSG_IDENT); False when the same one was logged moments ago."""
+        text, now = id_text(call), time.monotonic()
+        with self._lock:
+            if any(k == "ofdm" and t == text and now - ts < HEARD_DEDUP_S for ts, k, t in self.heard):
+                return False
+            self.heard.append((now, "ofdm", text))
+        self.log(f"ident heard (ofdm): {text}")
+        if emit:
+            emit(f"ID heard: {text} (ofdm)")
+        return True
+
+    def hear_ofdm(self, pcm: np.ndarray, fs: int, band=None, emit=None) -> int | None:
+        """Decode an OFDM ID out of ``pcm`` and log it.  The index just past it, or None when there is none."""
+        got = decode_ofdm_id(pcm, fs, band)
+        if not got:
+            return None
+        self.note_heard_ofdm(got[0], emit)
+        return got[1]
 
     # -- end-of-transmission timer ---------------------------------------------
 

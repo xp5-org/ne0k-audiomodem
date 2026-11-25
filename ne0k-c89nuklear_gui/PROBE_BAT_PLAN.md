@@ -92,7 +92,7 @@ default in Qt and not in the C SM; left out.
   The real-time rig needed 4 KB pipes (hs_air2.py --copy): c89's cmd: TX is unpaced, so `cat > fifo` put ~2.2 s of pipe
   buffer between a node and the air, which pushed every half-duplex burst out of the peer's receive window -- a sound card
   is paced by the device; this is a rig artefact, not a link change.
-  Found in Qt, not changed: _capacity ignores the key-up lead, see PARITY_AUDIT.md.  Not ported: stream / full / arq /
+  Found in Qt: _capacity ignored the key-up lead, fixed in both apps 2026-11-24, see PARITY_AUDIT.md 1i.  Not ported: stream / full / arq /
   bcast data planes, the half-duplex ID window slot, _is_ident, the carrier schedule.
 - Station ID on link traffic, after step 5: DONE 2026-11-22.  The play callback's ident flag follows Qt's
   session.play(audio, ident); main.c wraps it.  Regress checks the flags -- never on a handshake burst; on every oneway

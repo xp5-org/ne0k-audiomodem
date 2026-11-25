@@ -17,7 +17,7 @@ exactly as the RX thread feeds the live receiver.  Nothing cuts it by level firs
 hid 3-5 dB bursts from the laptops' receiver (2026-11-18), and a replay tool must not repeat it.  Units are
 independent, so they spread over a process pool.
 
-    corpus_replay.py CORPUS --variant base='{}' --variant x='{"mf_lost_syms": 4}' [-j 76] [--training 16] [--json out.json]
+    corpus_replay.py CORPUS --variant base='{}' --variant x='{"mf_lost_syms": 4}' [-j N] [--training 16] [--json out.json]
 
 Variants are decode_longsym_mf cfg overrides.  --training N rewrites the frame geometry's training run-in (the
 release bundles send 16 symbols; this checkout's encoder 13).  Prints per-variant totals (packets decoded, frames,
@@ -224,7 +224,8 @@ def main() -> int:
     ap.add_argument("corpus", type=Path)
     ap.add_argument("--variant", action="append", default=[],
                     help="name=JSON decode_longsym_mf overrides; the first is the baseline (default: base={})")
-    ap.add_argument("-j", "--jobs", type=int, default=max(1, (os.cpu_count() or 2) - 4))
+    # half the logical CPUs: one worker per physical core on a hyperthreaded host; more stalls the machine
+    ap.add_argument("-j", "--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     ap.add_argument("--training", type=int, default=None,
                     help="training_symbols of the recorded sender (release bundles: 16)")
     ap.add_argument("--json", type=Path)

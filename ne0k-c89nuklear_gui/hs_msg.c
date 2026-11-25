@@ -67,11 +67,39 @@ int hsm_unpack(const unsigned char *msg, int len, int *mtype, unsigned *proof, c
     unsigned bc;
     if (len < 5) return -1;
     bc = ((unsigned)msg[3] << 8) | msg[4];
-    if (msg[0] < 1 || msg[0] > 12 || hsm_crc16(msg + 5, len - 5) != bc) return -1;      /* _MSG_NAMES */
+    if (msg[0] < 1 || msg[0] > 13 || hsm_crc16(msg + 5, len - 5) != bc) return -1;      /* _MSG_NAMES */
     if (mtype) *mtype = msg[0];
     if (proof) *proof = ((unsigned)msg[1] << 8) | msg[2];
     if (body) *body = msg + 5;
     if (blen) *blen = len - 5;
+    return 0;
+}
+
+static int ident_char(int c) { return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '-'; }
+
+int hsm_ident_body(const char *call, unsigned char *out)
+{
+    int n = 0, e;
+    while (*call == ' ') call++;
+    e = (int)strlen(call);
+    while (e > 0 && call[e - 1] == ' ') e--;
+    if (e < 1 || e > HSM_IDENT_MAX) return -1;
+    for (n = 0; n < e; n++) {
+        int c = (unsigned char)call[n];
+        if (c >= 'a' && c <= 'z') c -= 32;
+        if (!ident_char(c)) return -1;
+        out[n] = (unsigned char)c;
+    }
+    return n;
+}
+
+int hsm_ident_call(const unsigned char *body, int len, char *call)
+{
+    int i;
+    if (len < 1 || len > HSM_IDENT_MAX) return -1;
+    for (i = 0; i < len; i++) if (!ident_char(body[i])) return -1;
+    memcpy(call, body, (size_t)len);
+    call[len] = 0;
     return 0;
 }
 
@@ -224,7 +252,7 @@ int hsm_fast_groups(const hsm *m, const unsigned char *b, int len)
 
 int hsm_groups_for(const hsm *m, int mtype, const unsigned char *bat_raw, int len)
 {
-    if (mtype == 4 || mtype == 6 || mtype == 7 || mtype == 8 || mtype == 9) return 1;   /* HS_RL_ALWAYS_ROBUST */
+    if (mtype == 4 || mtype == 6 || mtype == 7 || mtype == 8 || mtype == 9 || mtype == HSM_MSG_IDENT) return 1;   /* HS_RL_ALWAYS_ROBUST */
     if (bat_raw && len > 0) return hsm_fast_groups(m, bat_raw, len);
     return hsm_bootstrap_groups(m);
 }

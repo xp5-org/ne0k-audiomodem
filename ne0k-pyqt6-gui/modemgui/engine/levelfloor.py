@@ -45,15 +45,18 @@ class LevelFloor:
             return self.fixed_db
         return max(self.fixed_db, self.floor_db + self.margin_db)
 
-    def update(self, rms: float, in_burst: bool) -> float:
+    def update(self, rms: float, in_burst: bool, frame: bool = False) -> float:
         """Feed one window's RMS (linear); returns the threshold (linear RMS) to judge THIS window by.  The
-        threshold is the one from before the window, so a loud onset is judged against the room, not itself."""
+        threshold is the one from before the window, so a loud onset is judged against the room, not itself.
+        frame: the receiver is decoding a frame of ours in this window, a station on the air, so however long it
+        runs it is not the room: hold_s does not apply and the floor rises at rise_busy only."""
         thr = 10 ** (self.threshold_db() / 20)
         if self.margin_db > 0:
             self._hist.append(self.db(rms))
             if len(self._hist) >= self._warm:
                 target = float(np.percentile(self._hist, self.pct))
-                self._run = self._run + 1 if in_burst else 0
+                self._run = self._run + 1 if in_burst and not frame else 0
+                in_burst = in_burst or frame
                 if self.floor_db is None or target <= self.floor_db or (
                         self.hold_n is not None and self._run >= self.hold_n):
                     self.floor_db = target

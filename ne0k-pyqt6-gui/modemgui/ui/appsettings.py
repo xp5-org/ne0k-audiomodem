@@ -12,9 +12,9 @@ import dataclasses
 
 from PySide6.QtCore import QSettings
 
+from ..audio import rfhint
+from ..engine.appconfig import SECTIONS
 from ..engine.modemcfg import CssBcastConfig, CssConfig, DiagConfig, GeneralConfig, HamConfig, OfdmConfig, OutputConfig, RemoteConfig, SerialConfig, UdpConfig
-
-SECTIONS = {"general": GeneralConfig, "output": OutputConfig, "css": CssConfig, "ofdm": OfdmConfig, "ham": HamConfig, "serial": SerialConfig, "udp": UdpConfig, "cssbcast": CssBcastConfig, "diag": DiagConfig, "remote": RemoteConfig}
 
 
 class AppSettings:
@@ -32,6 +32,7 @@ class AppSettings:
         self.remote: RemoteConfig
         for name, cls in SECTIONS.items():
             setattr(self, name, self._load(name, cls))
+        self.rf: dict = self._load_rf()           # RF / TX rules page: keys from txrules/rf_params.json
         # settings saved before the channel moved to Modem and the sample rate to Output Device kept them on the
         # OFDM / CSS pages: carry those values over once
         if self.qs.value("general/channel") is None and self.qs.value("ofdm/channel") is not None:
@@ -58,17 +59,39 @@ class AppSettings:
                 stored[f.name] = v
         return cls.from_dict(stored)
 
+    def _load_rf(self) -> dict:
+        self.qs.beginGroup("rf")
+        try:
+            raw = {k: self.qs.value(k) for k in self.qs.childKeys()}
+        finally:
+            self.qs.endGroup()
+        return rfhint.normalize(raw)
+
     def save(self) -> None:
         for name in SECTIONS:
             for k, v in getattr(self, name).to_dict().items():
                 self.qs.setValue(f"{name}/{k}", v)
+        self.qs.remove("rf")
+        for k, v in self.rf.items():
+            self.qs.setValue(f"rf/{k}", "" if v is None else v)
         self.qs.sync()
 
-    def dump(self) -> dict:
-        return {name: getattr(self, name).to_dict() for name in SECTIONS}
+    def dump_cfgs(self) -> dict:
+        return {name: getattr(self, name) for name in SECTIONS}
 
-    def load_dict(self, d: dict) -> None:
-        """Replace the sections present in ``d`` (a file written by ``dump``); unknown keys are ignored."""
+    def dump(self) -> dict:
+        return {**{name: getattr(self, name).to_dict() for name in SECTIONS}, "rf": dict(self.rf)}
+
+    def load_dict(self, d: dict, keep_missing: bool = False) -> None:
+        """Replace the sections present in ``d`` (a file written by ``dump``); unknown keys are ignored.
+        keep_missing: a key the section in ``d`` lacks keeps its current value instead of going back to the default."""
+        if isinstance(d.get("rf"), dict):
+            self.rf = rfhint.normalize({**self.rf, **d["rf"]} if keep_missing else d["rf"])
+        if keep_missing:
+            from ..engine.appconfig import merge_sections
+            for name, cfg in merge_sections(self.dump_cfgs(), d).items():
+                setattr(self, name, cfg)
+            return
         for name, cls in SECTIONS.items():
             if isinstance(d.get(name), dict):
                 setattr(self, name, cls.from_dict(d[name]))

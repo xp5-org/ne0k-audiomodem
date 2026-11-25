@@ -115,6 +115,81 @@ expansion, shift down -- and how does that scale by band?  Built out, **not run 
   sound-card clock, if at all.  Not covered: acoustic (in-air) Doppler, where V/c is about 1000x larger; RobustLink and
   the GUI mesh node's `css_then_ofdm` handshake under Doppler.
 
+### CSS status (2026-11-25), all uncommitted
+
+The receiver is `css_longrx.CssLongRx`, one continuous matched-filter receiver at every symbol length.  It has two
+scanners, main and short (header-only), and five tiers.  Level is a carrier-sense input only, never a gate.  The
+defects and their tests are under "Design defects" below, D1-D9 and the 2026-11-21 live list.
+
+Fixed and tested today:
+- **D8:** a false preamble lock in a DATA frame's payload lost an ACK that followed within about 1.3 s.  A lost
+  frame's window is now searched again for a real preamble, `mf_lost_window_research`.
+  `tests/test_css_ack_after_data.py` has 10 tests.  Corpus replay found 0 packets invented and 0 lost.  Ported to
+  c89 `css_mfrx.c`, `lost_window_preamble`, with `cmf_cfg.lost_research` on by default.
+- **D9 and the duplicate BEACON:** flip rescue passed CRC-16 on garbage.  A rescued chunk must now fit the
+  packet's own timing (`_misfits`), and a short frame read through the main geometry is not handed up again.
+  Ported to c89 `css_live.c`.  Tests are in `test_css_longrx.py`.
+- **Partial ACK mid-burst:**
+  - An ACK now waits while the receiver is inside a transmission, at most `ACK_HOLD_FRAMES` frame periods.
+  - The serial bridge checks its own length byte.
+  - The last-chunk mark, seq bit 7, is read by every receiver.  Senders set it only with `css.last_flag`, which is
+    off by default and must be turned on at every station at once.
+  - Tests are in `tests/test_css_ack_hold.py`.
+- **First TEXT after POWER ON:** it waits in the link's outbox, `engine/outbox.py`, until a neighbour is heard.
+  Test: `tests/test_control_text.py`.
+- **The status line and `PROFILE LOAD`:** the status line now reads the neighbour table.  `PROFILE LOAD` keeps every
+  key the profile lacks, `general.carrier_detect` included.
+- **D6:** a CRC failure no longer marks a whole transmission.
+  - A failed main-geometry frame is explained when a frame read by either scanner has its preamble inside the
+    failed frame's span: a header-only frame read through the main geometry, or the real frame the lost-window
+    search found.  An explained failure triggers no tier 4 re-scan and marks no packet.
+  - A failure that is not explained marks only the packet whose trailing chunk it could be: one ending a frame
+    period after that packet's last chunk.
+  - Code: `css_longrx._errors`, and c89 `css_live.c` `b_errors`.
+  - T3: the three header-only-then-DATA cases pass now; the C replay gives the same results.
+  - Corpus, 85 units: the same 171 packets and the same delivery times, with packets marked errored down from 5 to 1.
+- **D10:** a DATA with an ACK sent right behind it now comes out when the ACK ends, not when the audio stops.
+  - Cause: the ACK starts a few symbols after the DATA, so both are one transmission to the main scanner.  It locks
+    on the ACK's preamble and collects a main-length frame, far longer than the ACK.  The end rule never closes a
+    transmission inside a frame, so it stayed open to the audio's end, or a whole frame plus the hang after it.
+  - Now a transmission also ends after `end_syms` weak symbols that begin within 3 symbols of where a frame read by
+    the other geometry's scanner ended.
+  - Code: `css_longrx._Scanner._ended` with `CssLongRx._other_frame_ended`, and c89 `css_live.c` `other_frame_ended`.
+  - `tests/test_css_ack_after_data.py` now also checks the DATA: it comes out 2.5-2.6 s after the ACK ends, in Qt
+    and in the C replay, against 6 s, the audio's end, before.  A lone DATA takes 2.47 s.
+  - Corpus, 85 units: no change at all.  The C multi-chunk ladder, T3 and selftest replays are unchanged.
+- **D7 and the c89 `--selftest-live` flake:** after a loud frame, the whitener's 8 s median is mostly the
+  sender's chirp for a few seconds, and the noise it shapes reads just over the strong floor.  A transmission
+  therefore never closed: the packet was handed up only when the audio stopped.  The c89 live selftest lost its
+  first CSS packet in about half the runs because of it.  Now a symbol more than `END_DROP_DB` (10 dB) under the
+  last frame's SNR counts as weak for the end rule and the chunk count, in `css_longrx` and c89 `css_live.c`
+  (`CSL_END_DROP_DB`).
+  - The selftest passes 7 runs of 7.
+  - On a C replay, 4-chunk packets at 0.05 / 0.15 s, peak 0.5 to 0.002 over 1e-3 noise, come out whole, 0.5-1.1 s
+    after the packet, where they took 7-15 s.
+  - Corpus replay, 85 units: DATA delivery median 3.2 -> 2.5 s, p90 46 -> 5.1 s, max 582 -> 56 s.  Two packets
+    are gained, an OFDM_HS_REQ and an ACK.  One packet the old rule gave is gone, an "ACK" with a 3 B payload that
+    tier 4 had glued together from a header-only frame and an unrelated chunk 1.  ACK latency is unchanged.
+ `tests/test_css_delivery.py` and `make mesh-order`.  36 pass and 3 are expected
+  failures, each naming its defect.
+
+Still open:
+- **D1 / D4:** several receivers in one process fall 4-5 s behind with the numpy MF and 1.0-1.4 s with the C MF.
+  `test_serial_bridge_over_mesh` fails after the 3-node fixture.  The likely fix is the free-threaded 3.14t build.
+- **D2:** after exact digital silence, a header-only frame is read only by a tier 3 refit, not live.  This hits
+  loopback and own-TX padding; real rooms mostly do not.
+- **D3, design:** the main and short geometries cannot be told apart by CRC.  It needs a marker bit or a CRC per
+  geometry.
+- **Mesh CSS DATA:** it carries a length byte that the mesh receive path never checks, so a cut DATA gets through
+  unless `css.last_flag` is on.
+- **Other limits:**
+  - the embedded C target has no whitener;
+  - about 2 dB each is left in the timing-window search and in the 12-segment combining;
+  - ranging has no default `bias_m` and no automatic ppm correction;
+  - CSS calibration as a one-way probe is not built.
+- **Pre-existing failures, also failing on HEAD:** `test_incomplete_confirm_falls_back_to_pairwise_turns`, where the
+  ring link is never built, and `test_css_weak_train.py::...[new]`.
+
 ### Changes since 49240e1 (2026-11-18), not yet committed
 
 **2026-11-21 -- GNU Radio Doppler speed sweeps** -- built, not run: `impair.py doppler=` -- speed -> shift +
@@ -177,6 +252,7 @@ P54C guest speedups, the reverted sync-refine trial and its TODO (`ne0k-c89nukle
 5. **OFDM constellation-per-symbol** — see open decision A.
 6. **TX / modem control** — message entry, probe → BAT → data flow, status. Needs the Python fallback for probe/BAT, not in C yet; engine picks C where a function exists, else `tests/OFDM/ofdm_modem.py`, and says which in the UI.
 7. **Connectors** — PlutoSDR -- network/USB via libiio; owns modulation, presents audio -- and Pico USB (serial/bulk). Plugins, so they ship separately.
+   PlutoSDR phase 1 built 2026-11-25 as an I/Q connector, `pluto:`, with per-region ISM TX rules enforced in the pipe; plan, test plan and on-air checklist in `PLUTO_ISM.md`.
 8. **Packaging** — PyInstaller per OS from a CI matrix.
 
 ## Open decisions
@@ -340,9 +416,10 @@ P54C guest speedups, the reverted sync-refine trial and its TODO (`ne0k-c89nukle
   tests/test_css_onset_room.py, real capture + Mac room audio.  Today's laptop sessions -- fetched with DIAG,
   404 units, 0.15 s: 49 -> 50 packets, 0 regressions, the one changed unit a real Mac 0.49/0.53 lock now 1.00.
   Live on builds 105/106: 10/10 sends first try (56-81 s), m6600 0 weak syncs, Mac 2 -- both right after a burst
-  ended -- room tail, "carrier idle" -- no packet lost.  OPEN: those post-burst tail locks, would blind the decoder
-  ~14 s if an ACK followed at once; 61 weak syncs remain across the sessions; 0.5 s, MF path, not in the corpus
-  replay yet.
+  ended -- room tail, "carrier idle" -- no packet lost.  CLOSED 2026-11-25: post-burst tail locks are gone on the
+  continuous MF receiver -- corpus replay of 85 laptop units, 7.1 h: 1 lock within 3 s of a decoded frame, ACK
+  median 0.13 s.  The short scanner's remaining false lock sits inside the DATA payload, not the tail: see
+  tests/test_css_ack_after_data.py.
 - **Corpus replay** (`tools/corpus_replay.py`): real RX recordings -- laptop diag sessions, group-run per-member
   rx.wav, CAPTURE grabs -- cut into burst units and decoded in a process pool under decode() variants; judges a
   receiver change by packets / frame errors / weak syncs and lists every unit that differs.  Corpus lives in
@@ -483,6 +560,61 @@ P54C guest speedups, the reverted sync-refine trial and its TODO (`ne0k-c89nukle
   - T5 (D5): tier-3-refit frame followed by weak symbols; assert the transmission closes within end_syms of the
     frame's real end (`end_sym`), on both scanners, each with its own frame length.
   - T6: rerun `test_mesh.py` whole and `test_mesh_bat.py` as one module -- fixture order matters; D1 only shows that way.
+  **T1-T5 written 2026-11-25, `tests/test_css_delivery.py`, uncommitted: 36 pass, 3 strict / known xfails; T6 is
+  `make mesh-order`.**  Each open defect is an xfail that names it, so a fix turns it into an XPASS:
+  - T2: 1e-3 noise and right after own TX (the tracker still hears it) read live, < 1 s.  After exact digital
+    silence every ACK / REQ tried, seq 0-11, is read only by `mf_refit_off+20`: D2 reproduced, xfail.
+  - T3: 27 cases, all pass.  A header-only short frame followed directly by another packet was D6.
+  - T4: the ACK before a wideband burst comes out < 1 s after its end, pass.  The DATA after the burst: was D6,
+    passes since the D8 fix.
+  - T5: after a refit frame, then silence, both scanners close end_syms after the frame's end by their own frame
+    length, pass.  With weak noise after it: was D7, passes since the D7 fix.
+  - T1: 5 receivers in one process on the wall clock.  numpy MF: every receiver, the 3 idle ones too, falls 4-5 s
+    behind when the pair's REQ arrives -- D1 / D4 reproduced in one test, strict xfail.  C MF: the pair 1.0-1.4 s
+    behind during the main scanner's re-scans, non-strict xfail.  Budget, 60 s of weak noise, one receiver: 11 %,
+    13 %, 20 % of a core at 0.05 / 0.15 / 0.5 s symbols; the test allows about twice that.
+  - **D6 FIXED 2026-11-25, uncommitted:** see "CSS status".  Was:  one CRC failure marks the whole transmission.  The main scanner reads a
+    header-only frame and the packet right after it -- an ACK then an OFDM handshake, then DATA -- as one
+    transmission.  The header-only frame through the main geometry, with signal instead of zeros after it, fails CRC;
+    that failure sends the transmission to a tier 4 re-scan of all of it, 12-20 s of CPU, before the next packet is
+    delivered, and that packet is then delivered `ok=False` although every one of its chunks passed.  Errors are
+    counted per transmission, they should be counted per packet.
+  - **D7 FIXED 2026-11-25, uncommitted:** `css_longrx.END_DROP_DB` and c89 `CSL_END_DROP_DB`, see "CSS status".
+    Was:  the short scanner's transmission never closes in weak noise after a strong frame.  The
+    whitener reads some noise symbols strong right after the frame, so the weak run starts more than 2 symbols past
+    the frame end and the quick close in `_Scanner._ended` never applies; the fallback needs end_syms + a whole frame
+    of weak symbols in a row, which noise never gives.  `busy()` stays true until the audio stops.  The offline corpus
+    shows its cost: main-scanner DATA delivery median 3.2 s after the frame, p90 46 s, max 582 s.
+  - **Post-burst tail locks (builds 105/106, old PLL receiver): obsolete as written.**  Corpus replay on CssLongRx,
+    85 units / 7.1 h: 1 preamble lock within 3 s after a decoded frame (main), 0 on short; 70 ACKs delivered, median
+    0.13 s, max 4.1 s after the frame end.  The symptom has a new cause, D8.
+  - **D8 FIXED 2026-11-25, uncommitted: a false preamble lock in a DATA frame's own payload lost an ACK that
+    followed within ~1.3 s.**  Fix: when a frame is lost, `css_decoder._lost_window_preamble` searches the symbols
+    it collected for a real preamble -- 12/13, the confidence gate, strong symbols, and an alternating training
+    run-in in front of it (13/13 when no run-in is in the window) -- and COLLECT resumes after it; cfg
+    `mf_lost_window_research`, default on.  `tests/test_css_ack_after_data.py`: 10 pass (gaps 0.2 / 0.5 / 0.8 s,
+    hi / test / ping, no-reverb, and a DATA-alone control that the search invents nothing on); with the switch off
+    the ACK is lost in every 0.5 s / 0.2 s case.  It also fixed T4's DATA after the ACK and burst (ok, 1.16 s after
+    its end, no tier 4 re-scan; 4.8 s and errored with the switch off).  Corpus replay, 85 units / 7.1 h, switch off vs
+    on: 169 -> 170 packets (one DATA whose third chunk failed live now reads it), 0 invented, 0 lost, ACK latency the
+    same (n 70, median 0.13 s, p90 0.42 s); 24 resumes, the 22 on the short scanner inside main-geometry DATA frames
+    it cannot read anyway.  Ported to c89 `css_mfrx.c` 2026-11-25, `lost_window_preamble`, `cmf_cfg.lost_research`
+    default on.  The same 10 cases replayed through `css_live` with the search off then on: off loses the ACK in the
+    5 cases Python loses it, on delivers every ACK 0.02-0.12 s after its end, and invents nothing on DATA alone.
+    Was:  The
+    short scanner collects 40 symbols from the DATA's preamble, fails CRC, drops the cadence anchor and sets
+    `_post_gap` (`css_decoder.py:2433-2438`); the next lock then needs only 12/13 (`:2328`), the DATA's remaining
+    payload chirps match 0.92, and the scanner collects over the ACK's preamble; tier 3 looks one symbol either side,
+    so the ACK is lost.  Corpus: 13 such locks in 316 main frames, none caught an ACK because real turnaround is
+    3.3-3.7 s.  Test `tests/test_css_ack_after_data.py`, 0.15 s symbols: 0.5 s gap strict xfail, 1.0 s gap and ping
+    controls pass.  Proposed fix: after a lost frame, `_post_gap_ok` also requires the run-in alternation test
+    (`:2303-2315`), and/or re-run the Barker gate over the collected bits at frame_error -> SEARCH (`:2548`, `:2433`)
+    and go back to COLLECT on a later preamble.
+  - **D9 FIXED 2026-11-25, uncommitted:** a flip-rescued chunk must fit the packet's own timing, through
+    `css_longrx._misfits`.  Test: `test_a_flip_rescued_chunk_off_the_packets_timing_does_not_cost_the_packet`.
+    Ported to c89 `css_live.c` as `pk_drop_misfits`.  Was:  tier 3 `live_flip3` passes CRC-16 on garbage.  With payloads abc / test the main scanner reads the
+    ACK's preamble, 88 symbols fail CRC, the flip rescue passes CRC-16 on a wrong chunk (seq 46), the packet has a gap
+    and `_deliver` drops the real DATA as tier 5 lost.  Same family as the duplicate-BEACON flip-rescue defect.
   - **FIXED 2026-11-19, deployed 2026-11-21 (builds 134/135): MF sensitivity -- frames plain to the eye were lost.**  Laptops at
     distance, 0.3 s, chunk 1, TX-level ladder -- corpus `test_objoutput/css_corpus/laptop_cal03/`, spectrograms there:
     the old decoder read 6/22 captures.  Theory -- noncoherent up/down + diff decode, BT 1680, 32-bit frame -- puts 50 %
@@ -531,7 +663,20 @@ P54C guest speedups, the reverted sync-refine trial and its TODO (`ne0k-c89nukle
   packet, no length field, and keyed its 13 s ACK 25 s before the Mac's burst ended -- both on air at once.  ACKs
   skip carrier sense, and the level sense never went BUSY on that burst (score 0.04-0.07 at distance).  Needs a
   length/last-chunk marker, and no ACK while the peer's burst is still arriving.
+  **Fixed 2026-11-25, uncommitted, except on mesh:**
+  - The ACK waits while the receiver is inside a transmission, at most `css_link.ACK_HOLD_FRAMES` (3) frame periods.
+  - The serial bridge's `_css_unframe` checks its length byte, so a cut DATA is neither delivered nor ACKed.
+  - Seq bit 7 marks the last chunk, and a packet is capped at 128 chunks.  Receivers, the Python ones and c89
+    `css_live.c`, always read the mark.  Senders set it only with `css.last_flag`, default off.
+  - Tests: `tests/test_css_ack_hold.py`.
+  - Still open: the mesh receive path does not check the length byte that `mesh_node._frame()` writes, so mesh is
+    covered only once `css.last_flag` is on.
 - **OPEN (2026-11-21, laptops 17 ft) -- found during the live tests, not fixed:**
+  - **FIXED 2026-11-25, uncommitted, for these four:**
+    - duplicate BEACON: `test_flip_rescue_does_not_redeliver_a_short_beacon_through_the_main_geometry`, c89
+      `rec_rescued`;
+    - first TEXT: `engine/outbox.py`, `tests/test_control_text.py`;
+    - status line and `PROFILE LOAD`: `main_window.py`, `appconfig.merge_sections`, `tests/test_ui.py`.
   - **Duplicate short-frame BEACON.** The main scanner delivers a beacon a second time through flip rescue: a
     false CRC pass with a 3 B payload.  Another face of D3, main / short geometries not CRC-separable; flip
     rescue must not accept a short frame read through the main geometry.
@@ -544,6 +689,13 @@ P54C guest speedups, the reverted sync-refine trial and its TODO (`ne0k-c89nukle
   - **Full suite: 3 failures to triage against a HEAD worktree** (run 2026-11-21, 109 passed):
     `test_mesh.py::test_ofdm_only_never_beacons`, assert 3 == 0 -- an ofdm_only node beaconed, 
     `test_mesh.py::test_serial_bridge_over_mesh` (D1), `test_mesh_bat.py::test_incomplete_confirm_falls_back_to_pairwise_turns`.
+    **Triaged 2026-11-25, `make mesh-order` on a HEAD a28af1c worktree vs the working tree:** all three fail on HEAD,
+    so none comes from the uncommitted work.  In the working tree the beacon test, now
+    `test_ofdm_only_never_beacons_over_css` with the `mesh_node.py` change, passes; `test_serial_bridge_over_mesh`
+    (send times out, D1) and `test_incomplete_confirm_falls_back_to_pairwise_turns` (`KeyError: (1, 'tx')`: a ring
+    link is never built) still fail on both.  `test_one_way_over_ofdm_with_a_bystander` failed once in the working
+    tree, the send outlasting the bystander's hold, while three test processes shared the host; it passes on HEAD
+    and in the working tree run alone.
   - **Ranging, remaining limits.** The answer is the distance minus the mean of the two nodes' own speaker-to-mic
     spacings, `bias_m` is not set by default; the clock ppm correction is manual (`ppm=`); a freshly deployed GUI
     needs `AUDIO OPEN` before `RANGE`; a direct path and an echo closer than the compressed pulse (~0.3 ms, 10 cm)

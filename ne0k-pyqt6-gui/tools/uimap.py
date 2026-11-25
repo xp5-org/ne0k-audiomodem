@@ -267,6 +267,36 @@ for ti, (key, title, parts) in enumerate(TABS):
         w("Extra on this tab: read-only **Audio (set on the front page)** group (In, Out, Sample rate) "
           "and a **Test connection** button with a result label.")
         w("")
+from modemgui.audio import rfhint
+from modemgui.ui.settings_dialog import RF_TAB
+w(f"### 6.{len(TABS) + 1} {clean(RF_TAB[1])} -- tab `{RF_TAB[0]}`")
+w("")
+w("Built when the dialog opens from `txrules/rf_params.json`, not from a config dataclass, and stored as the "
+  "free-form settings section rf.  A parameter added to that file appears here, parses in the ;rf: address suffix "
+  "and is saved, with no rebuild of either GUI; the rows below are the shipped file's.  Keys are written without "
+  "a section prefix so gen_settings.sh never compiles them into the C89 table.")
+w("")
+w("Above the groups: **Describe the TX device here** check box; below them the transmitter description the "
+  "session gets, as an ;rf: suffix, and the problems that keep OK from closing the dialog.")
+group = None
+for d in rfhint.params():
+    if d["group"] != group:
+        group = d["group"]
+        w("")
+        w(f"**{group}**")
+        w("")
+        w("| Label | rf key | Kind | Default | Choices / range | Help |")
+        w("|---|---|---|---|---|---|")
+    if d["kind"] == "choice":
+        rng = ", ".join(d["choices"]) if d.get("choices") else f"from {d['choices_from']}"
+    elif d["kind"] == "number" and (d.get("lo") is not None or d.get("hi") is not None):
+        g = lambda x: "" if x is None else f"{x:g}"
+        rng = f"{g(d.get('lo'))}..{g(d.get('hi'))}" + (", k M G" if d.get("si") else "")
+    else:
+        rng = ""
+    w(f"| {clean(d['label'])} | {d['key']} | {d['kind']} | {clean(str(d.get('default', '')))} | {clean(rng)} | "
+      f"{clean(d.get('help', ''))[:200]} |")
+w("")
 out_path.write_text("\n".join(L) + "\n")
 print(f"wrote {out_path} ({len(L)} lines)")
 win.close()

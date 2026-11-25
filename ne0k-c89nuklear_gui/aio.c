@@ -400,7 +400,8 @@ static int parse(const char *a, int out, dirctx *d, char *err, int errlen)
     if (d->kind == K_RTL && out) { fmt_err(err, errlen, "an RTL-SDR is receive only: transmit on an audio output (the FM transmitter's input): ", a); return -1; }
     if (d->kind == K_LOOP) {                     /* loop:[noise dBFS][,ppm=P]: P = the far end's clock against ours */
         const char *pp = strstr(d->dev, "ppm=");
-        d->noise = d->dev[0] && d->dev[0] != ',' ? pow(10.0, atof(d->dev) / 20.0) : 0.0;
+        char c0 = d->dev[0];                     /* anything else first is a Qt bus name (loop:x): one bus here, no noise */
+        d->noise = (c0 >= '0' && c0 <= '9') || c0 == '-' || c0 == '+' || c0 == '.' ? pow(10.0, atof(d->dev) / 20.0) : 0.0;
         d->ppm = pp ? atof(pp + 4) : 0.0;
     }
     if ((d->kind == K_CMD || d->kind == K_FILE) && !d->dev[0]) { fmt_err(err, errlen, "needs a command / path: ", a); return -1; }

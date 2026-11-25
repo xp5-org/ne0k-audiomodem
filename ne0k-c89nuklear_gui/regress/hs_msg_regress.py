@@ -3,7 +3,8 @@
     (from ne0k-c89nuklear_gui/)  O=../audiotestserver/tests/OFDM/c; gcc -std=c89 -DOFDM_C89_MATH -O2 -fPIC -shared -I$O -I../audiotestserver/tests/c -o /tmp/hs_msg.so hs_msg.c $O/ofdm_cfg.c $O/ofdm_fft.c $O/ofdm_sym.c $O/ofdm_acq.c $O/ofdm_rl.c ../audiotestserver/tests/c/rs255.c -lm
     python3 regress/hs_msg_regress.py /tmp/hs_msg.so
 
-Checks pack_msg / unpack_msg, geometry_step_cap / bootstrap_groups / fast_groups_for / make_msg_audio's G
+Checks pack_msg / unpack_msg; the MSG_IDENT station ID: ident_body / ident_call, and a 12-character callsign
+C TX -> Python RX and Python TX -> C RX on the ham band at 6 dB of the channel's coloured noise; geometry_step_cap / bootstrap_groups / fast_groups_for / make_msg_audio's G
 choice, the TX waveform sample for sample, and try_decode_msg both ways (Python TX -> C RX, C TX -> Python RX)
 plus the two decoders on the same channel captures.  Exit 0 = pass."""
 import sys, ctypes as C, numpy as np, contextlib, io
@@ -94,7 +95,7 @@ for geo in GEOS:
     if L.hsm_bootstrap_groups(h) != H.bootstrap_groups(cfg): bad(f"bootstrap {geo}")
     nd = H.hs_cfg(FS, band)["n_data_carriers"]
     for tb in bat_tables(nd) + [b"", bytes([0xFF]), bytes(rng.integers(0, 256, 40).astype(np.uint8))]:
-        for mt in (1, 2, 3, 4, 5, 6, 7):
+        for mt in (1, 2, 3, 4, 5, 6, 7, 13):
             pyG = 1 if mt in H.HS_RL_ALWAYS_ROBUST else (H.fast_groups_for(tb, cfg) if tb else H.bootstrap_groups(cfg))
             cG = L.hsm_groups_for(h, mt, ub(tb) if tb else None, len(tb))
             if pyG != cG: bad(f"G {geo} mt{mt} table {tb[:8].hex()}.. c={cG} py={pyG}")
@@ -189,6 +190,46 @@ print(f"RX: {rxc} captures, both decode {both_ok}, agree {agree}, C-only {c_only
 # decoders differ only in float order (ofdm_acq float32 ring vs numpy), so a capture right at the gate may
 # split; more than 3 % disagreement, or any Py-only skew beyond that, is a port bug
 if rxc and (rxc - agree) > max(1, 0.03 * rxc): bad(f"RX disagreement {rxc - agree}/{rxc}")
+# ---- MSG_IDENT: the ham station ID, always G = 1 ------------------------------------------------------------------
+L.hsm_ident_body.argtypes = [C.c_char_p, U8]
+L.hsm_ident_call.argtypes = [U8, C.c_int, C.c_char_p]
+for call in ("N0CALL", " vk2abc/p1234 ", "A", "DL1-ABCDEFGH", "", "ABCDEFGHIJKLM", "N0 CALL", "N0CALL!", "n0call"):
+    out = (C.c_ubyte * 16)(); n = L.hsm_ident_body(call.encode(), out)
+    try:
+        py = H.ident_body(call)
+    except ValueError:
+        py = None
+    if (n < 0) != (py is None) or (py is not None and bytes(out[:n]) != py): bad(f"ident_body {call!r}: c {n} py {py}")
+    raw = call.encode()
+    cb = C.create_string_buffer(16)
+    rc = L.hsm_ident_call(ub(raw), len(raw), cb)
+    if (rc == 0) != (H.ident_call(raw) is not None) or (rc == 0 and cb.value.decode() != H.ident_call(raw)):
+        bad(f"ident_call {call!r}")
+ham = handles[(0.25, 200, 2700, 8)]
+rng = np.random.default_rng(13)
+H.HS_OVERRIDES = {"cp_ratio": 0.25, "pilot_spacing": 8}
+band = (200.0, 2700.0)
+for call in (b"VK2ABC/P1234", b"N0CALL"):
+    msg = H.pack_msg(H.MSG_IDENT, 0, call)
+    if L.hsm_groups_for(ham, H.MSG_IDENT, None, 0) != 1: bad("IDENT G != 1")
+    a = c_tx(ham, msg, 1)
+    with contextlib.redirect_stdout(io.StringIO()):
+        py_tx = H.make_msg_audio(FS, H.MSG_IDENT, 0, call, band)
+    if a is None or len(py_tx) != len(a) or np.max(np.abs(py_tx - a)) > 1e-9 * np.max(np.abs(py_tx)):
+        bad(f"IDENT TX waveform {call}"); continue
+    for src, tx in (("C", a), ("Py", py_tx)):
+        cap = chan(np.asarray(tx, np.float64), 6.0, 0.05)
+        if src == "C":
+            pg, _ = py_rx(cap, band, fast_ok=False)
+            ok = pg is not None and pg[1] == H.MSG_IDENT and H.ident_call(pg[3]) == call.decode()
+        else:
+            cg, inf = c_rx(ham, cap, 0)
+            cb = C.create_string_buffer(16)
+            ok = (cg is not None and inf.mtype == H.MSG_IDENT and inf.groups == 1
+                  and L.hsm_ident_call(ub(cg[5:]), len(cg) - 5, cb) == 0 and cb.value == call)
+        print(f"IDENT {call.decode():>12} {src} TX -> {'Py' if src == 'C' else 'C'} RX at 6 dB: {'ok' if ok else 'MISS'}")
+        if not ok: bad(f"IDENT {call} {src} TX not decoded")
+
 for h in handles.values(): L.hsm_free(h)
 print("PASS" if not fails else f"{fails} FAILURES")
 sys.exit(1 if fails else 0)

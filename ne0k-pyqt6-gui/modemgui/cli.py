@@ -208,14 +208,182 @@ def cmd_decodecheck(a, reg) -> int:
     return 1
 
 
+def _given(a, *flags) -> bool:
+    """Was one of these flags on the command line itself, as opposed to left at its default?"""
+    for t in getattr(a, "_argv", ()):
+        if any(t == f or t.startswith(f + "=") for f in flags):
+            return True
+    return False
+
+
+def _settings_mode(a) -> bool:
+    return bool(getattr(a, "settings", None) or getattr(a, "set", None))
+
+
+# serial flags -> settings, applied over --settings and under --set when the flag is on the command line
+_SERIAL_FLAG_KEYS = (("--node", "node", ("general.node_id",)), ("--peer", "peer", ("general.peer_id",)),
+                     ("--role", "role", ("general.role",)), ("--sender", "sender", ("general.sender",)),
+                     ("--ofdm-mode", "ofdm_mode", ("general.link_type",)), ("--dst", "dst", ("general.mesh_dst",)),
+                     ("--window", "window", ("ofdm.window_s",)), ("--guard", "guard", ("ofdm.guard_s",)),
+                     ("--chunk", "chunk", ("ofdm.chunk_bytes",)), ("--gap", "gap", ("ofdm.gap_s",)),
+                     ("--hang", "hang", ("ofdm.hang_s",)), ("--stream-poll", "stream_poll", ("ofdm.stream_poll_s",)),
+                     ("--max-bits", "max_bits", ("ofdm.max_bits_per_bin",)),
+                     ("--snr-margin", "snr_margin", ("ofdm.snr_margin_db",)),
+                     ("--band-lo", "band_lo", ("ofdm.freq_lo",)), ("--band-hi", "band_hi", ("ofdm.freq_hi",)),
+                     ("--duplex-guard", "duplex_guard", ("ofdm.duplex_guard_hz",)),
+                     ("--link", "link", ("serial.link_path",)), ("--buffer", "buffer", ("serial.buffer",)),
+                     ("--mode", "mode", ("serial.mode",)), ("--idle", "idle", ("serial.idle_s",)),
+                     ("--retries", "retries", ("serial.retries",)),
+                     ("--id-mode", "id_mode", ("ham.id_mode",)), ("--id-interval", "id_interval", ("ham.id_interval_s",)),
+                     ("--id-end-delay", "id_end_delay", ("ham.id_end_delay_s",)),
+                     ("--diag-dir", "diag_dir", ("diag.out_dir",)))
+_MESH_PHY_MODEM = {"css_then_ofdm": "css_promote_ofdm", "css_only": "css", "ofdm_only": "ofdm_only"}
+
+
+def _serial_cfgs(a) -> dict:
+    """The settings sections for ``serial --settings / --set``: file, then the flags given, then each --set in order."""
+    from .engine import appconfig
+    cfgs = appconfig.load_file(a.settings) if a.settings else appconfig.defaults()
+    sets = []
+    if _given(a, "--preset"):
+        cfgs["css"] = _css_cfg(a)
+    for flag, dest, keys in _SERIAL_FLAG_KEYS:
+        if _given(a, flag) and getattr(a, dest, None) is not None:
+            sets += [f"{k}={getattr(a, dest)}" for k in keys]
+    if _given(a, "--modem"):
+        if a.modem == "css":
+            sets += ["general.modem=css"]
+        elif a.modem == "ofdm":
+            sets += ["general.modem=ofdm_only", "general.topology=p2p"]
+        else:
+            sets += [f"general.modem={_MESH_PHY_MODEM[a.mesh_phy]}"]
+            if cfgs["general"].topology == "p2p":
+                sets += ["general.topology=mesh"]
+    elif _given(a, "--mesh-phy"):
+        sets += [f"general.modem={_MESH_PHY_MODEM[a.mesh_phy]}"]
+    if _given(a, "--backend"):
+        sets += [f"ofdm.backend={a.backend}", f"css.backend={'c' if a.backend in ('c', 'cdx') else 'python'}"]
+    if _given(a, "--hear-own"):
+        sets += ["ofdm.hear_own=1", "css.hear_own=1"]
+    if _given(a, "--ack", "--no-ack"):
+        sets += [f"serial.ack={int(a.ack)}"]
+    if _given(a, "--ident"):
+        sets += ["ham.enabled=1", "ham.ident_mode=ham", f"ham.callsign={a.ident}"]
+    if _given(a, "--debug-log"):
+        sets += ["diag.debug_log=1"]
+    if _given(a, "--capture-wav"):
+        sets += [f"diag.wav_rx={int(a.capture_wav in ('rx', 'both'))}", f"diag.wav_tx={int(a.capture_wav in ('tx', 'both'))}"]
+    for t in sets + list(a.set or []):
+        try:
+            appconfig.apply_assignment(cfgs, t)
+        except ValueError as e:
+            raise SystemExit(f"error: {e}")
+    return cfgs
+
+
+def _say(diag, tag):
+    return lambda m: (diag.log(f"{tag}: {m}"), print(f"{tag}:", m, flush=True, file=sys.__stdout__))
+
+
+def _settings_bridge(s, cfgs: dict, rate: int, diag):
+    """A SerialBridge built from the settings sections the way the desktop app's Serial port button builds it."""
+    from .engine import appconfig
+    from .engine.mesh_node import MeshNode
+    from .engine.serialbridge import SerialBridge
+    d = appconfig.derived(cfgs, rate)
+    g, sc = d["general"], d["serial"]
+    appconfig.apply_session(s, d, log=diag.log)
+    s.ident.cfg = appconfig.ident_config(d)
+    s.ident.log = _say(diag, "serial")
+    link = str(__import__("pathlib").Path(sc.link_path).expanduser())
+    slog = _say(diag, "serial")
+    if g.modem == "ofdm_broadcast":
+        raise SystemExit("error: general.modem ofdm_broadcast has no serial port; use the udp command")
+    if appconfig.p2p_ofdm(g):
+        br = SerialBridge(s, d["ofdm"], link, sc.buffer, sc.mode, sc.idle_s, log=slog, ack=sc.ack, retries=sc.retries)
+        br.start()
+        return br
+    mesh = MeshNode(s, appconfig.mesh_config(g), d["css"], d["ofdm"], log=_say(diag, "mesh"))
+    mesh.ring_dst_fn = lambda m=mesh: appconfig.mesh_dst(g, m)
+    mesh.rx_peer = sc.rx_host
+    br = SerialBridge(s, mesh, link, sc.buffer, sc.mode, sc.idle_s, log=slog, ack=sc.ack, retries=sc.retries,
+                      dst=lambda m=mesh: appconfig.mesh_dst(g, m),
+                      page_addr=sc.page_addr if appconfig.is_hub(g) else "off")
+    if sc.rx_host and not appconfig.is_hub(g):
+        br.rx_filter = lambda src, h=sc.rx_host: src == h
+    br.start()
+    # ofdm_only outside a hub: no CSS REQ will ever come, so listen to the ring's expected sender from the start
+    if mesh.mesh.phy_mode == "ofdm_only" and sc.rx_host and mesh.hub is None:
+        mesh._ensure_rx_link(sc.rx_host)
+    return br
+
+
+def _run_port(a, s, diag, build, secs: dict, name: str, remote=None) -> int:
+    """Start the port, serve the control port if asked, run until --seconds or Ctrl-C, then tear down."""
+    from .engine.control import ControlServer, EngineHost
+    try:
+        br = build(secs)
+    except (RuntimeError, ValueError, OSError) as e:
+        print(f"error: {name}: {e}", file=sys.stderr, flush=True)
+        s.close(); diag.close()
+        return 2
+    host, ctl = None, None
+    port, bind, allow = a.control_port, a.control_bind, ""
+    if port is None and remote is not None and remote.enabled:
+        port, bind, allow = remote.port, remote.bind, remote.allow
+    if port is not None:
+        host = EngineHost(br, secs, rebuild=build, name=name)
+        ctl = ControlServer(host, port, bind, allow=allow, log=_say(diag, "control"))
+        try:
+            ctl.start()
+        except (OSError, ValueError) as e:
+            print(f"error: control port {bind}:{port}: {e}", file=sys.stderr)
+            br.stop(); s.close(); diag.close()
+            return 2
+    end = time.monotonic() + a.seconds if a.seconds else None
+    try:
+        while end is None or time.monotonic() < end:
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        pass
+    if ctl:
+        ctl.stop()
+    br = host.bridge if host else br
+    br.stop(); s.close(); diag.close()
+    if diag.dir:
+        print(f"{name}: diagnostics in {diag.dir}", flush=True)
+    print(f"{name}: done tx={br.tx_count}B rx={br.rx_count}B" + (
+        f" retries={br.retry_count} failed={br.fail_count}" if hasattr(br, "retry_count") else ""), flush=True)
+    return 0
+
+
 def cmd_serial(a, reg: Registry) -> int:
-    """Virtual serial port: a pty plus RTS/CTS control socket over the CSS or OFDM link."""
+    """Virtual serial port: a pty plus RTS/CTS control socket over the CSS or OFDM link.
+
+    With --settings FILE.json and / or --set section.key=value the port is built from the desktop app's settings
+    sections, exactly as its Serial port button builds it: every setting, any topology including hub and hub_relay.
+    Without them the flags alone describe the link, as before."""
     import dataclasses
     from .engine import Session
     from .engine.modemcfg import OfdmConfig
     from .engine.serialbridge import SerialBridge
     from .engine.diag import Diagnostics
     from .engine.modemcfg import DiagConfig
+    if _settings_mode(a):
+        from .engine import appconfig
+        cfgs = _serial_cfgs(a)
+        rate = a.rate if _given(a, "--rate") else appconfig.sample_rate(cfgs["output"])
+        s = Session(reg, rate, a.block)
+        s.open(a.rx, a.tx)
+        diag = Diagnostics(cfgs["diag"])
+        diag.start_log(); diag.attach(s)
+        diag.log("settings: " + " ".join(f"{k}={v}" for sec, obj in cfgs.items() for k, v in
+                                          ((f"{sec}.{f.name}", getattr(obj, f.name)) for f in dataclasses.fields(obj))))
+        return _run_port(a, s, diag, lambda secs: _settings_bridge(s, secs, rate, diag), cfgs, "serial",
+                         remote=cfgs["remote"])
+
+    if not a.link:
+        raise SystemExit("error: serial needs --link, or a settings file / --set that gives serial.link_path")
     s = Session(reg, a.rate, a.block)
     s.open(a.rx, a.tx)
     cap = a.capture_wav
@@ -227,59 +395,74 @@ def cmd_serial(a, reg: Registry) -> int:
         s.ident.cfg = HamConfig(enabled=True, callsign=a.ident, id_mode=a.id_mode,
                                 id_interval_s=a.id_interval, id_end_delay_s=a.id_end_delay)
         s.ident.log = lambda m: (diag.log(m), print("serial:", m, flush=True, file=sys.__stdout__))
-    dst = None
     if a.modem == "mesh":
-        from .engine.mesh_node import MeshConfig, MeshNode
+        from .engine.mesh_node import MeshConfig
         if a.dst is None:
             raise SystemExit("serial --modem mesh needs --dst (the node id the bytes go to)")
-        ocfg = OfdmConfig(fs=a.rate, freq_lo=a.band_lo or 400.0, freq_hi=a.band_hi or 4000.0,
-                          chunk_bytes=a.chunk, hear_own=a.hear_own, retries=a.retries, backend=a.backend)
-        cfg = MeshNode(s, MeshConfig(node_id=a.node, phy_mode=a.mesh_phy), _css_cfg(a), ocfg,
-                       log=lambda m: (diag.log("mesh: " + m), print("mesh:", m, flush=True, file=sys.__stdout__)))
-        dst = a.dst
+        secs = {"mesh": MeshConfig(node_id=a.node, phy_mode=a.mesh_phy), "css": _css_cfg(a),
+                "ofdm": OfdmConfig(fs=a.rate, freq_lo=a.band_lo or 400.0, freq_hi=a.band_hi or 4000.0,
+                                   chunk_bytes=a.chunk, hear_own=a.hear_own, retries=a.retries, backend=a.backend)}
     elif a.modem == "ofdm":
-        cfg = OfdmConfig(fs=a.rate, node_id=a.node, peer_id=a.peer, role=a.role,
-                         window_s=a.window, guard_s=a.guard, chunk_bytes=a.chunk,
-                         freq_lo=a.band_lo or 400.0, freq_hi=a.band_hi or 4000.0,
-                         hear_own=a.hear_own, mode=a.ofdm_mode, sender=a.sender, duplex_guard_hz=a.duplex_guard,
-                         backend=a.backend,
-                         **{k: v for k, v in (("gap_s", a.gap), ("hang_s", a.hang), ("max_bits_per_bin", a.max_bits),
-                                              ("snr_margin_db", a.snr_margin), ("stream_poll_s", a.stream_poll))
-                            if v is not None})
+        secs = {"ofdm": OfdmConfig(fs=a.rate, node_id=a.node, peer_id=a.peer, role=a.role,
+                                   window_s=a.window, guard_s=a.guard, chunk_bytes=a.chunk,
+                                   freq_lo=a.band_lo or 400.0, freq_hi=a.band_hi or 4000.0,
+                                   hear_own=a.hear_own, mode=a.ofdm_mode, sender=a.sender, duplex_guard_hz=a.duplex_guard,
+                                   backend=a.backend,
+                                   **{k: v for k, v in (("gap_s", a.gap), ("hang_s", a.hang), ("max_bits_per_bin", a.max_bits),
+                                                        ("snr_margin_db", a.snr_margin), ("stream_poll_s", a.stream_poll))
+                                      if v is not None})}
     else:
-        cfg = dataclasses.replace(_css_cfg(a), node_id=a.node, peer_id=a.peer,
-                                  hear_own=a.hear_own)
+        secs = {"css": dataclasses.replace(_css_cfg(a), node_id=a.node, peer_id=a.peer, hear_own=a.hear_own)}
     buf = a.buffer if a.buffer is not None else (4000 if a.modem == "ofdm" and a.ofdm_mode == "stream" else 32)
-    br = SerialBridge(s, cfg, a.link, buf, a.mode, a.idle,
-                      log=lambda m: (diag.log("serial: " + m), print("serial:", m, flush=True, file=sys.__stdout__)),
-                      ack=a.ack, retries=a.retries, dst=dst)
-    br.start()
-    ctl = None
-    if a.control_port is not None:
-        from .engine.control import ControlServer, EngineHost
-        secs = {"mesh": cfg.mesh, "css": cfg.css_cfg, "ofdm": cfg.ofdm_cfg} if a.modem == "mesh" else {a.modem: cfg}
-        ctl = ControlServer(EngineHost(br, {k: v for k, v in secs.items() if v is not None}), a.control_port,
-                            a.control_bind, log=lambda m: (diag.log("control: " + m),
-                                                           print("control:", m, flush=True, file=sys.__stdout__)))
+
+    def build(secs):
+        log = lambda m: (diag.log("serial: " + m), print("serial:", m, flush=True, file=sys.__stdout__))
+        if a.modem == "mesh":
+            from .engine.mesh_node import MeshNode
+            cfg = MeshNode(s, secs["mesh"], secs["css"], secs["ofdm"],
+                           log=lambda m: (diag.log("mesh: " + m), print("mesh:", m, flush=True, file=sys.__stdout__)))
+        else:
+            cfg = secs[a.modem]
+        br = SerialBridge(s, cfg, a.link, buf, a.mode, a.idle, log=log, ack=a.ack, retries=a.retries,
+                          dst=a.dst if a.modem == "mesh" else None)
+        br.start()
+        return br
+
+    return _run_port(a, s, diag, build, secs, "serial")
+
+
+def cmd_udp(a, reg: Registry) -> int:
+    """UDP data port without the desktop app: datagrams in on udp.listen_port are sent over OFDM, what the modem
+    decodes goes to udp.dest_host:dest_port.  On audio the port runs its own OFDM broadcast carrier, as the desktop
+    app's UDP port does.  Settings come from --settings and --set, as for serial."""
+    import dataclasses
+    from .engine import Session, appconfig
+    from .engine.diag import Diagnostics
+    from .engine.udpbridge import UdpBridge
+    cfgs = appconfig.load_file(a.settings) if a.settings else appconfig.defaults()
+    for t in a.set or []:
         try:
-            ctl.start()
-        except OSError as e:
-            print(f"error: control port {a.control_bind}:{a.control_port}: {e}", file=sys.stderr)
-            br.stop(); s.close(); diag.close()
-            return 2
-    end = time.monotonic() + a.seconds if a.seconds else None
-    try:
-        while end is None or time.monotonic() < end:
-            time.sleep(0.2)
-    except KeyboardInterrupt:
-        pass
-    if ctl:
-        ctl.stop()
-    br.stop(); s.close(); diag.close()
-    if diag.dir:
-        print(f"serial: diagnostics in {diag.dir}", flush=True)
-    print(f"serial: done tx={br.tx_count}B rx={br.rx_count}B retries={br.retry_count} failed={br.fail_count}", flush=True)
-    return 0
+            appconfig.apply_assignment(cfgs, t)
+        except ValueError as e:
+            raise SystemExit(f"error: {e}")
+    rate = a.rate if _given(a, "--rate") else appconfig.sample_rate(cfgs["output"])
+    s = Session(reg, rate, a.block)
+    s.open(a.rx, a.tx)
+    diag = Diagnostics(cfgs["diag"])
+    diag.start_log(); diag.attach(s)
+    from .engine.phy import phy_for
+    if not phy_for(s).broadcast_carrier:
+        raise SystemExit("error: udp needs an interface with its own broadcast carrier (audio); "
+                         "on the complex I/Q PHY use the desktop app")
+
+    def build(secs):
+        d = appconfig.derived(secs, rate)
+        appconfig.apply_session(s, d, log=diag.log)
+        br = UdpBridge(s, d["ofdm"], d["udp"], log=_say(diag, "udp"), node=None, peer=d["general"].peer_id)
+        print("udp:", br.start(), flush=True)
+        return br
+
+    return _run_port(a, s, diag, build, cfgs, "udp", remote=cfgs["remote"])
 
 
 def cmd_faxmodem(a, reg: Registry) -> int:
@@ -604,6 +787,9 @@ def cmd_iq_recv(a, reg: Registry) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    import faulthandler, signal
+    if hasattr(signal, "SIGUSR1"):                 # kill -USR1 <pid> dumps every thread's stack to stderr
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
     ap = argparse.ArgumentParser(prog="ne0k-modem", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -631,6 +817,12 @@ def main(argv: list[str] | None = None) -> int:
                             "NO AUTHENTICATION")
         p.add_argument("--control-bind", default="127.0.0.1", metavar="ADDR",
                        help="address the control port listens on (default 127.0.0.1; 0.0.0.0 = every interface)")
+    def settings(p):
+        p.add_argument("--settings", metavar="FILE.json",
+                       help="the desktop app's settings file (File > Save settings); every section applies")
+        p.add_argument("--set", action="append", metavar="SECTION.KEY=VALUE",
+                       help="override one setting, after --settings and the other flags; repeatable")
+
     def css(p):
         p.add_argument("--preset", default="Fast (POC)", choices=["Fast (POC)", "Robust", "Over the air"])
     p = sub.add_parser("send"); common(p, tx=True); css(p); p.set_defaults(fn=cmd_send)
@@ -643,12 +835,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--text", default="one click"); p.set_defaults(fn=cmd_decodecheck)
     p = sub.add_parser("serial", help="virtual serial port (pty + RTS/CTS socket) over CSS or OFDM")
     common(p, rx=True, tx=True); css(p); p.set_defaults(fn=cmd_serial)
-    p.add_argument("--link", required=True, help="symlink to the pty; control socket is LINK.ctl")
+    p.add_argument("--link", help="symlink to the pty; control socket is LINK.ctl (default: serial.link_path with --settings / --set)")
     p.add_argument("--modem", choices=["css", "ofdm", "mesh"], default="css",
                    help="ofdm: BAT handshake, then the --ofdm-mode data plane; "
                         "mesh: CSS control + on-demand OFDM link to --dst")
     p.add_argument("--dst", type=int, help="mesh: node id this port's bytes are sent to")
-    p.add_argument("--mesh-phy", choices=["css_then_ofdm", "css_only"], default="css_then_ofdm")
+    p.add_argument("--mesh-phy", choices=["css_then_ofdm", "css_only", "ofdm_only"], default="css_then_ofdm",
+                   help="mesh: the PHY; ofdm_only is what hub and hub_relay need")
     p.add_argument("--role", choices=["auto", "initiator", "responder"], default="auto",
                    help="ofdm: who probes first (auto: the lower node id)")
     p.add_argument("--ofdm-mode", choices=["half", "oneway", "stream", "full"], default="half",
@@ -684,8 +877,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--seconds", type=float, default=0, help="exit after this long (0 = until Ctrl-C)")
     p.add_argument("--hear-own", action="store_true")
     p.add_argument("--ident", metavar="CALLSIGN", help="ham mode: transmit this callsign as a station ID")
-    p.add_argument("--id-mode", choices=["cw", "ascii", "both"], default="cw",
-                   help="cw = Morse after frames; ascii = binary ASCII (AFSK) before the framing")
+    p.add_argument("--id-mode", choices=["cw", "ascii", "both", "ofdm"], default="cw",
+                   help="cw = Morse after frames; ascii = binary ASCII (AFSK) before the framing; "
+                        "ofdm = a RobustLink OFDM frame before the framing")
     p.add_argument("--id-interval", type=float, default=600.0, help="timer 1: ID at least this often, seconds")
     p.add_argument("--id-end-delay", type=float, default=5.0, help="timer 2: ID after this much quiet, seconds (0 = off)")
     p.add_argument("--debug-log", action="store_true", help="write debug.log (versions, settings, link events)")
@@ -693,7 +887,10 @@ def main(argv: list[str] | None = None) -> int:
                    help="record the audio we received / transmitted (time-aligned WAVs)")
     p.add_argument("--diag-dir", default=str(__import__("pathlib").Path.home() / "modemgui-diagnostics"),
                    help="where --debug-log / --capture-wav write their session folder")
-    control(p)
+    control(p); settings(p)
+    p = sub.add_parser("udp", help="UDP data port over OFDM without the desktop app (settings from --settings / --set)")
+    common(p, rx=True, tx=True); control(p); settings(p); p.set_defaults(fn=cmd_udp)
+    p.add_argument("--seconds", type=float, default=0, help="exit after this long (0 = until Ctrl-C)")
     p = sub.add_parser("gui", help="desktop app (needs PySide6)")
     p.add_argument("--rx"); p.add_argument("--tx"); p.set_defaults(fn=cmd_gui)
     p.add_argument("--autosend", help="transmit this text once the window is up (demo)")
@@ -793,6 +990,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--find-timeout", type=float, default=60.0, help="seconds to wait for the 86Box pty")
 
     a = ap.parse_args(argv)
+    a._argv = list(argv if argv is not None else sys.argv[1:])
     try:
         return a.fn(a, Registry())
     except AudioError as e:

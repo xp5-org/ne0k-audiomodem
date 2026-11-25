@@ -18,7 +18,6 @@ from __future__ import annotations
 import collections
 import contextlib
 import dataclasses
-import io
 import json
 import os
 import sys
@@ -30,7 +29,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import cpustats
+from . import cpustats, quietio
 from .events import Decoded, LinkEvent
 from .modemcfg import CssConfig
 from . import cca
@@ -88,13 +87,15 @@ def _enc_cfg(c: CssConfig, raw: bytes, base: Path) -> dict:
                 edge_taper_cycles=float(getattr(c, "edge_taper_cycles", 0.0)),
                 chunk_size=c.chunk_size, diff_encode=c.diff_encode, rs_t=c.rs_t,
                 crc_bytes=int(getattr(c, "crc_bytes", 4)),
+                last_flag=bool(getattr(c, "last_flag", False)),
                 conv_code=(None if c.conv_code in ('', 'none') else c.conv_code),
                 interleave_rows=c.interleave_rows, message_bytes=bytes(raw),
                 output=str(base) + ".wav", info_out=str(base) + "_i.json",
                 result_out=str(base) + "_e.json")
 
 
-SHORT_CHUNK = 2                    # a header-only css_modem packet (ACK, BEACON) is 2 bytes
+ACK_HOLD_FRAMES = 3                # longest an ACK waits for the receiver's transmission to end, in frame periods
+SHORT_CHUNK = 2                   # a header-only css_modem packet (ACK, BEACON) is 2 bytes
 
 
 def short_cfg(c: CssConfig) -> CssConfig | None:
@@ -114,9 +115,10 @@ def encode_packet(c: CssConfig, raw: bytes, tag: str = "tx", short: bool | None 
     sc = short_cfg(c)
     if sc is not None and (short if short is not None else len(raw) <= SHORT_CHUNK):
         c = sc
-    out = io.StringIO()
-    with contextlib.redirect_stdout(out), cpustats.stage("encode"):
-        enc.encode(_enc_cfg(c, raw, _work / tag))
+    with quietio.capture() as out, cpustats.stage("encode"):
+        res = enc.encode(_enc_cfg(c, raw, _work / tag))
+    if isinstance(res, dict) and res.get("status") == "error":
+        raise ValueError(f"css encode failed: {res.get('error')}")
     last_codec["enc"] = "c" if "ENC_BACKEND=c" in out.getvalue() else "python"
     with wave.open(str(_work / tag) + ".wav", "rb") as w:
         return (np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
@@ -216,6 +218,11 @@ def decode_samples(c: CssConfig, pcm: np.ndarray) -> list[Decoded]:
                     payload=pk["payload"], acq_s=acq,
                     sync_score=float(diag.get("sync_score") or 0.0),
                     grid_sps=frames[0].get("grid_sps"))]
+
+
+def _main_open(stream) -> bool:
+    """The receiver's main-geometry scanner has a transmission open."""
+    return any(sc.primary and sc.burst is not None for sc in getattr(stream, "scanners", ()))
 
 
 class CssLink:
@@ -347,8 +354,28 @@ class CssLink:
                           self.cfg.peer_id if dst is None else dst, f"DATA seq={seq} {len(payload)}B")
 
     def send_ack(self, dst: int, seq: int) -> float:
+        """An ACK skips carrier sense, but never keys while the receiver is inside a transmission: a packet can
+        be handed up while its sender is still on the air (no length field marks the last chunk)."""
         self._ensure_backend()
+        self._hold_while_receiving(f"ACK seq={seq}")
         return self._play(encode_ack(self.cfg, dst, seq), dst, f"ACK seq={seq}")
+
+    def _hold_while_receiving(self, what: str) -> None:
+        """Wait while the main-geometry scanner is inside a transmission, at most ACK_HOLD_FRAMES main frame periods:
+        a channel held longer than that is not one packet's remainder.  Only the main scanner: the short scanner
+        and the chirp tracker hold their ends a hang longer after every packet, and an ACK that waited on them
+        would come seconds late every time."""
+        st = self.stream
+        if st is None or not _main_open(st):
+            return
+        cap = ACK_HOLD_FRAMES * st.frame_syms * st.sps_eff / st.fs
+        t0 = time.monotonic()
+        self.log(f"css {what} held: the receiver is inside a transmission")
+        while _main_open(st) and not self._stop.is_set() and time.monotonic() - t0 < cap:
+            time.sleep(0.05)
+        held = time.monotonic() - t0
+        self.log(f"css {what} " + (f"released after {held:.1f}s" if not _main_open(st)
+                                   else f"sent anyway: the transmission is still open after {held:.1f}s"))
 
     def send_type(self, dst: int, mtype: int, seq: int, payload: bytes = b"",
                   detail: str = "") -> float:

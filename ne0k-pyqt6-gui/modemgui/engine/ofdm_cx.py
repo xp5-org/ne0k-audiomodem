@@ -496,13 +496,19 @@ class CxReceiver:
                 if rc == 0:
                     got = (i, d, info)
                     break
-                if rc == -5 and got is None:
-                    got = (None, d, info)     # demodulated, RS failed: remember the EVM
+                if rc == -5 and (got is None or info.evm < got[2].evm):
+                    # demodulated, RS failed: the frame is booked against the table its cells fit best,
+                    # the one it was most likely sent at.  The first table tried is the one that last
+                    # decoded, after an ARQ exchange the control demodulator, and the grader skips
+                    # base-table frames: a lost data frame booked there never moves the table.
+                    got = (None, d, info)
             ok = got is not None and got[0] is not None
             # a failed attempt is reported once the hit is settled; read its quality now, while that
             # table's cxdem state still holds this frame
             if same and self._held_bad is not None:
-                bad = self._held_bad          # the first failure: the preferred table, tried first
+                bad = self._held_bad          # the best fit before more samples arrived
+                if got is not None and not ok and got[2].evm < bad.evm:
+                    bad = self._report(h, a, got)
             else:
                 bad = self._report(h, a, got) if got is not None and not ok else None
             if not ok and later and not final:

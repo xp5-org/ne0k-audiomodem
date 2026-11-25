@@ -52,8 +52,12 @@ either a setuptools entry point in group `modemgui.connectors`, or a `.py` file
 in a directory on `MODEMGUI_PLUGIN_PATH` exposing `CONNECTORS = [YourClass]`.
 A plugin that fails to import is listed in `Registry.errors` and skipped.
 
-The contract is audio, not IQ: a PlutoSDR or network SDR connector owns the
-radio-side (de)modulation and presents mono float32 at the pipe rate. Not built yet.
+The contract is audio, not IQ, except for an I/Q session.  `pluto:URI,f=FREQ,region=ID` is a PlutoSDR as an I/Q
+device over libiio 0.x; the audio front end that would carry CSS and real OFDM over it is not built yet.  An RF
+sink carries `tx_gate_hint`, and the session then enforces the region's ISM TX rules: duty cycle, dwell, off-time,
+LBT and EIRP.  A new connector that drives a radio builds that hint with `audio/rfhint.make_hint`; any other TX
+address gets one from an `;rf:` suffix, such as `sd:3;rf:f=1.4M,mod=fm,dev=5k,pout=-30,region=lab-coax`.  See
+`PLUTO_ISM.md`.
 
 GNU Radio and libsdr are I/O types now -- `gr:HOST:PORT` audio on the GNU Radio medium, `rtlsdr:FREQ,g=GAIN`
 receive through rtl_fm; `PLAN.md` "I/O types" -- and the complex OFDM modem runs on `iq:` from the CLI,
@@ -135,8 +139,14 @@ modemgui/ui/       PySide6 only.  bridge.py drains the queue on a QTimer and emi
                    probe_view.py (BAT bar graphs), settings_dialog.py (generated from the
                    config dataclasses), appsettings.py (QSettings persistence)
 tests/test_layering.py   fails if anything outside ui/ imports Qt/pyqtgraph
-tests/test_ui.py         offscreen pytest-qt smoke tests (skipped without PySide6)
+tests/test_ui.py         offscreen pytest-qt smoke tests: needs PySide6, pyqtgraph and pytest-qt, skipped without
+                         any of them.  Run: QT_QPA_PLATFORM=offscreen /opt/venv/bin/python -m pytest -q tests/test_ui.py
 ```
+
+`test_ui.py` on 2026-11-25: 18 of 18 pass.  The mesh send test powers the modem on, uses `topology mesh` with
+`mesh_dst` pinned to its own id, and waits up to 240 s: over `loop:ab` a node hearing its own DATA can need 3
+tries before the ACK is decoded, from about 35 s to 120 s.  `test_open_file_source_and_close` failed once on a copy
+of the tree, so it may be timing-sensitive.
 
 Working now: device picker over every connector, unavailable ones explained under the
 pickers, settings persisted by address *and* name, Open/Close, loopback test, peak/clip/TX
@@ -160,6 +170,11 @@ Stubbed: the OFDM constellation, `PLAN.md` phase 5.
   the DSP backend.  PHY values are pushed into the reference handshake's `HS_OVERRIDES`, i.e.
   process-wide, and both ends must use the same ones.
 * **Persistence**: every setting is saved to QSettings when the dialog is accepted and at exit.
+  A named profile, the control port's `PROFILE SAVE` / `LOAD`, holds every section.  `LOAD` applies each key the
+  profile holds as saved; a key it lacks keeps its current value, never the default, so a profile written before a
+  setting existed, `general.carrier_detect` for one, leaves that setting alone: `engine/appconfig.py`
+  `merge_sections`.  File > Import and a `--settings` file at start still replace whole sections, so a missing key there
+  is the default.
   The window, dock layout, selected tab, the TX draft and the overlay toggle are restored too.
   Switching tabs never touches them.
 * **Diagnostics** menu: *Save debug log*, *Record received audio, WAV,*, *Record transmitted audio,
@@ -271,7 +286,16 @@ quiet for `hold_s`, then the BAT exchange and an `arq` OFDM link between the two
 goes unanswered, the handshake fails or the data is not ACKed, the node resends over CSS, stop-and-wait with a
 CSS ACK. OFDM links idle for `link_idle_s` are closed; there is no timed re-upgrade. The serial bridge for
 `--modem mesh` sends everything written to the pty to node `--dst` and writes whatever any node sends to it,
-`--mesh-phy css_only` skips OFDM. Tests use `mix:<net>/<node>`, a many-node in-memory medium whose sources
+`--mesh-phy css_only` skips OFDM.
+
+Where a GUI send goes is `engine/appconfig.py` `mesh_dst`: p2p, the configured peer; hub topologies, the hub; mesh, the
+pinned `general.mesh_dst` if set, else the strongest neighbour heard within 3 x `beacon_max_s`, else the most recently
+heard one, so a send never finds "no neighbour" while the neighbour list shows one.  It is None only while nobody
+has been heard.  `TEXT` and the `--autosend` hook share one queue per link, `engine/outbox.py`: a message sent before
+any neighbour is known waits for one instead of being dropped, every step is logged, and the status line shows
+where the message stands for 8 s.
+
+Tests use `mix:<net>/<node>`, a many-node in-memory medium whose sources
 hear the sum of all other nodes' sinks.
 
 Not ported from `meshmodem_node.py`: the conv-coded 48-byte mesh frame wrapper, data rides the same OFDM
@@ -279,32 +303,63 @@ frames as the point-to-point modes, and the multi-host test rig. Not done anywhe
 `MSG_BAND` is supported by the state machine but off, the C engine for modes other than `full`, a GUI tab for the
 link, over-the-air runs, everything was exercised on loop/mix buses and PulseAudio null sinks.
 
-#### CSS receive for long symbols -- `css.symbol_dur` > 0.25 s, `css.decoder pll_c`
+#### CSS receive -- `engine/css_longrx.py`, every symbol length
 
-`engine/css_longrx.py`. The C streaming PLL stops at 0.25 s symbols. Above that, the receiver used to record
-each burst and decode it cold after it ended, with no timing loop running meanwhile. Now the CSS clock is
-tracked live while the burst arrives, and stays tracked through every decode step:
+The CSS receiver is one continuous matched-filter receiver, at every `css.symbol_dur`.  It reads the dead air too,
+and decides itself where a transmission starts and ends: preamble, cadence and `end_sym`.  Sound level is only a
+carrier-sense input, never a gate.
 
-- The C chirp tracker -- `TrkStream`, the PLL bank -- runs on every sample, across bursts: per-station grids,
-  ppm against our clock, carrier sense.
-- Each burst gets a live session of `css_decoder.decode_longsym_mf`, fed sample by sample, re-acquired
-  per burst and seeded with the sender's last measured clock (`mf_grid_sps_seed`).
-- Tiers inside the session:
+- **Two scanners:** main for the full frame geometry, short for 2-byte header-only frames such as BEACON, ACK and
+  REQ.  A short frame is unpadded and delivered as soon as it decodes.
+- **The C chirp tracker:** `TrkStream`, the PLL bank, runs on every sample.  It keeps per-station grids, ppm
+  against our clock, and carrier sense.  `mf_grid_sps_seed` seeds each acquisition with the sender's last clock.
+- **The decoder:** `css_decoder.decode_longsym_mf`, fed sample by sample.  A whitener runs in front of it,
+  `mf_whiten`, against the median spectrum of the last 8 s.  When a frame is lost, the decoder searches the
+  symbols it collected for a real preamble and resumes there, `mf_lost_window_research`.  This keeps an ACK that
+  follows a DATA closely.
+- **Tiers inside the receiver:**
   1. the current symbol on the historic grid fit (t0, samples/symbol);
   2. each symbol searched in a predicted window with a 12-slice matched filter;
-  3. on a chunk CRC failure, a re-scan of that chunk's own audio: chase the least-confident symbols,
-     search each symbol over a whole symbol, refit the grid locally, try preamble offsets ±1, then
-     re-centre the live grid on the result (`mf_rescan`). Three in-doubt symbols in a row, weak or off
-     the grid, trigger a whole-symbol re-phase, at any symbol length, onto a strong, consistent chirp
-     train -- `mf_lost_syms`; an echo cannot trip it while the direct path is on-grid;
-  4. at burst end, a missing chunk number, a CRC failure tiers 1-3 did not fix, or fewer chunks than
-     the burst could hold re-scans the whole burst on the session thread, merged by chunk number;
-  5. still missing: the loss is declared -- `tier5` log line, `err` link event. A packet whose
-     unrecovered failure might be a trailing chunk is delivered with `ok=False`, never silently short.
+  3. on a chunk CRC failure, a re-scan of that chunk's own audio.  It chases the least-confident and the hottest
+     symbols, searches each symbol over a whole symbol, refits the grid locally, tries preamble offsets ±1, then
+     re-centres the live grid.  A chunk that passes only through a rescue must fit the packet's timing, and is
+     never a second copy of a short frame;
+  4. at the end of a transmission, a missing chunk number, an unfixed CRC failure, or too few chunks triggers a
+     re-scan of the whole transmission on the finisher thread, merged by chunk number;
+  5. if chunks are still missing, the loss is declared with a `tier5` log line and an `err` link event.  A packet
+     whose unrecovered failure might be a trailing chunk is delivered with `ok=False`, never silently short.
+- **ACKs and the last-chunk mark:** an ACK waits while the receiver is inside a transmission, at most 3 frame
+  periods.  Seq bit 7 marks a packet's last chunk, and every receiver reads it.  `css.last_flag`, default off, makes
+  the sender set it and the receiver drop an unmarked packet as cut.  Turn it on at every station at once.
 
-`INFO` shows the live clock in `css.cs` as `clock=<state> ppm=<grid> trk_ppm=<tracker>`. Tests:
-`tests/test_css_longrx.py` -- the BT/FM link's −529.6 ppm clock, a weak flipped symbol, 0.3-symbol sample
-slips inside a payload and inside a training run-in, two bursts, a dead fade through tiers 4-5, noise.
+`INFO` shows the live clock in `css.cs` as `clock=<state> ppm=<grid> trk_ppm=<tracker>`.
+
+Tests:
+- `tests/test_css_longrx.py`:
+  - the BT/FM link's −529.6 ppm clock;
+  - a weak flipped symbol;
+  - sample slips inside a payload and inside a training run-in;
+  - a dead fade through tiers 4-5, and noise;
+  - flip-rescue guards.
+- `tests/test_css_delivery.py`: delivery latency, every packet type in each geometry, and 5 receivers in one process.
+- `tests/test_css_ack_after_data.py`, `tests/test_css_ack_hold.py`, and `make mesh-order`, which runs the mesh modules
+  in fixture order.
+
+A transmission ends on weak symbols.  Right after a frame, a symbol more than `END_DROP_DB` (10 dB) under that
+frame's SNR counts as weak.  For a few seconds after a loud burst, the room whitener shapes the noise so that it
+reads just over the strong floor.
+
+Open defects are in `PLAN.md` under "CSS status".  In short:
+- several receivers in one process fall behind real time;
+- a header-only frame after exact digital silence is read only by a refit.
+
+A transmission also ends when its weak symbols begin where the other geometry's scanner read a frame end.  An ACK
+sent right behind a DATA is one transmission with it, and the main scanner collects the ACK as a main-length frame,
+so without this the DATA waited for the audio to stop.
+
+A live CRC failure counts against a packet only when no other frame explains it and it sits where that packet's
+trailing chunk would be.  A header-only frame read through the main geometry, or the real frame found inside a
+lost frame's window, explains it.
 
 #### Hub & spoke -- General > Topology `hub` / `hub_relay`, ofdm_only
 
@@ -360,6 +415,7 @@ once; one more is told `ERR busy: 4 control clients already connected` and disco
 | `INFO`, `LOG [n]` | `key=value` status dump -- audio, modem, link states, neighbours, serial counters, status bar text; the last n log lines |
 | `AUDIO OPEN <rx> [<tx>]`, `AUDIO CLOSE`, `DEVICES` | gui: open the sound devices, same addresses as `--rx/--tx` |
 | `POWER ON\|OFF`, `RESTART` | gui: the Start modem button. `RESTART` power-cycles so pending settings apply, and reopens the serial port if it was open |
+| `PROFILE LIST\|SAVE\|LOAD\|SHOW\|DELETE <name>` | gui: named snapshots of every section plus the mixer volumes. `LOAD` applies the keys the profile holds; a key it lacks keeps its current value. Saved at once; a running modem picks them up at `RESTART` |
 | `PORT OPEN\|CLOSE`, `IDENT`, `TEXT <msg>`, `SAVE` | gui: the virtual serial port, send ID now, one message on the mesh link, persist settings |
 | `HELP`, `QUIT` | |
 
@@ -457,7 +513,7 @@ containing `c/rs255.c`, `OFDM/c`, `CSS/c`; override with `make REF=/path/to/test
 ## Ham mode -- station identification
 
 Off by default.  **Ham > Ident settings** (or Settings > Ham ID) sets the callsign and two timers; **Ham > Send ID now**
-(Ctrl+I) sends one on demand.  The CLI `serial` command takes `--ident CALL --id-mode cw|ascii|both
+(Ctrl+I) sends one on demand.  The CLI `serial` command takes `--ident CALL --id-mode cw|ascii|both|ofdm
 --id-interval S --id-end-delay S`.
 
 | Setting | Meaning |
@@ -467,14 +523,26 @@ Off by default.  **Ham > Ident settings** (or Settings > Ham ID) sets the callsi
 | Mode `cw` | Morse -- `DE <CALL>`, wpm and tone settable -- *after* the frame, `cw_gap_s` of silence first. |
 | Mode `ascii` | Binary-coded ASCII in *front* of the framing: AFSK 2200/1200 Hz, 8N1 LSB-first, `SYN SYN STX "DE <CALL>" ETX`, then `ascii_gap_s` of silence. 110/300/600 baud. |
 | Mode `both` | ASCII in front, CW after. |
+| Mode `ofdm` | An OFDM frame of its own in *front* of the framing, behind the key-up lead tone, then `ascii_gap_s` of silence: the handshake modem's RobustLink message `MSG_IDENT`, type 13, body = the callsign, 1-12 of A-Z 0-9 / -. For OFDM links. |
 
 Both gaps are longer than the receivers' burst-end quiet time on purpose: the peer sees the ID as a burst of its own,
-recognises it -- CW or ASCII; logged as `ident heard`, shown as an overlay event -- and does not count it as a decode error,
+recognises it -- CW, ASCII or OFDM, behind a key-up lead tone or not; logged as `ident heard`, shown as an overlay event -- and does
+not count it as a decode error,
 and the data frame decodes exactly as without ham mode.
 
+The OFDM ID always goes at the most robust RobustLink step, one BPSK bit spread over every carrier of the handshake
+band, G = 1, about 37 bps at 48 kHz, whatever the link negotiated: the ID is for whoever is listening, on whatever
+path they have, so it is sized for the worst receiver.  A 12-character callsign is about 7.2 s on the air, a
+6-character one 5.9 s, plus the key-up lead; it decodes under white noise as loud as the signal.  Any OFDM receiver -- the handshake
+listener, an undecodable half window, the one-way and full-duplex listeners, the mesh receiver, the c89 app's
+burst listener -- decodes it, logs `ident heard (ofdm): DE <CALL>` and never hands it to the handshake or the data
+plane.  A callsign the frame cannot carry goes as binary ASCII instead.  CSS links do not decode it.
+
 OFDM half duplex has no slack for in-line audio, so a due ID takes one of our TX windows instead of the frame, the frame
-goes out in the next window.  CW longer than the window falls back to ASCII; if neither fits, only the end-of-transmission
-timer can send it, lengthen `window_s`.  The handshake probe/BAT exchange is never wrapped.
+goes out in the next window; the slot holds the key-up lead and the ID.  CW or the OFDM ID longer than the window
+falls back to ASCII; if neither fits, only the end-of-transmission timer can send it, lengthen `window_s`.  With the
+default 5 s window the OFDM ID does not fit, so the half link sends it before its handshake bursts and at the end of
+transmission, and binary ASCII in a window slot.  The handshake probe/BAT exchange is never wrapped.
 
 The operator is responsible for meeting the ID rules of their licence -- callsign format, interval, permitted ID
 methods; some services require the ID code to be publicly documented, which is the paragraph above.

@@ -21,11 +21,14 @@
 #include "css_mfrx.h"
 
 #define CSL_MAX_PKT 512
+#define CSL_SEQ_LAST 0x80         /* seq bit 7: the packet's last chunk */
+#define CSL_SEQ_CHUNKS 128        /* chunk numbers beside the mark: a packet's frame limit */
 
 typedef struct {
     int    fs;
     double f_min, f_max, dur, gap_frac, taper_cyc;
     int    chunk, crc, diff, rs_t, conv, ilv, short_frames, hear_own;
+    int    last_flag;            /* mark each packet's last chunk (seq bit 7); a packet without the mark is cut */
     double hang_s;
 } csl_cfg;
 

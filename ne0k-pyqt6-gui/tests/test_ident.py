@@ -277,3 +277,63 @@ def test_heard_cw_id_survives_a_jitter_buffer_insert_inside_an_element():
             if got != ("cw", "DE KTQ4U"):
                 bad.append((at, n, got))
     assert not bad, bad[:5]
+
+
+# -- id_mode ofdm: MSG_IDENT on RobustLink at the most robust step ------------------------------------------
+
+HAM_BAND = (200.0, 2700.0)
+
+
+@pytest.mark.parametrize("call", ["N0CALL", "VK2ABC/P1234", "DL1-ABCDEFGH"])
+def test_ofdm_id_frame_carries_a_12_character_callsign_through_noise(call):
+    """The OFDM ID is MSG_IDENT at G = 1 on the ham band: a callsign of up to 12 characters decodes at 0 dB
+    in-band SNR, with silence round it, and the end it reports is past the frame."""
+    from modemgui.engine.ident import decode_ofdm_id, ofdm_id_air_s, ofdm_id_frame
+    pcm = ofdm_id_frame(call, FS, HAM_BAND, 0.6)
+    lo, hi = ofdm_id_air_s(FS, HAM_BAND)
+    assert lo <= len(pcm) / FS <= hi <= 9.0
+    rng = np.random.default_rng(len(call))
+    x = np.concatenate([np.zeros(FS // 2), pcm, np.zeros(FS)])
+    x = x + rng.standard_normal(len(x)) * float(np.std(pcm))
+    got = decode_ofdm_id(x, FS, HAM_BAND)
+    assert got is not None and got[0] == call.upper()
+    assert FS // 2 + len(pcm) - FS // 4 <= got[1] <= FS // 2 + len(pcm) + FS
+
+
+def test_ofdm_id_is_always_the_robust_step_and_checks_the_callsign():
+    from modemgui.engine.ofdm_link import _imports
+    H = _imports()[0]
+    assert H.MSG_IDENT in H.HS_RL_ALWAYS_ROBUST and H._MSG_NAMES[H.MSG_IDENT] == "IDENT"
+    assert H.ident_body(" vk2abc/p ") == b"VK2ABC/P"
+    for bad in ("", "ABCDEFGHIJKLM", "N0 CALL", "N0CALL!"):
+        with pytest.raises(ValueError):
+            H.ident_body(bad)
+    assert H.ident_call(b"N0CALL") == "N0CALL" and H.ident_call(b"n0call") is None and H.ident_call(b"") is None
+    # a message of another type is not an ID
+    from modemgui.engine.ident import decode_ofdm_id
+    other = H.make_msg_audio(FS, H.MSG_BEACON, 0, b"N0CALL", HAM_BAND)
+    assert decode_ofdm_id(np.concatenate([np.zeros(FS // 2), other, np.zeros(FS // 2)]), FS, HAM_BAND) is None
+
+
+def test_identifier_ofdm_mode_keys_up_and_the_peer_logs_de_call():
+    """Identifier in id_mode ofdm: the standalone ID is the key-up lead tone and the frame; a frame carries it in
+    front, ascii_gap_s before the frame; hear_ofdm logs 'DE <CALL>' once: a second listener's copy is a duplicate."""
+    from modemgui.engine.ident import after_keyup
+    s = Session(Registry(), FS, 1024)
+    idt = Identifier(s, HamConfig(enabled=True, callsign="VK2ABC/P1234", id_mode="ofdm", id_interval_s=600))
+    idt.ofdm_band = HAM_BAND
+    lead = idt.ofdm()
+    bare = idt.ofdm(lead=False)
+    k = after_keyup(lead, FS)
+    assert abs(k - (len(lead) - len(bare))) <= FS // 20 and len(lead) - len(bare) >= FS
+    frame = np.full(FS, 0.1, np.float32)
+    out = idt.wrap(frame)
+    assert len(out) == len(lead) + int(idt.cfg.ascii_gap_s * FS) + len(frame)
+    assert [m for _, m, _ in idt.sent] == ["ofdm"]
+    peer, logged = Identifier(s), []
+    peer.log = logged.append
+    x = np.concatenate([np.zeros(FS // 4), lead, np.zeros(FS // 2)])
+    assert peer.hear_ofdm(x, FS, HAM_BAND) is not None
+    assert peer.hear_ofdm(x, FS, HAM_BAND) is not None        # decoded again, logged once
+    assert [h[1:] for h in peer.heard] == [("ofdm", "DE VK2ABC/P1234")]
+    assert logged == ["ident heard (ofdm): DE VK2ABC/P1234"]

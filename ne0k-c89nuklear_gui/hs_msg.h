@@ -4,13 +4,13 @@
  *
  * Port of ofdm_handshake.py, function for function:
  *   pack_msg / unpack_msg     [type][proof u16 BE][crc16(body) u16 BE][body]; unpack accepts the
- *                             _MSG_NAMES types (1..12) with a matching body CRC, like Python
+ *                             _MSG_NAMES types (1..13) with a matching body CRC, like Python
  *   hs_msg_cfg                HS_BAND + the OFDM page overrides, n_fft forced to HS_MSG_NFFT (1024)
  *   geometry_step_cap         ladder ceiling from carriers-per-group and CP seconds against HS_BAND
  *   bootstrap_groups          G for a sender with no tx table (step 2, geometry-capped)
  *   fast_groups_for           G from the sender's own RAW tx table (live carriers per interleaved group
  *                             >= 6, ladder 1/2/4/8, geometry-capped)
- *   make_msg_audio            G = 1 for HS_RL_ALWAYS_ROBUST {4,6,7,8,9}, else fast_groups_for when the
+ *   make_msg_audio            G = 1 for HS_RL_ALWAYS_ROBUST {4,6,7,8,9,13}, else fast_groups_for when the
  *                             table is known, else bootstrap_groups; RobustLink(ecc 10) .encode with
  *                             the class defaults (n_lead 22, fec rs).  Unscaled, as Python returns it.
  *   try_decode_msg (one rate) RobustLink.decode acq="strong": sign-matched scan over the 40 strongest
@@ -19,6 +19,7 @@
  *                             fast_ok is 0), track resync, mrc white; then unpack_msg.
  *   scale_hs_tx               probe peak = amplitude; anything else RMS-matched to the probe, peak
  *                             clamped at 0.9.
+ *   ident_body / ident_call   MSG_IDENT = 13, the ham station ID: body = the callsign, 1..12 of A-Z 0-9 / -
  * NOT ported: the 44.1 kHz trial of try_decode_msg (c89 runs 48 kHz only).
  */
 #ifndef NE0K_HS_MSG_H
@@ -28,6 +29,8 @@
 #define HSM_N_LEAD     22
 #define HSM_MSG_NFFT   1024
 #define HSM_MAX_MSG    245      /* one RS block (255 - ecc): reedsolo chunks longer payloads */
+#define HSM_MSG_IDENT  13       /* MSG_IDENT: ham station ID, always G = 1 */
+#define HSM_IDENT_MAX  12       /* IDENT_MAX_CALL */
 
 typedef struct {
     int    fs, pilot_spacing;
@@ -62,6 +65,11 @@ long hsm_tx_build(hsm *m, const unsigned char *msg, int len, int groups, double 
 /* the newest max_capture samples of cap are searched; returns the message length (>= 5, out holds the
    packed message, unpack_msg already passed) or 0 */
 int  hsm_rx(hsm *m, const double *cap, long n, int fast_ok, unsigned char *out, int out_cap, hsm_rx_info *inf);
+
+/* ident_body: call trimmed and upper-cased into out[HSM_IDENT_MAX]; its length, or -1 (empty, too long, a character
+   outside A-Z 0-9 / -).  ident_call: the callsign of a MSG_IDENT body into call[HSM_IDENT_MAX + 1]; 0, or -1 */
+int  hsm_ident_body(const char *call, unsigned char *out);
+int  hsm_ident_call(const unsigned char *body, int len, char *call);
 
 double hsm_rms_peak_ratio(const double *a, long n);                    /* probe_rms_ratio of the probe audio */
 /* scales a[] in place; returns the scale (0 for silence) and sets *clamped when the 0.9 peak clamp bit */

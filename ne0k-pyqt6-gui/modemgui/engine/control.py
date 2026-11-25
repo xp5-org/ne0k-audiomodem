@@ -147,32 +147,66 @@ class ControlHost:
 
 
 class EngineHost(ControlHost):
-    """``modemgui serial``: the port and the link config it was started with.  The link is built once from the
-    command line, so the config is readable here but changed only by restarting the process."""
+    """``modemgui serial`` / ``udp``: the port and the settings it was built from.  ``SET`` stores a value and answers
+    ``pending-restart``; ``RESTART`` rebuilds the port from the stored settings, which reopens the pty.  A host made
+    without ``rebuild`` keeps the old read-only behaviour."""
 
     name = "serial-cli"
 
-    def __init__(self, bridge, cfgs: dict) -> None:
-        self.bridge, self.cfgs = bridge, cfgs
+    def __init__(self, bridge, cfgs: dict, rebuild=None, name: str = "serial") -> None:
+        self.bridge, self.cfgs, self.rebuild = bridge, cfgs, rebuild
+        self.name = name + "-cli"
+        self.pending: list[str] = []
 
     def serial(self):
-        return self.bridge
+        from .serialbridge import SerialBridge
+        return self.bridge if isinstance(self.bridge, SerialBridge) else None
 
     def sections(self) -> dict:
         return dict(self.cfgs)
 
     def set_param(self, section: str, key: str, value) -> str:
-        raise ControlError("the serial CLI builds its link once from the command line: restart it with new "
-                           "options (or use 'modemgui gui --control-port' for live settings)")
+        if self.rebuild is None:
+            raise ControlError("the serial CLI builds its link once from the command line: restart it with new "
+                               "options (or use 'modemgui gui --control-port' for live settings)")
+        from . import ofdmgrid
+        cur = self.cfgs[section]
+        if section == "ofdm" or (hasattr(cur, "n_fft") and hasattr(cur, "freq_lo")):
+            try:
+                new = ofdmgrid.validate_set(cur, key, value)
+            except ofdmgrid.GridError as ex:
+                raise ControlError(str(ex)) from None
+        else:
+            new = dataclasses.replace(cur, **{key: value})
+        self.cfgs[section] = new
+        if f"{section}.{key}" not in self.pending:
+            self.pending.append(f"{section}.{key}")
+        return "pending-restart"
 
     def info(self):
         br = self.bridge
-        return [("link", type(br.link).__name__)]
+        link = getattr(br, "link", None)
+        return [("link", type(link).__name__ if link is not None else type(br).__name__),
+                ("settings.pending", ",".join(self.pending) or "-")]
+
+    def _restart(self, rest: str) -> str:
+        old = self.bridge
+        try:
+            old.stop()
+        except Exception:
+            pass
+        self.bridge = self.rebuild(self.cfgs)
+        done, self.pending = self.pending, []
+        return f"restarted, applied {len(done)} pending setting(s)"
 
     def actions(self) -> dict:
         from . import batstore
-        return {"BAT": ("LIST | GET [peer] | CLEAR  the BATs this modem measured from its peers' probes "
+        acts = {"BAT": ("LIST | GET [peer] | CLEAR  the BATs this modem measured from its peers' probes "
                         "(GET = saved-BAT JSON on one line); PUT needs the GUI host", direct(batstore.command))}
+        if self.rebuild is not None:
+            acts["RESTART"] = ("  rebuild the port from the current settings so pending SETs apply (reopens the pty)",
+                               self._restart)
+        return acts
 
 
 # -- server -------------------------------------------------------------------

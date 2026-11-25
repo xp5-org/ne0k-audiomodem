@@ -166,6 +166,147 @@ class _Page(QWidget):
                 form.addRow(label, w)
 
 
+RF_TAB = ("rf", "RF / TX Rules")
+
+
+def choice_list(d: dict) -> list[str]:
+    """A choice parameter's values: its own list, or the regions / access modes of the rules file now."""
+    if d.get("choices"):
+        return list(d["choices"])
+    from ..engine import txrules
+    sets = txrules.rulesets()
+    if d.get("choices_from") == "regions":
+        return list(sets)
+    return sorted({a.mode for rs in sets.values() for sb in rs.sub_bands for a in sb.access})
+
+
+class RfPage(QWidget):
+    """RF / TX rules page, built when the dialog opens from txrules/rf_params.json: one group box per group of
+    the file, one row per parameter, so a parameter added to the file shows here with no code change.  Values are
+    kept as text and checked by audio/rfhint.check_values; nothing on the page knows a parameter by name."""
+
+    def __init__(self, values: dict) -> None:
+        super().__init__()
+        from ..audio import AudioError, rfhint
+        self.rfhint, self.w = rfhint, {}
+        col = QVBoxLayout(self); col.setContentsMargins(0, 0, 0, 0)
+        self.describe = QCheckBox("Describe the TX device here"); self.describe.setObjectName("rf_describe")
+        self.describe.setToolTip("On: these values describe what a TX device that cannot describe itself puts on "
+                                 "air, a sound card into an FM exciter, a GNU Radio or iq: socket to a real radio; "
+                                 "an ;rf: suffix on the TX address still wins.  Off: only region, access and margin "
+                                 "apply, to transmitters that describe themselves, such as pluto:.")
+        about = QLabel("ISM TX rules for RF transmitters.  The fields come from rf_params.json and the regions from "
+                       "ism_rules.json; both are read when this dialog opens.")
+        about.setWordWrap(True); about.setObjectName("rf_about")
+        col.addWidget(about); col.addWidget(self.describe)
+        self.problem = QLabel(""); self.problem.setObjectName("rf_problems"); self.problem.setWordWrap(True)
+        self.problem.setStyleSheet("color:#c62828")
+        self.preview = QLabel(""); self.preview.setObjectName("rf_preview"); self.preview.setWordWrap(True)
+        self.preview.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.preview.setStyleSheet("font-family: monospace")
+        try:
+            pf = rfhint.param_file()
+        except (AudioError, OSError) as e:
+            self.ok = False
+            self.problem.setText(str(e)); col.addWidget(self.problem)
+            self._values = dict(values)
+            return
+        self.ok, self._values = True, dict(values)
+        forms: dict[str, QFormLayout] = {}
+        for g in pf["groups"]:
+            box = QGroupBox(g); forms[g] = QFormLayout(box); col.addWidget(box)
+        for d in pf["params"]:
+            w = self._widget(d)
+            w.setObjectName("rf_" + d["key"])
+            tip = d.get("help", "")
+            w.setToolTip(tip)
+            label = QLabel(d["label"]); label.setToolTip(tip); label.setObjectName("rf_" + d["key"] + "_label")
+            forms[d["group"]].addRow(label, w)
+            self.w[d["key"]] = (d, w)
+        col.addWidget(QLabel("Transmitter description sent to the session:"))
+        col.addWidget(self.preview); col.addWidget(self.problem)
+        self.load(values)
+        self.describe.toggled.connect(self.refresh)
+        for d, w in self.w.values():
+            sig = (w.toggled if isinstance(w, QCheckBox) else w.currentIndexChanged if isinstance(w, QComboBox)
+                   else w.textChanged)
+            sig.connect(self.refresh)
+        self.refresh()
+
+    @staticmethod
+    def _widget(d: dict):
+        kind = d["kind"]
+        if kind == "flag":
+            return QCheckBox()
+        if kind == "choice":
+            w = QComboBox(); w.addItem("", "")
+            try:
+                items = choice_list(d)
+            except Exception as e:           # a bad rules file must not take the dialog down
+                items = []
+                w.setToolTip(f"choices unavailable: {e}")
+            for c in items:
+                w.addItem(c, c)
+            return w
+        w = QLineEdit()
+        if kind == "number":
+            lo, hi = d.get("lo"), d.get("hi")
+            hint = f"{lo:g} .. {hi:g}" if lo is not None and hi is not None else ""
+            if d.get("si"):
+                hint += ", k M G allowed"
+            if "default" in d:
+                hint = f"default {d['default']:g}; " + hint
+            w.setPlaceholderText(hint.strip(", "))
+        elif "default" in d:
+            w.setPlaceholderText(f"default {d['default']}")
+        return w
+
+    def load(self, values: dict) -> None:
+        if not self.ok:
+            return
+        v = self.rfhint.normalize(values)
+        self.describe.setChecked(bool(v.get(self.rfhint.DESCRIBE)))
+        for key, (d, w) in self.w.items():
+            x = v.get(key)
+            if isinstance(w, QCheckBox):
+                w.setChecked(bool(x))
+            elif isinstance(w, QComboBox):
+                i = w.findData("" if x is None else str(x))
+                if i < 0 and x:                  # a saved value the current file no longer offers: keep it visible
+                    w.addItem(str(x), str(x)); i = w.count() - 1
+                w.setCurrentIndex(max(i, 0))
+            else:
+                w.setText("" if x is None else (f"{x:.12g}" if isinstance(x, float) else str(x)))
+
+    def values(self) -> dict:
+        if not self.ok:
+            return dict(self._values)
+        out = dict(self._values)              # keys the file no longer lists keep their saved value
+        out[self.rfhint.DESCRIBE] = self.describe.isChecked()
+        for key, (d, w) in self.w.items():
+            out[key] = (w.isChecked() if isinstance(w, QCheckBox) else w.currentData() if isinstance(w, QComboBox)
+                        else w.text().strip())
+        return self.rfhint.normalize(out)
+
+    def problems(self) -> list[str]:
+        if not self.ok:
+            return [self.problem.text()]
+        try:
+            return self.rfhint.check_values(self.values())
+        except Exception as e:
+            return [f"{type(e).__name__}: {e}"]
+
+    def refresh(self, *_a) -> None:
+        errs = self.problems()
+        self.problem.setText("\n".join(errs))
+        try:
+            sv = self.rfhint.session_values(self.values())
+        except Exception:
+            sv = {}
+        text = sv.get("tx_rf") or "(not describing a TX device)"
+        self.preview.setText(f";rf:{text}" if sv.get("tx_rf") else text)
+
+
 class SettingsDialog(QDialog):
     def __init__(self, app: AppSettings, parent=None, page: str | None = None, io=None) -> None:
         super().__init__(parent)
@@ -199,6 +340,9 @@ class SettingsDialog(QDialog):
             sc = QScrollArea(); sc.setWidgetResizable(True); sc.setWidget(inner)
             lay.addWidget(sc, 1)
             tabs.addTab(holder, title)
+        self.rf = RfPage(getattr(app, "rf", {}) or {})
+        sc = QScrollArea(); sc.setWidgetResizable(True); sc.setWidget(self.rf)
+        tabs.addTab(sc, RF_TAB[1])
         for sect in self.pages.values():
             sect.load(sect._cfg)
         sched_at = [k for k, _t, _p in TABS].index("sched")
@@ -210,7 +354,7 @@ class SettingsDialog(QDialog):
         g["keyup_lead_s"].setEnabled(g["keyup_tone"].isChecked())
         self.pages["css"].preset.currentTextChanged.connect(self._css_preset)
         self.pages["ofdm"].preset.currentTextChanged.connect(self._ofdm_preset)
-        keys = [k for k, _t, _p in TABS]
+        keys = [k for k, _t, _p in TABS] + [RF_TAB[0]]
         page = PAGE_ALIASES.get(page, page)
         if page not in keys:                 # a section name: the first page that shows it
             page = next((k for k, _t, parts in TABS if any(s == page for s, _g in parts)), None)
@@ -342,11 +486,24 @@ class SettingsDialog(QDialog):
 
     def _defaults(self) -> None:
         """Restore Defaults: only the fields on the page in front."""
+        if self.tabs.currentIndex() >= len(TABS):
+            self.rf.load({})
+            return
         for sec, names in self.tab_names[TABS[self.tabs.currentIndex()][0]]:
             self.pages[sec].load(self.pages[sec].cls(), only=names)
 
+    def accept(self) -> None:
+        """OK stays on the RF page while its values cannot be used, and says why there."""
+        errs = self.rf.problems()
+        if errs and self.rf.ok:
+            self.tabs.setCurrentIndex(len(TABS))
+            self.rf.refresh()
+            return
+        super().accept()
+
     def apply(self) -> None:
         """Copy the edited values into the AppSettings the dialog was built from."""
+        self.app.rf = self.rf.values()
         for key, sect in self.pages.items():
             setattr(self.app, key, sect.config())
         g, o = self.app.general, self.app.output     # the CSS / OFDM copies that are not shown follow these

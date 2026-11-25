@@ -75,7 +75,6 @@ from __future__ import annotations
 import collections
 import contextlib
 import importlib.util
-import io
 import os
 import random
 import sys
@@ -87,7 +86,7 @@ from pathlib import Path
 import numpy as np
 
 from .events import ProbeReport, LinkEvent
-from . import carrier_schedule, cpustats
+from . import carrier_schedule, cpustats, quietio
 from .ident import KEYUP_TONE_HZ
 from .modemcfg import OfdmConfig
 from . import cca
@@ -132,7 +131,7 @@ PRQ_MAGIC = b"PRQ1"
 PRQ_SENDS = 3                       # a re-probe request is sent this many times while no probe is heard
 _TESTS = Path(os.environ.get("MODEMGUI_TESTS_DIR",
                              Path(__file__).resolve().parents[3] / "audiotestserver" / "tests"))
-_dsp_lock = threading.Lock()        # redirect_stdout is process-global: one DSP call at a time
+_dsp_lock = threading.Lock()        # one reference-DSP call at a time
 
 
 def _imports():
@@ -174,6 +173,7 @@ def _stage_wrap(mod) -> None:
 KEYUP_LEAD_S = 2.0       # sacrificial lead-in on every key-up (channel=radio): the transmitter's PTT attack, the far
                          # squelch / PL decode, and an RTP/SIP leg (jitter buffer, talkspurt restart) all eat the first
                          # ~1.5 s of a burst; a frame that starts there loses its sync
+ID_SPAN_TOL_S = 0.3      # an OFDM ID's burst span against its airtime: the 50 ms burst gate and a channel's echo tail
 KEYUP_IDLE_S = 0.0       # was 4.0: a station that keyed again 1.2-4 s after its own last burst (the short ACK right
                          # after a DATA) went out with no lead tone at all.  OWN_GAP_S below means every burst is a
                          # new key-up (the PTT dropped between them), so on a radio each one gets its lead.
@@ -194,6 +194,13 @@ def _keyup_lock(session) -> threading.Lock:
         return lk
 
 
+def keyup_lead(session) -> float:
+    """Seconds of lead tone keyup() puts in front of a burst: 0 when the session has keyup_tone off."""
+    if not getattr(session, "keyup_tone", True):
+        return 0.0
+    return max(0.0, float(getattr(session, "keyup_lead_s", KEYUP_LEAD_S)))   # OfdmConfig.keyup_lead_s
+
+
 def keyup(session, audio: np.ndarray, fs: int, lead_s: float | None = None, idle_s: float | None = None) -> np.ndarray:
     """Prefix ``audio`` with a steady tone when this session has not transmitted for ``idle_s``, like a radio's
     key-up preamble, so a re-timed burst start lands on throw-away audio.  Waits until our previous burst ended
@@ -202,9 +209,7 @@ def keyup(session, audio: np.ndarray, fs: int, lead_s: float | None = None, idle
 
     ``session.keyup_tone`` False (OfdmConfig.channel = line: SIP / dialup / fax-modem audio, no PTT, no PL) drops
     the lead tone; the OWN_GAP_S spacing and the transmit-end mark stay, the receivers' burst gate needs them."""
-    lead = getattr(session, "keyup_lead_s", KEYUP_LEAD_S) if lead_s is None else lead_s   # OfdmConfig.keyup_lead_s
-    if not getattr(session, "keyup_tone", True):
-        lead = 0.0
+    lead = keyup_lead(session) if lead_s is None else (lead_s if getattr(session, "keyup_tone", True) else 0.0)
     idle = KEYUP_IDLE_S if idle_s is None else idle_s
     with _keyup_lock(session):
         while True:
@@ -277,7 +282,7 @@ def apply_phy(c: OfdmConfig) -> dict:
 def _quiet(what: str = "dsp"):
     """The reference modules print a progress line per call; keep them out of the CLI log.  ``what`` is the CPU stage
     the call is charged to ("decode" / "encode", cpustats.py), timed inside the lock so waiting for it is not counted."""
-    with _dsp_lock, cpustats.stage(what), contextlib.redirect_stdout(io.StringIO()):
+    with _dsp_lock, cpustats.stage(what), quietio.capture():
         yield
 
 
@@ -317,6 +322,7 @@ class _Capture:
         self.cs = sense if sense is not None else cs   # carrier sense before keying up: cca.Presence (cs_for) or None
         self.level = level                  # level carrier sense: the threshold follows the room floor (None = fixed)
         self.muted = False                  # set by the caller before add(): this block is our own TX, muted
+        self.rx_until = 0                   # sample index: until here the receiver is decoding a frame of ours
         self._lv_rem = np.zeros(0, np.float32)
         self._lv_mut = 0                    # muted samples in _lv_rem
         self._lv_busy = False
@@ -357,13 +363,17 @@ class _Capture:
             if len(self._lv_rem) == win:
                 if not self._lv_mut:
                     rms = float(np.sqrt(np.mean(self._lv_rem.astype(np.float64) ** 2)))
-                    self._lv_busy = rms > lv.update(rms, self._lv_busy)
+                    frame = self.n - (n - i) <= self.rx_until
+                    self._lv_busy = rms > lv.update(rms, self._lv_busy, frame)
                 self._lv_rem = np.zeros(0, np.float32)
                 self._lv_mut = 0
 
     def cs_busy(self, look_s: float, fixed: float) -> bool:
         """Carrier sense before keying up: one of our symbols in the last ``look_s`` (cs), else (cs_mode level) the
-        level over the room-floor threshold ``thr(fixed)``."""
+        level over the room-floor threshold ``thr(fixed)``.  Busy too while the receiver is decoding a frame of ours
+        that is still on the air, rx_until: a stream outlasts the level floor's hold_s, 2026-11-23."""
+        if self.n <= self.rx_until:
+            return True
         if self.cs is not None:
             return self.cs.busy(look_s)
         x = self.get(self.n - int(look_s * self.fs))
@@ -464,6 +474,8 @@ class OfdmLink:
         self.rx_gate = None             # f() -> bool: may a responder act on a probe heard NOW (its pair's window)
         self.on_retry = None            # f(k): window resent for the k-th time
         self._id_seen: set[int] = set()
+        self._id_checked: set[int] = set()          # handshake: burst starts already judged by _hear_ids
+        self._id_at: list[tuple[int, int]] = []     # capture spans of OFDM IDs already logged: never logged twice
         self.on_stream = None           # f(ok, nbytes): a stream burst ended (listener side)
         self.rx_filter = None           # test hook: f({"seq","ack","len"}) -> False drops the frame
         self.shared_rx = False          # True (mesh): once up, frames come from the node's one MeshReceiver via
@@ -514,6 +526,9 @@ class OfdmLink:
         self._tail: bytes | None = None
         self._band = (c.freq_lo, c.freq_hi)
         self._tx_band = self._rx_band = self._band      # sub-bands once up in full mode
+        idt = getattr(session, "ident", None)
+        if idt is not None:                             # id_mode ofdm: the ID frame rides the handshake geometry
+            idt.ofdm_band, idt.ofdm_amp = self._band, float(c.amplitude)
         self._filt = None                               # (far_cfg, my_cfg) in full mode
         self._cdx = None                                # C duplex engine (backend "cdx", mode full)
         self._ec = None                                 # echo canceller (mode full, duplex ec)
@@ -710,16 +725,36 @@ class OfdmLink:
         return spans
 
     def _is_ident(self, span: tuple[int, int]) -> bool:
-        """Another station's ID burst (CW or binary ASCII) is not ours to decode."""
+        """Another station's ID burst (CW, binary ASCII or the OFDM ID frame) is not ours to decode.
+
+        An ID behind a key-up lead tone, such as a half window's ID slot or an OFDM ID, is judged on the audio after it.
+        A burst with no lead is judged whole, its tail past KEYUP_LEAD_S looking narrowband on its own too: note_heard's
+        tail_from.  A burst as long as an OFDM ID frame is tried as MSG_IDENT last."""
+        from .ident import after_keyup, ofdm_id_air_s
         idt = self.session.ident
         a, b = span
-        dur_s = (b - a) / self.cfg.fs
+        fs = self.cfg.fs
+        dur_s = (b - a) / fs
         if not (0.25 <= dur_s <= 30.0) or a in self._id_seen:
             return a in self._id_seen
-        # every real OFDM frame is keyup()-prefixed (same span, no gap); a genuine CW/ASCII id
-        # never is (send_now plays it raw) -- see note_heard's tail_from.
-        tail_from = int(KEYUP_LEAD_S * self.cfg.fs) if dur_s > KEYUP_LEAD_S else None
-        hit = idt.note_heard(self._cap.get(a, b), self.cfg.fs, tail_from=tail_from)
+        x = self._cap.get(a, b)
+        k = after_keyup(x, fs)
+        if k and len(x) - k >= fs // 4:
+            hit = idt.note_heard(x[k:], fs)
+        else:
+            tail_from = int(KEYUP_LEAD_S * fs) if dur_s > KEYUP_LEAD_S else None
+            hit = idt.note_heard(x, fs, tail_from=tail_from)
+        if not hit and self._id_logged(a, b):
+            return True
+        if not hit:
+            lo, hi = ofdm_id_air_s(fs, self._band)
+            lead = keyup_lead(self.session)
+            # an ID is a few exact lengths, behind our key-up lead or none: anything else, the probe included, is not one
+            if lo - ID_SPAN_TOL_S <= dur_s <= hi + ID_SPAN_TOL_S or lo + lead - ID_SPAN_TOL_S <= dur_s <= hi + lead + ID_SPAN_TOL_S:
+                with _quiet("decode"):
+                    hit = idt.hear_ofdm(self._cap.get(a - int(0.2 * fs), b + int(0.3 * fs)), fs, self._band) is not None
+                if hit:
+                    self._id_at.append((a, b))
         if hit:
             self._id_seen.add(a)
             self._ev("rx", self._cap.t_of(a), self._cap.t_of(b), f"ID heard: {idt.heard[-1][2]}")
@@ -955,10 +990,22 @@ class OfdmLink:
             cap = cap[-int(60 * c.fs):]
         if len(cap) <= int(4.0 * c.fs):
             return listen
+        self._hear_ids(listen)
         rates, band = (c.fs,), self._band
         if "msg" in expect:
+            st: dict = {}
             with _quiet("decode"):
-                got = H.try_decode_msg(cap, c.fs, rates=rates, band=band)
+                got = H.try_decode_msg(cap, c.fs, rates=rates, band=band, stats_out=st)
+            if got and got[1] == H.MSG_IDENT:
+                # a station ID (the peer's start ID before its first burst): logged, never handed to the handshake,
+                # and the listen start moves past it so the burst after it decodes on its own
+                call = H.ident_call(got[3])
+                air = len(H.make_msg_audio(c.fs, got[1], got[2], got[3], band))
+                at = listen + int(st.get("frame_start", 0))
+                if call and not self._id_logged(at, at + air):
+                    self._id_at.append((at, at + air))
+                    self.session.ident.note_heard_ofdm(call)
+                return at + air
             if got:
                 _, mtype, proof, body = got
                 self.log(f"hs rx {H._MSG_NAMES.get(mtype)}")
@@ -990,6 +1037,20 @@ class OfdmLink:
                 batstore.record(c.peer_id, c.node_id, bat_bytes, c, info)
                 sm.heard_probe(bat_bytes, self._hs_now())
         return listen
+
+    def _id_logged(self, a: int, b: int) -> bool:
+        """An OFDM ID already logged overlaps capture span [a, b)."""
+        return any(x < b and a < y for x, y in self._id_at)
+
+    def _hear_ids(self, listen: int) -> None:
+        """Handshake: another station's ID, such as the peer's start ID before its first burst, is logged whatever
+        the state machine expects.  Each closed burst is judged once."""
+        n = self._cap.n
+        for a, b in self._bursts(listen, n):
+            if n - b < int(0.5 * self.cfg.fs) or a in self._id_checked:
+                continue
+            self._id_checked.add(a)
+            self._is_ident((a, b))
 
     def _emit_probe(self, source: str, node: int, by: int, spec: dict, summary: str) -> None:
         nan = float("nan")
@@ -1063,7 +1124,8 @@ class OfdmLink:
 
     def _capacity(self, H) -> int:
         c = self.cfg
-        usable = c.window_s - 2 * c.guard_s
+        lead = keyup_lead(self.session)                # keyup() puts the lead tone inside our window, before the frame
+        usable = c.window_s - 2 * c.guard_s - lead
         n = 0
         with _quiet("encode"):
             while n < 64:
@@ -1073,7 +1135,7 @@ class OfdmLink:
                     break
                 n += 1
         if not n:
-            raise RuntimeError(f"window_s={c.window_s} guard_s={c.guard_s} leaves no room for "
+            raise RuntimeError(f"window_s={c.window_s} guard_s={c.guard_s} keyup_lead_s={lead:g} leaves no room for "
                                f"one {c.chunk_bytes}-byte frame")
         return min(255, n * c.chunk_bytes - HDR)
 
@@ -1134,9 +1196,14 @@ class OfdmLink:
         if not idt.due():
             return False
         c = self.cfg
-        usable = c.window_s - 2 * c.guard_s
-        pcm = idt.standalone()
+        usable = c.window_s - 2 * c.guard_s - keyup_lead(self.session)
+        pcm = idt.standalone(lead=False)                 # _play keys it up
         if len(pcm) / c.fs > usable:
+            if idt.cfg.id_mode == "ofdm" and not getattr(self, "_id_fb_said", False):
+                self._id_fb_said = True
+                self.log(f"ident: the OFDM ID ({len(pcm) / c.fs:.1f}s) does not fit a {usable:.1f}s window; "
+                         "binary ASCII in the window slot, the OFDM ID goes before handshake bursts and at the "
+                         "end of transmission")
             pcm = idt.ascii()
         if len(pcm) / c.fs > usable:
             if not getattr(self, "_id_warned", False):
@@ -1212,6 +1279,8 @@ class OfdmLink:
         if fr is False:
             return
         t0, t1 = self._cap.t_of(a), self._cap.t_of(b)
+        if fr is None and self._is_ident((a, b)):
+            return
         if fr is None:
             if self._rx_pend:
                 self._table_unseen(decoded=False)
@@ -1644,6 +1713,10 @@ class OfdmLink:
             buf += chunks[k]
             st["next"] += 1
             st["frm"] = starts[k] + 1                # resume inside the last delivered frame
+        if st["next"]:
+            # the peer's stream is on the air and we are decoding it: carrier sense says busy, and the room floor does
+            # not take it for the room however long it plays, until the next poll plus a stall, or its end
+            self._cap.rx_until = self._cap.n + int((c.stream_poll_s + STREAM_STALL_S) * c.fs)
         if st["total"] is None and len(buf) >= 4:
             st["total"] = 4 + int.from_bytes(buf[:4], "big") + 2
             if st["total"] > MAX_CHUNKS * c.chunk_bytes:
@@ -1671,6 +1744,7 @@ class OfdmLink:
         return spans[0][1] if spans else n
 
     def _stream_end(self, st, ok: bool, why: str, n: int):
+        self._cap.rx_until = 0
         t0, t1 = self._cap.t_of(st["a"]), self._cap.t_of(n)
         if ok:
             self.rx_frames += 1
@@ -2041,9 +2115,20 @@ class OfdmLink:
 
     def _full_rx(self, H, a: int, b: int) -> None:
         fs = self.cfg.fs
-        _, stats, chunks = self._decode_from(H, a - int(0.2 * fs), b + int(0.3 * fs))
+        # a TX window reservation we are armed for: the burst is its stream, read slot by slot (as the mesh shared
+        # receiver does); the chunks are window bytes numbered 0..n-1, not one frame
+        if self.rsv_expecting() and self.rx_window(self._rx_get(a - int(0.2 * fs), b + int(0.3 * fs))):
+            return
+        i0, i1 = a - int(0.2 * fs), b + int(0.3 * fs)
         t0, t1 = self._cap.t_of(a), self._cap.t_of(b)
-        fr = self._frame_from(chunks)
+        # a receive score: the peer's DATA frames play its steps, one table per chunk, so the step demodulators go
+        # first (the next new frame, a resend of the last); the full table, which ACKs and windows use, last
+        sched = self._scheduled_rx(i0, i1) if self._mel_rx is not None else None
+        if sched is not None:
+            stats, chunks, fr = sched
+        else:
+            _, stats, chunks = self._decode_from(H, i0, i1)
+            fr = self._frame_from(chunks)
         if fr is False:
             return
         if fr is None:
@@ -2059,6 +2144,20 @@ class OfdmLink:
                      " (no frame in the burst demodulated)"))
             return
         self.deliver(*fr, stats, len(chunks), t0, t1)
+
+    def _scheduled_rx(self, i0: int, i1: int):
+        """(stats, chunks, frame) from the first score-step demodulator whose chunks make a frame for this link, or
+        None when none does (the caller then decodes on the full table)."""
+        x = self._rx_get(i0, i1)
+        with _quiet("decode"):
+            for dem in self.rx_demods_for(x)[:-1]:           # the last one is the full table: the caller's decode
+                stats, chunks = dem.decode_samples(x)
+                if chunks and sorted(chunks) == list(range(len(chunks))) and \
+                        unpack_frame(b"".join(chunks[k] for k in sorted(chunks))) is not None:
+                    n = len(self._mel_rx)
+                    self.log(f"rx frame on score steps {dem.start % n}-{(dem.start + len(chunks) - 1) % n}/{n}")
+                    return stats, chunks, self._frame_from(chunks)
+        return None
 
     # -- shared receiver (mesh) ------------------------------------------------
 
@@ -3022,7 +3121,7 @@ class OfdmLink:
             from ofdm_modem import AdaptiveModulator
             mod = AdaptiveModulator(H.hs_data_cfg(self.cfg.fs, self._rx_band, self.cfg.chunk_bytes),
                                     self._rsv_chunk_bat(self._mel_rx, self._rx_bat, step))
-            with contextlib.redirect_stdout(io.StringIO()):
+            with quietio.capture():
                 n = len(mod.encode_bytes(b"\0" * self.cfg.chunk_bytes))
             self._mel_dems[key] = n - mod.frame_gap_samp
         return self._mel_dems[key]
@@ -3047,8 +3146,8 @@ class OfdmLink:
         for k in r["expect"]:
             step = r["step0"] + k if mel else None
             air = self._rsv_air(step)
-            if at is None:                        # not anchored yet: search the start of the burst
-                y0, y = 0, x[:skipped + air + 2 * fs]
+            if at is None:                        # not anchored yet: search the start of the burst, past the key-up lead
+                y0, y = 0, x[:skipped + air + int((2.0 + self.cfg.keyup_lead_s) * fs)]
             else:
                 y0 = max(0, at - lead)
                 y = x[y0:at + air + lead]
@@ -3132,7 +3231,7 @@ class OfdmLink:
             H, _ = _imports()
             from ofdm_modem import AdaptiveModulator
             mod = AdaptiveModulator(H.hs_data_cfg(self.cfg.fs, band, self.cfg.chunk_bytes), sc.bat(bat, step))
-            with contextlib.redirect_stdout(io.StringIO()):        # not _quiet(): the caller holds its DSP lock
+            with quietio.capture():                         # not _quiet(): the caller holds its DSP lock
                 n = len(mod.encode_bytes(b"\0" * self.cfg.chunk_bytes))
             self._mel_dems[key] = n - mod.frame_gap_samp            # [gap, frame, gap] -> frame + one gap
         return self._mel_dems[key]

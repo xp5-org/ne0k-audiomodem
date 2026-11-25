@@ -746,7 +746,7 @@ class GuiHost(ControlHost):
                     direct(lambda a: batstore.command(a, put=self._bat_put))),
             "IDENT": ("  send the station ID now", lambda a: self._after(self.w._send_id_now)),
             "TEXT": ("<message>  send one message on the mesh link (not while the serial port owns it)",
-                     lambda a: self._after(lambda: self.w.send_text(a)) if a else self._need("TEXT <message>")),
+                     lambda a: self._text(a) if a else self._need("TEXT <message>")),
             "SAVE": ("  write the current settings to disk (as the settings dialog's OK does)", self._save),
             "PROFILE": ("LIST | SAVE <name> | LOAD <name> | SHOW <name> | DELETE <name>  named snapshots of every "
                         "setting plus the OS speaker / mic volume (e.g. a calibration for one placement: \"1ft apart\"); "
@@ -756,6 +756,22 @@ class GuiHost(ControlHost):
     @staticmethod
     def _need(usage: str):
         raise ControlError(usage)
+
+    def _text(self, a: str) -> str:
+        """One message onto the running link's outbox: sent now, or logged and kept until a destination is known;
+        refused with a logged reason when there is no link to carry it."""
+        from ..engine.outbox import outbox_for
+        w = self.w
+        why = ("the serial port owns the link" if w.serial else
+               "the modem is off (POWER ON)" if not w.modem_on else
+               "no mesh or p2p link is running" if not w.link else "")
+        if why:
+            w.diag.log(f"TEXT refused: {why}")
+            raise ControlError(why)
+        link = w.link
+        box = outbox_for(link, lambda: w._mesh_dst(link), w.diag.log, alive=lambda: w.link is link,
+                         on_sent=w.column.link_info.record_tx)
+        return box.submit(a.encode("utf-8"))
 
     def _after(self, fn) -> str:
         fn()
@@ -798,6 +814,8 @@ class GuiHost(ControlHost):
         tx = None if len(words) < 3 or words[2] == "-" else words[2]
         w.io.select(rx, tx)
         try:
+            # the Open button's choice: iq: / sdiq: on both sides is the complex session, the complex modem's PHY
+            w.session.use_iq(w._iq_cfg() if w.io.is_complex() else None)
             w.session.open(rx, tx)
         except Exception as e:
             raise ControlError(f"open failed: {e}") from None
@@ -918,7 +936,7 @@ class GuiHost(ControlHost):
 
         def load():
             w = self.w
-            w.app.load_dict(d.get("settings", {}))
+            w.app.load_dict(d.get("settings", {}), keep_missing=True)   # a key the profile lacks keeps its current value
             w._after_settings()
             w.app.save()
             return w.modem_on

@@ -17,7 +17,7 @@ from PySide6.QtGui import QAction, QDesktopServices, QGuiApplication
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QDockWidget, QFileDialog, QMainWindow, QMessageBox, QStatusBar, QTabWidget, QToolBar)
 
-from ..audio import SINK, SOURCE
+from ..audio import SINK, SOURCE, AudioError, rfhint
 from .. import APP_NAME, __version__, native
 from ..engine import OfdmData, Session
 from ..engine.diag import Diagnostics
@@ -44,7 +44,8 @@ STATE_VERSION = 6                          # bump when the dock set changes (tab
 
 def g_hub(g) -> bool:
     """Hub & spoke topology (hub / hub_relay): the hub's schedule runs the channel."""
-    return g.topology in ("hub", "hub_relay")
+    from ..engine.appconfig import is_hub
+    return is_hub(g)
 
 
 def _echo(line: str) -> None:
@@ -547,6 +548,11 @@ class MainWindow(QMainWindow):
     def _apply_view_settings(self) -> None:
         self.feed.detailed = self.app.diag.detail == "detailed"
         self.session.tx_channels = self.app.output.tx_channels      # used when audio is next opened
+        try:                                                         # RF / TX rules page, used at the next open
+            for k, v in rfhint.session_values(self.app.rf).items():
+                setattr(self.session, k, v)
+        except AudioError as e:                                      # a bad rf_params.json: say so, keep the old values
+            self.statusBar().showMessage(f"RF settings not applied: {e}")
         # One rate for the device and both modems: Output Device > Audio on sound cards; the GNU Radio medium and
         # rtl_fm deliver 48000.  The CSS / OFDM pages no longer show their copies of it, nor of the channel.
         o = self.app.output
@@ -764,23 +770,8 @@ class MainWindow(QMainWindow):
         return lk
 
     def _make_mesh(self) -> MeshNode:
-        g = self.app.general
-        phy = g.modem if g.modem in ("ofdm_only", "css_only") else \
-            ("css_then_ofdm" if g.modem in ("css_promote_ofdm", "ofdm") else "css_only")
-        mc = MeshConfig(node_id=g.node_id, phy_mode=phy, beacon=g.topology == "mesh" and g.beacon,
-                        beacon_min_s=g.beacon_min_s, beacon_max_s=g.beacon_max_s, first_beacon_s=g.first_beacon_s,
-                        slot_s=g.slot_s, cw_slots=g.cw_slots, cw_max_slots=g.cw_max_slots,
-                        ack_stagger_s=g.ack_stagger_s, ofdm_detect=g.ofdm_detect,
-                        airtime_windows=g.airtime_windows, hs_window_s=g.hs_window_s, hs_slots=g.hs_slots,
-                        hs_guard_s=g.hs_guard_s, announce_round=g.announce_round,
-                        announce_bat_turn_s=g.announce_bat_turn_s, announce_cycle_s=g.announce_cycle_s,
-                        announce_bat_mode=g.announce_bat_mode,
-                        auto_link=g.auto_link and g.blockout_role == "off",   # blockout trials sequence their own links
-                        topology=g.topology if g_hub(g) else "mesh", hub_id=g.hub_id, hub_nodes=g.hub_nodes,
-                        hub_turn_s=g.hub_turn_s, hub_cycle_s=g.hub_cycle_s, hub_page_timeout_s=g.hub_page_timeout_s)
-        if g_hub(g):
-            mc.announce_round = False                 # the hub's schedule replaces the mesh announce round
-            mc.auto_link = False
+        from ..engine.appconfig import mesh_config
+        mc = mesh_config(self.app.general)
         mesh = MeshNode(self.session, mc, self.app.css,
                         self.app.ofdm, log=lambda m: (self.diag.log("mesh: " + m), _echo("mesh: " + m)), own_events=False)
         mesh.on_data = self._mesh_rx
@@ -790,12 +781,8 @@ class MainWindow(QMainWindow):
 
     def _mesh_dst(self, mesh: MeshNode) -> int | None:
         """p2p: the configured peer.  Mesh: a pinned peer if set, else the strongest neighbour heard."""
-        g = self.app.general
-        if g.topology == "p2p":
-            return g.peer_id
-        if g_hub(g):                                  # a client sends to the hub; the hub, unaddressed, to everyone
-            return 0xF if g.node_id == g.hub_id else g.hub_id
-        return g.mesh_dst or mesh.best_neighbor()
+        from ..engine.appconfig import mesh_dst
+        return mesh_dst(self.app.general, mesh)
 
     def _mesh_rx(self, src: int, data: bytes) -> None:
         self.session._emit(OfdmData(len(data), data.decode("utf-8", "replace"), bytes(data)))
@@ -849,20 +836,9 @@ class MainWindow(QMainWindow):
     def _apply_sense(self) -> None:
         """general.carrier_detect -> the session: every capture made from here on finds bursts, and judges the
         channel busy, by recognising the modem's own signals (engine/cca.py) instead of by level."""
-        from ..engine import cca
-        from ..engine.ident import KEYUP_TONE_HZ
-        g, ham = self.app.general, self.app.ham
-        self.session.sense_mode = g.carrier_detect
-        self.session.cs_mode = g.carrier_sense
-        tones = ([KEYUP_TONE_HZ] if self.session.keyup_tone and g.modem != "css" else []) + \
-                ([ham.cw_tone_hz] if ham.enabled and ham.ident_mode == "ham" and ham.id_mode in ("cw", "both") else [])
-        try:
-            self.session.sense_spec = cca.spec_from_config(
-                self.app.ofdm if g.modem != "css" else None, self.app.css if g.modem not in ("ofdm_only", "ofdm_broadcast") else None,
-                tones=tuple(tones), ofdm_thr=g.sense_ofdm_thr, chirp_thr=g.sense_chirp_thr)
-        except Exception as e:                       # never keep the link from starting
-            self.session.sense_mode, self.session.sense_spec = "level", None
-            self.diag.log(f"carrier detect: falling back to level ({type(e).__name__}: {e})")
+        from ..engine.appconfig import SECTIONS, apply_session
+        g = self.app.general
+        apply_session(self.session, {n: getattr(self.app, n) for n in SECTIONS}, log=self.diag.log)
         if g.carrier_detect == "signal":
             self.diag.log(f"carrier detect: signal {self.session.sense_spec}")
 
@@ -978,22 +954,13 @@ class MainWindow(QMainWindow):
         if not self.link:
             self.statusBar().showMessage("Open audio first.")
             return
-        data = text.encode("utf-8")
+        # the link's one outbox, shared with the control port's TEXT: a message sent before any neighbour is known
+        # waits for one instead of being dropped, and the status line shows where it stands for a few seconds only
+        from ..engine.outbox import outbox_for
         link = self.link
-        dst = self._mesh_dst(link)
-        if dst is None:
-            self.statusBar().showMessage("No mesh neighbour heard yet.")
-            return
-
-        def work() -> None:
-            try:
-                if link.send(dst, data):
-                    self.column.link_info.record_tx(len(data))
-                else:
-                    self.diag.log(f"send to {dst} not delivered")
-            except Exception as e:
-                self.diag.log(f"send failed: {e}")
-        threading.Thread(target=work, name="mesh-send", daemon=True).start()
+        box = outbox_for(link, lambda: self._mesh_dst(link), self.diag.log, alive=lambda: self.link is link,
+                         on_sent=self.column.link_info.record_tx)
+        self.statusBar().showMessage(box.submit(text.encode("utf-8")), 8000)
 
     # -- help --------------------------------------------------------------
 

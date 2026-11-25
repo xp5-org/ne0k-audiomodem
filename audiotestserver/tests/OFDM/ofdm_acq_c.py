@@ -24,6 +24,8 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -156,6 +158,10 @@ def _load(path: Path):
 
 
 _LIB: dict = {}
+_FAILED: dict = {}          # key -> (monotonic time of the failed probe, its reason)
+_RETRY_S = 5.0              # a failed probe is tried again after this: one missed stat (an NFS hiccup) must
+                            # not leave the process without its decoder for good
+_LOAD_LOCK = threading.Lock()
 
 
 def available() -> bool:
@@ -164,31 +170,40 @@ def available() -> bool:
 
     Never raises: a missing library means the numpy path stays in use. A stale
     library loads but warns. A wrong-architecture library is not available and
-    is reported as such by `require()`.
+    is reported as such by `require()`.  Only a successful load is kept; a
+    failed probe is repeated after _RETRY_S.
     """
     b   = _backend()
     key = b.key
-    if key in _LIB:
-        return _LIB[key] is not None
-    rec = b.probe()
-    if not rec["ok"]:
-        _LIB[key] = None
-        return False
-    lib = _load(Path(rec["path"]))
-    if rec["stale"]:
-        print(f"WARNING: {Path(rec['path']).name} is older than "
-              f"{', '.join(rec['stale'])} — run `make -C {_C_DIR}` "
-              f"(loading it anyway)", file=sys.stderr, flush=True)
-    _LIB[key] = lib
-    return True
+    if _LIB.get(key) is not None:
+        return True
+    with _LOAD_LOCK:
+        if _LIB.get(key) is not None:
+            return True
+        failed = _FAILED.get(key)
+        if failed and time.monotonic() - failed[0] < _RETRY_S:
+            return False
+        rec = b.probe()
+        if not rec["ok"]:
+            _FAILED[key] = (time.monotonic(), rec["reason"])
+            return False
+        _FAILED.pop(key, None)
+        lib = _load(Path(rec["path"]))
+        if rec["stale"]:
+            print(f"WARNING: {Path(rec['path']).name} is older than "
+                  f"{', '.join(rec['stale'])} — run `make -C {_C_DIR}` "
+                  f"(loading it anyway)", file=sys.stderr, flush=True)
+        _LIB[key] = lib
+        return True
 
 
 def require() -> None:
     """Raise `cbackend.BackendUnavailable` unless the selected precision is
     usable here. For the OFDM_ACQ_BACKEND=c path, which must not silently
-    fall back to numpy."""
+    fall back to numpy.  The reason is the failed probe's own."""
     if not available():
-        raise cbackend.BackendUnavailable(_backend().probe()["reason"])
+        key = _backend().key
+        raise cbackend.BackendUnavailable(_FAILED.get(key, (0.0, None))[1] or _backend().probe()["reason"])
 
 
 def _dp(a):

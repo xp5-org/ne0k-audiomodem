@@ -21,6 +21,13 @@ What it adds on top of a bare connector:
     several causes (own TX, ambient impulse, a hot input) that need opposite
     responses; the pipe reports the fact, and the ``tx_active`` flag lets the
     caller attribute it.
+  * **TX gate.**  ``tx_gate``, when set, is asked before the first sample of every queued buffer goes out:
+    go, wait -- silence, the buffer stays queued and is asked for again next pull -- or refuse -- the buffer is
+    dropped.  Buffers that follow each other with no gap form one burst, which the gate may end at a buffer
+    boundary.  The gate's clock times the decisions.  engine/txrules.py TxGate is the one in use; the pipe only
+    needs request / extend / begin / on_air / end_burst / clock.  A sink may carry ``tx_gate_hint`` (RF facts
+    for building one) and ``tx_guard_s``; the pipe takes the guard at open().
+  * **RX hooks.**  ``rx_block_hooks``: f(Block) for every RX block, on the source thread, before the taps.
 """
 from __future__ import annotations
 
@@ -52,6 +59,7 @@ class Stats:
     rx_blocks: int = 0
     rx_samples: int = 0
     tx_samples: int = 0       # real (non-silence) samples handed to the sink
+    tx_refused: int = 0       # queued buffers the TX gate dropped
     clipped: int = 0
     peak: float = 0.0         # since last reset_peak()
     rx_error: str | None = None
@@ -116,6 +124,11 @@ class AudioPipe:
         self._tx_guard = tx_guard_s
         self._tx_idle = threading.Event()
         self._tx_idle.set()
+        self.tx_gate = None              # TxGate-like; None = no admission control
+        self.on_tx_refused: list = []    # f(reason, samples): a buffer the gate dropped
+        self.rx_block_hooks: list = []   # f(Block): every RX block, source thread, keep it cheap
+        self._tx_held = False            # the gate is holding the queue head: nothing is on air
+        self._burst_s = 0.0              # length of the open burst handed to the sink so far
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -129,6 +142,9 @@ class AudioPipe:
         except Exception:
             self._src = None
             raise
+        guard = getattr(self._snk, "tx_guard_s", None)
+        if guard is not None:
+            self._tx_guard = float(guard)
         return self
 
     def start(self) -> None:
@@ -155,6 +171,10 @@ class AudioPipe:
     def __exit__(self, *exc): self.close()
 
     @property
+    def sink(self) -> Sink | None:
+        return self._snk
+
+    @property
     def rx_finished(self) -> bool:
         return bool(self._src and self._src.finished)
 
@@ -172,6 +192,8 @@ class AudioPipe:
                 self._taps.remove(tap)
 
     def _tx_now(self) -> bool:
+        if self._tx_held:                 # queued but held by the gate: only the guard after real TX counts
+            return (time.monotonic() - self._tx_last) < self._tx_guard
         return bool(self._tx) or self._tx_midflight or \
             (time.monotonic() - self._tx_last) < self._tx_guard
 
@@ -189,6 +211,11 @@ class AudioPipe:
         s.peak = max(s.peak, peak)
         if self._src and self._src.error:
             s.rx_error = self._src.error
+        for h in list(self.rx_block_hooks):
+            try:
+                h(b)
+            except Exception:              # channel sense / diagnostics must never break RX
+                pass
         self._hist.append(b)
         self._hist_n += len(x)
         while self._hist_n > self._hist_cap and len(self._hist) > 1:
@@ -253,16 +280,50 @@ class AudioPipe:
             self._tx.clear()
             self._tx_fresh.clear()
             self._tx_midflight = False
+            self._tx_held = False
             self._tx_idle.set()
+
+    def _admit(self, gate, head: np.ndarray, got: int, now: float, refused: list) -> bool:
+        """Gate check for a fresh queue head; False = hold, nothing more goes out this pull.  Under _tx_lock."""
+        rate = float(self.spec.rate)
+        t = now + got / rate
+        dur = len(head) / rate
+        if gate.in_burst and gate.extend(self._burst_s + dur, t):
+            return True
+        if gate.in_burst:
+            gate.end_burst()
+        while self._tx:
+            head = self._tx[0]
+            d = gate.request(len(head) / rate, t)
+            if d.action == "go":
+                gate.begin(t)
+                self._burst_s = 0.0
+                self._tx_held = False
+                return True
+            if d.action == "wait":
+                self._tx_held = True
+                return False
+            refused.append((d.reason, self._tx.popleft()))
+            self._tx_fresh.popleft()
+            self.stats.tx_refused += 1
+        self._tx_held = False
+        return False
 
     def _pull(self, n: int) -> np.ndarray:
         out = np.zeros(n, self._dtype)
         got = 0
         onsets = []
+        refused: list = []
+        gate = self.tx_gate
+        now = gate.clock() if gate is not None else 0.0
         with self._tx_lock:
             while got < n and self._tx:
                 head = self._tx[0]
                 if self._tx_fresh and self._tx_fresh[0]:
+                    if gate is not None:
+                        if not self._admit(gate, head, got, now, refused):
+                            break
+                        head = self._tx[0]
                     onsets.append((self._rx_index + got, head))
                     self._tx_fresh[0] = False
                 take = min(n - got, len(head))
@@ -277,11 +338,23 @@ class AudioPipe:
             if got:
                 self._tx_last = time.monotonic()
                 self.stats.tx_samples += got
+            if gate is not None:
+                if got:
+                    gate.on_air(now, got / float(self.spec.rate))
+                    self._burst_s += got / float(self.spec.rate)
+                if got < n and gate.in_burst:
+                    gate.end_burst()
             if got < n and self._tx_midflight and not self._tx:
                 self._tx_midflight = False   # drained; the guard now covers the tail
                 self._tx_idle.set()
         if self._snk and self._snk.error:
             self.stats.tx_error = self._snk.error
+        for why, buf in refused:
+            for h in list(self.on_tx_refused):
+                try:
+                    h(why, buf)
+                except Exception:
+                    pass
         for idx, buf in onsets:
             for h in list(self.tx_onset_hooks):
                 try:

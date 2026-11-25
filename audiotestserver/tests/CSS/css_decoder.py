@@ -74,6 +74,8 @@ from css_fec import (
     generate_chirp,
     get_bytes_from_bits,
     check_crc,
+    SEQ_CHUNKS,
+    seq_fields,
 )
 from css_correlator import SIG, ChirpCorrelator, PeakAGC, corr_noise_floor
 from css_syncdet import SoftPreambleDetector
@@ -576,11 +578,10 @@ def assemble_message(decoded_frames, chunk_size=0, message_len=None):
     """
     frames = sorted((f for f in decoded_frames if "error" not in f),
                     key=lambda f: f.get("seq", 0))
-    # seq is a byte (css_encoder: seq_num = (i // chunk_size) % 256), so past 256
-    # frames it repeats and neither the ordering nor "which frame is last" can be
-    # recovered from it.  Don't trim what can't be located.
+    # seq is the chunk number (bits 0-6 of the seq byte, css_fec.split_seq): a packet
+    # holds at most SEQ_CHUNKS frames.  Don't trim what can't be located.
     trim = (message_len is not None and chunk_size
-            and message_len <= 256 * chunk_size)
+            and message_len <= SEQ_CHUNKS * chunk_size)
     out = bytearray()
     for f in frames:
         hexs = f.get("bytes_hex")
@@ -1097,6 +1098,13 @@ def decode_longsym_mf(cfg, stop_event=None):
     # in-payload false locks it exists to reject.  A real gap is tens of
     # symbols, so nothing is lost by requiring a few.
     cad_reset_weak  = int(cfg.get("mf_cadence_reset_weak", 3))
+    # A preamble off the lattice still starts a frame when the run-in right before it is the training train:
+    # the last mf_preamble_runin_syms symbols alternate at preamble confidence and the Barker match is the
+    # post-gap one.  The drop above needs cad_reset_weak weak symbols in a row, and after a strong burst the
+    # whitener reads most noise symbols strong for seconds, so a gap of 1-2 s between packets of a stream
+    # (css_bcast, a mesh exchange) can leave the anchor alive and put the next packet off its lattice.  Payload
+    # data alternates over 8 symbols with p = 2/256, on top of a >= 12/13 Barker match.  0 = off.
+    pre_runin_syms  = int(cfg.get("mf_preamble_runin_syms", 8))
     # Fraction of the P preamble symbols that must read as chirps, not noise
     # (see the preamble strength gate).  0.6 = 8 of 13, comfortably looser than
     # the bit match's 11 of 13, because this gate is aimed at windows where
@@ -1106,6 +1114,35 @@ def decode_longsym_mf(cfg, stop_event=None):
     # cadence lattice has been dropped and cannot vouch for it.  0.92 = 12/13,
     # so one errored symbol still locks; the sidelobe this rejects read 11/13.
     post_gap_thr = float(cfg.get("mf_post_gap_thr", 0.92))
+    # When a frame is lost, search the symbols it collected for a real preamble (see _lost_window_preamble).
+    lost_research = bool(cfg.get("mf_lost_window_research", True))
+
+    def _lost_window_preamble(bits, confs, snrs):
+        """Index of the last symbol of the earliest preamble inside a lost frame's window, or None.  Held to
+        the post-gap bar, since nothing vouches for its cadence: a 12/13 match, the confidence gate, strong
+        symbols, and the training run-in in front of it alternating, which a sidelobe in payload chirps does
+        not do (training ~1.0, Barker-13 ~0.58).  A preamble whose run-in is not in the window needs a 13/13
+        match."""
+        gate = max(pre_cstr_floor, min(0.40, pre_cstr_k * _conf_bg))
+        rn = min(train_n, pre_runin_syms)
+        for j in range(P - 1, len(bits)):
+            lb, lc = bits[j - P + 1:j + 1], confs[j - P + 1:j + 1]
+            m = sum(1 for i in range(P) if lb[i] == preamble[i]) / P
+            if m < post_gap_thr or float(np.mean([abs(x) for x in lc])) < gate:
+                continue
+            ls = snrs[j - P + 1:j + 1] if len(snrs) == len(bits) else []
+            if ls and sum(1 for s in ls if s >= acq_min_snr) / P < pre_strong_frac:
+                continue
+            ri = confs[max(0, j - P + 1 - rn):j - P + 1]
+            if rn >= 4 and len(ri) >= 4:
+                sg = [x >= 0 for x in ri]
+                alt = sum(1 for a, b in zip(sg, sg[1:]) if a != b) / float(len(sg) - 1)
+                if alt < 0.9 or float(np.mean([abs(x) for x in ri])) < gate:
+                    continue
+            elif m < 1.0:
+                continue
+            return j
+        return None
     # Symbols between consecutive frame starts in per_frame mode:
     # training run-in + preamble + payload.
     _frame_period = train_n + P + frame_symbols
@@ -2293,6 +2330,20 @@ def decode_longsym_mf(cfg, stop_event=None):
                                 else:
                                     _cad_ok = False
                                     _cad_why = f"off_cadence k={_ck} off={_coff:+d}"
+                                _rn = min(train_n, pre_runin_syms)
+                                if not _cad_ok and _rn >= 4 and m >= post_gap_thr:
+                                    _ri = stream_confs[-(P + _rn):-P]
+                                    if len(_ri) == _rn:
+                                        _rsg = [x >= 0 for x in _ri]
+                                        _ralt = (sum(1 for a, b in zip(_rsg, _rsg[1:]) if a != b)
+                                                 / float(_rn - 1))
+                                        _rcs = float(np.mean([abs(x) for x in _ri]))
+                                        if _ralt >= 0.9 and _rcs >= cstr_gate:
+                                            print(f"MF_PRE_CADENCE_RUNIN sym={sym} {_cad_why} "
+                                                  f"runin alt={_ralt:.2f} cstr={_rcs:.2f} — re-anchoring",
+                                                  flush=True)
+                                            diag["runin_reanchors"] = diag.get("runin_reanchors", 0) + 1
+                                            _cad_ok, _cad_why = True, "runin"
                             # First preamble after a pause: the cadence
                             # lattice was dropped for it, so nothing else can
                             # tell a real resumed preamble from a Barker
@@ -2429,7 +2480,7 @@ def decode_longsym_mf(cfg, stop_event=None):
                                 if (_pr and _pr["ok"]
                                         and (not _dedupe or _pr["seq"] not in _decoded_seqs)):
                                     _pd = _pr["dat"]
-                                    _frame_rec = {"seq": _pr["seq"],
+                                    _frame_rec = {**seq_fields(_pr["seq"]),
                                                   "text": _pd.decode("utf-8", errors="replace"),
                                                   "bytes_hex": _pd.hex(),
                                                   "at_sample": int(round(grid_t0 + _pe * grid_sps)),
@@ -2472,7 +2523,7 @@ def decode_longsym_mf(cfg, stop_event=None):
                                 # round-trip / turnaround in samples — the basis
                                 # for two-way ranging (see css_modem.py).
                                 _at_sample = int(round(grid_t0 + sym * grid_sps))
-                                _frame_rec = {"seq": seq, "text": txt,
+                                _frame_rec = {**seq_fields(seq), "text": txt,
                                               "bytes_hex": dat.hex(),
                                               "at_sample": _at_sample,
                                               "grid_sps": round(float(_lt_rate() or grid_sps), 3),
@@ -2525,6 +2576,23 @@ def decode_longsym_mf(cfg, stop_event=None):
                             _tx_frames += 1
                             _last_fr_end = sym + _end_d
                             state = "SEARCH"
+                            _rj = (_lost_window_preamble(payload_b, payload_c, snr_log[-len(payload_b):])
+                                   if not ok and lost_research else None)
+                            if _rj is not None:
+                                # A lost frame's window can hold the next frame's preamble: a false lock in
+                                # the payload before it (a DATA's last chirps spelling Barker) collected over
+                                # it, and the symbols are never searched again.  Resume COLLECT after it.
+                                _rest = len(payload_b) - (_rj + 1)
+                                _last_pre_sym = sym - _rest
+                                _post_gap = False
+                                payload_b = payload_b[_rj + 1:]; payload_c = payload_c[_rj + 1:]
+                                _frame_doubt = 0
+                                state = "COLLECT"
+                                diag["lost_window_preambles"] = diag.get("lost_window_preambles", 0) + 1
+                                print(f"MF_PREAMBLE sym={_last_pre_sym} in the lost frame's window "
+                                      f"({_rest} payload symbols already read)", flush=True)
+                                _hook(_on_ev_hook, {"event": "preamble", "sym": _last_pre_sym,
+                                                    "grid_sps": float(grid_sps), "how": "lost_window"})
                             if expected_frames and frames_decoded >= expected_frames:
                                 break
                     sym += 1
@@ -3547,7 +3615,7 @@ def decode(cfg, stop_event=None):
                                   f"snr={_anchor_retry_snr:.1f}dB rs=0 "
                                   f"src=retro_deferred text={_msg}", flush=True)
                             decoded_frames.append({
-                                "seq": _seq, "text": _msg,
+                                **seq_fields(_seq), "text": _msg,
                                 "bytes_hex": _dat.hex(),
                                 "snr_db": round(_anchor_retry_snr, 1),
                                 "rs_errors": 0, "source": "retro_deferred"})
@@ -5178,7 +5246,7 @@ def decode(cfg, stop_event=None):
                             src = "retro" if used_retro else "stream"
                             print(f"FRAME seq={seq_num} snr={frame_snr:.1f}dB "
                                   f"rs={rs_errors} src={src} text={msg}", flush=True)
-                            _frame_rec = {"seq": seq_num, "text": msg,
+                            _frame_rec = {**seq_fields(seq_num), "text": msg,
                                           "bytes_hex": data.hex(),
                                           "snr_db": round(frame_snr, 1),
                                           "rs_errors": rs_errors,

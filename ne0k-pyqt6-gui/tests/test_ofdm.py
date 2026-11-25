@@ -85,7 +85,7 @@ def test_bat_exchange_roles_epoch_and_tables(pair):
     assert (a.role, b.role) == ("initiator", "responder")
     # each end holds the table the peer measured for it, and the peer holds the same bytes
     assert a.sm.my_tx_bat == b.sm.peer_tx_bat and b.sm.my_tx_bat == a.sm.peer_tx_bat
-    assert a.sm.done and b.capacity == a.capacity > 100
+    assert a.sm.done and b.capacity == a.capacity > 60   # 5 s window less 2 x 1 s guard and the 2 s key-up lead
     assert abs(a.epoch - b.epoch) < 1.0                  # skew must stay inside the guard
     assert (a._tx_bat > 0).sum() == (b._rx_bat > 0).sum() > 0
 
@@ -94,8 +94,9 @@ def test_payload_both_ways_binary_safe(pair):
     a, b, _, sb = pair
     assert a.send(b"hello \x00\xff end")
     assert b.got[-1] == b"hello \x00\xff end"
-    assert b.send(b"y" * 100)
-    assert a.got[-1] == b"y" * 100
+    full = b"y" * b.capacity                             # a full window: the frame behind its key-up lead still lands
+    assert b.send(full)
+    assert a.got[-1] == full
     assert a.retry_count == 0 and b.retry_count == 0
 
 
@@ -145,6 +146,40 @@ def test_ham_id_on_from_the_start_does_not_break_the_handshake(made, mode):
     time.sleep(8.0)                                      # past id_end_delay_s: nothing owed, so no lone ID either
     for s in sess:
         assert [r for _, _, r in s.ident.sent] == ["start"], (t0, s.ident.sent)
+
+
+@pytest.mark.parametrize("mode", ["oneway", "half"])
+def test_ham_ofdm_id_names_each_station_before_the_handshake(mode):
+    """id_mode ofdm, a 12-character callsign on one end: each node's start ID is an OFDM frame of its own, MSG_IDENT on
+    RobustLink at G = 1, before its first handshake burst.  The peer decodes it and logs 'DE <CALL>' while its
+    handshake runs, the ID never reaches the handshake state machine, the link comes up and data flows."""
+    from modemgui.engine.modemcfg import HamConfig
+    reg, ends, sess = Registry(), [], []
+    calls = {1: "VK2ABC/P1234", 2: "N0CALL"}
+    for node, peer, rx, tx in ((1, 2, f"loop:oid{mode}b", f"loop:oid{mode}a"),
+                               (2, 1, f"loop:oid{mode}a", f"loop:oid{mode}b")):
+        s = Session(reg, 48000, 1024); s.open(rx, tx)
+        s.ident.cfg = HamConfig(enabled=True, callsign=calls[node], id_mode="ofdm")
+        s.ident.reset()
+        link = OfdmLink(s, OfdmConfig(node_id=node, peer_id=peer, mode=mode))
+        link.got = []
+        link.on_data = link.got.append
+        ends.append(link); sess.append(s)
+    a, b = ends
+    try:
+        a.start(); b.start()
+        assert a.wait_settled(180) and b.wait_settled(30), (a.fail_reason, b.fail_reason)
+        assert a.send(b"after the ofdm id")
+        deadline = time.time() + 30
+        while not b.got and time.time() < deadline:
+            time.sleep(0.5)
+        assert b.got == [b"after the ofdm id"]
+        for s, peer in ((sess[0], 2), (sess[1], 1)):
+            assert [r for _, _, r in s.ident.sent] == ["start"], s.ident.sent
+            assert [h[1:] for h in s.ident.heard] == [("ofdm", f"DE {calls[peer]}")], s.ident.heard
+    finally:                                         # the module's made links outlive the test: these four would load
+        for link, s in zip(ends, sess):              # every later test with their listeners
+            link.stop(); s.close()
 
 
 def test_events_cover_the_whole_exchange(pair):

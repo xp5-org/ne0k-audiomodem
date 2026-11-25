@@ -21,11 +21,12 @@ STRICT="-std=c89 -pedantic -Wall -Wextra -Wdeclaration-after-statement -DOFDM_C8
 if [ -n "$MUSL_PREFIX" ]; then NOSTART="-nostartfiles"; CRT0="$MUSL_PREFIX/lib/crt1.o $MUSL_PREFIX/lib/crti.o"; CRTN="$MUSL_PREFIX/lib/crtn.o"; else NOSTART=; CRT0=; CRTN=; fi
 INC="-I$O -I$T/c -I$T/CSS/c -I$HERE"
 CORES="$O/ofdm_cfg.c $O/ofdm_dem.c $O/ofdm_fft.c $O/ofdm_mod.c $O/ofdm_sym.c $O/ofdm_sync.c \
-$O/ofdm_frame.c $O/ofdm_dx.c $O/ofdm_acq.c $O/ofdm_rl.c $O/ofdm_hs.c $O/ofdm_probe.c $O/ofdm_rxs.c $O/ofdm_rxf.c $O/ofdm_fdd.c $T/c/rs255.c $T/CSS/c/css_enc.c"
+$O/ofdm_frame.c $O/ofdm_dx.c $O/ofdm_acq.c $O/ofdm_rl.c $O/ofdm_hs.c $O/ofdm_probe.c $O/ofdm_rxs.c $O/ofdm_rxf.c $O/ofdm_fdd.c \
+$O/ofdm_cx.c $O/ofdm_cxmod.c $O/ofdm_cxsync.c $O/ofdm_cxdem.c $O/ofdm_cxprobe.c $O/ofdm_cxacq.c $O/ofdm_cxfec.c $T/c/rs255.c $T/CSS/c/css_enc.c"
 # css_pll (the C CSS receiver, port of css_decoder.decode()) is C99: built apart, linked in for CSSBENCH
 C="$T/CSS/c"
 PLL="$C/css_pll.c $C/css_corr.c $C/css_pllaux.c $C/css_retro.c $C/css_pfft.c $C/css_trk.c $C/css_dec.c $C/css_mf.c $C/css_fft.c"
-APP="$HERE/i586_libgcc.c $HERE/dsp.c $HERE/selftest.c $HERE/bench.c $HERE/bench_css.c $HERE/main.c $HERE/aio.c $HERE/css_live.c $HERE/css_mfrx.c $HERE/drift.c $HERE/ranging.c $HERE/rl_live.c $HERE/ofdm_live.c $HERE/hs_wire.c $HERE/hs_probe.c $HERE/hs_msg.c $HERE/hs_link.c $HERE/ql_frame.c $HERE/dx_filt.c $HERE/dx_ec.c $HERE/ident.c $HERE/plat_fb.c"
+APP="$HERE/i586_libgcc.c $HERE/dsp.c $HERE/selftest.c $HERE/bench.c $HERE/bench_css.c $HERE/main.c $HERE/aio.c $HERE/css_live.c $HERE/css_mfrx.c $HERE/drift.c $HERE/ranging.c $HERE/rl_live.c $HERE/ofdm_live.c $HERE/hs_wire.c $HERE/hs_probe.c $HERE/hs_msg.c $HERE/hs_link.c $HERE/batstore.c $HERE/diagcap.c $HERE/calib.c $HERE/nprng.c $HERE/fftc.c $HERE/cca.c $HERE/cssbcast.c $HERE/promote.c $HERE/mesh.c $HERE/hub.c $HERE/mel.c $HERE/iq_link.c $HERE/ql_frame.c $HERE/dx_filt.c $HERE/dx_ec.c $HERE/ident.c $HERE/plat_fb.c"
 S="$WORK/stage/ne0k-nuklear"; BIN="$S/ne0k-nuklear"
 rm -rf "$WORK"; mkdir -p "$S/src" "$S/demos/udp_chat" "$OUT"
 
@@ -59,7 +60,7 @@ echo "== stage =="
 for f in $CORES $PLL; do cp "$f" "$S/src/"; done
 cp "$C"/css_*.h "$HERE/css_bench_tab.h" "$HERE/gen_css_bench.py" "$S/src/"
 for f in "$O"/ofdm_*.h "$T/c/rs255.h" "$T/CSS/c"/css_enc.h "$HERE"/dsp.h; do cp "$f" "$S/src/"; done
-cp "$HERE/dsp.c" "$HERE/selftest.c" "$HERE/bench.c" "$HERE/bench_css.c" "$HERE/main.c" "$HERE/aio.c" "$HERE/aio.h" "$HERE/css_live.c" "$HERE/css_live.h" "$HERE/css_mfrx.c" "$HERE/css_mfrx.h" "$HERE/drift.c" "$HERE/drift.h" "$HERE/ranging.c" "$HERE/rl_live.c" "$HERE/rl_live.h" "$HERE/ofdm_live.c" "$HERE/hs_wire.c" "$HERE/hs_wire.h" "$HERE/hs_probe.c" "$HERE/hs_probe.h" "$HERE/hs_msg.c" "$HERE/hs_msg.h" "$HERE/hs_link.c" "$HERE/hs_link.h" "$HERE/ql_frame.c" "$HERE/ql_frame.h" "$HERE/dx_filt.c" "$HERE/dx_filt.h" "$HERE/dx_ec.c" "$HERE/dx_ec.h" "$HERE/ident.c" "$HERE/ident.h" "$HERE/ofdm_live.h" "$HERE/ranging.h" "$HERE/plat.h" "$HERE/plat_fb.c" "$HERE/i586_libgcc.c" "$HERE/font.h" "$HERE/mkzip.c" \
+cp "$HERE/dsp.c" "$HERE/selftest.c" "$HERE/bench.c" "$HERE/bench_css.c" "$HERE/main.c" "$HERE/aio.c" "$HERE/aio.h" "$HERE/css_live.c" "$HERE/css_live.h" "$HERE/css_mfrx.c" "$HERE/css_mfrx.h" "$HERE/drift.c" "$HERE/drift.h" "$HERE/ranging.c" "$HERE/rl_live.c" "$HERE/rl_live.h" "$HERE/ofdm_live.c" "$HERE/hs_wire.c" "$HERE/hs_wire.h" "$HERE/hs_probe.c" "$HERE/hs_probe.h" "$HERE/hs_msg.c" "$HERE/hs_msg.h" "$HERE/hs_link.c" "$HERE/hs_link.h" "$HERE/batstore.c" "$HERE/batstore.h" "$HERE/diagcap.c" "$HERE/diagcap.h" "$HERE/calib.c" "$HERE/calib.h" "$HERE/nprng.c" "$HERE/nprng.h" "$HERE/fftc.c" "$HERE/fftc.h" "$HERE/cca.c" "$HERE/cca.h" "$HERE/cssbcast.c" "$HERE/cssbcast.h" "$HERE/promote.c" "$HERE/promote.h" "$HERE/mesh.c" "$HERE/mesh.h" "$HERE/hub.c" "$HERE/hub.h" "$HERE/mel.c" "$HERE/mel.h" "$HERE/ql_frame.c" "$HERE/ql_frame.h" "$HERE/dx_filt.c" "$HERE/dx_filt.h" "$HERE/dx_ec.c" "$HERE/dx_ec.h" "$HERE/ident.c" "$HERE/ident.h" "$HERE/ofdm_live.h" "$HERE/ranging.h" "$HERE/plat.h" "$HERE/plat_fb.c" "$HERE/i586_libgcc.c" "$HERE/font.h" "$HERE/mkzip.c" \
    "$HERE/build_i586fb.sh" "$HERE/prereq_i586fb.sh" "$HERE/nuklear.h" "$HERE/settings_tab.h" "$HERE/settings_c89.h" "$HERE/gen_settings.sh" "$HERE/keys_read.h" "$HERE/gen_keys_read.sh" "$S/src/"
 cp "$DEMOS/udp_chat/udp_chat.c" "$S/demos/udp_chat/"
 cp "$HERE/README.txt" "$S/README.txt"; cp "$WORK/selftest.log" "$S/selftest.log"

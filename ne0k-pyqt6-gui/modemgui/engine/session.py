@@ -10,6 +10,7 @@ later phases as additional consumers of the same tap.
 from __future__ import annotations
 
 import math
+import os
 import queue
 import dataclasses
 import threading
@@ -17,13 +18,14 @@ import time
 
 import numpy as np
 
-from ..audio import AudioError, AudioPipe, DeviceInfo, Registry, StreamSpec
+from ..audio import AudioError, AudioPipe, DeviceInfo, Registry, StreamSpec, rfhint
 from .ident import Identifier
-from .events import Event, Levels, Spectrum, Status
+from .events import Event, Levels, Spectrum, Status, TxRule
 from .selftest import LoopbackResult, loopback
 from .spectro import Stft
 
 LEVEL_HZ = 20.0
+RF_ENV = "MODEMGUI_TX_RF"          # default for Session.tx_rf: what a plain sample sink puts on air
 
 
 def _db(x: float) -> float:
@@ -39,6 +41,7 @@ class Session:
         self.registry = registry or Registry()
         self.spec = StreamSpec(rate, block, iq)   # iq: complex baseband on an iq: device (IqConfig)
         self.events: "queue.Queue[Event]" = queue.Queue(maxsize=512)
+        self.dropped_events = 0                   # events _emit threw away because the queue was full
         self._stft_args = (nfft, hop)
         self._pipe: AudioPipe | None = None
         self._worker: threading.Thread | None = None
@@ -56,6 +59,13 @@ class Session:
         self.tx_channels = "both"           # OutputConfig.tx_channels, taken into the spec at the next open()
         self.rate = rate                    # OutputConfig.sample_rate, taken into the spec at the next open()
         self.keyup_tone = True              # GeneralConfig.keyup_tone: ofdm_link.keyup() leads each burst with a tone
+        # TX rules, engine/txrules.py: the region ruleset an RF sink transmits under.  A sink's own region=
+        # option wins; then this; then $MODEMGUI_TX_REGION.  An RF sink with none of them does not open.
+        self.tx_region = ""
+        self.tx_access = ""                 # force one access alternative by mode name; "" = first that fits
+        self.tx_margin = 0.95
+        self.tx_rf = ""                     # rf keys for a sink that carries no description: audio/rfhint.py
+        self.tx_gate = None                 # the open pipe's TxGate, None for a sink with no RF hint
 
     # -- events -------------------------------------------------------------
 
@@ -71,9 +81,13 @@ class Session:
                 return
             except queue.Full:                  # UI stalled: drop oldest, never block audio
                 try:
-                    self.events.get_nowait()
+                    old = self.events.get_nowait()
                 except queue.Empty:
-                    pass
+                    continue
+                self.dropped_events += 1
+                if self.dropped_events == 1 or type(old).__name__ not in ("Levels", "Spectrum"):
+                    print(f"session: event queue full, dropped {type(old).__name__} "
+                          f"({self.dropped_events} dropped so far)", flush=True)
 
     def _emit_raw_error(self, msg: str) -> None:
         self._emit(Status("error", msg))
@@ -121,8 +135,11 @@ class Session:
                 self.spec = dataclasses.replace(self.spec, tx_channels=self.tx_channels, rate=int(self.rate))
             pipe = AudioPipe(self.registry, self.spec)
             try:
-                pipe.open(rx, tx).start()
+                pipe.open(rx, tx)
+                self._install_gate(pipe, rx, tx)
+                pipe.start()
             except AudioError as e:
+                pipe.close()
                 self._emit(Status("error", str(e), rx, tx))
                 raise
             self._pipe = pipe
@@ -136,6 +153,52 @@ class Session:
     def close(self) -> None:
         with self._lock:
             self._close_locked()
+
+    def _tx_rule_event(self, kind: str, msg: str) -> None:
+        print(f"txrules: {msg}", flush=True)
+        self._emit(TxRule(kind, msg))
+
+    def _install_gate(self, pipe: AudioPipe, rx: str | None, tx: str | None) -> None:
+        """Build the TX gate an RF sink asks for, from its ``tx_gate_hint`` and the region setting."""
+        from . import txrules
+        self.tx_gate = None
+        rf = self.tx_rf or os.environ.get(RF_ENV, "")
+        if rf and pipe.sink is not None and not getattr(pipe.sink, "tx_gate_hint", None):
+            rfhint.apply(pipe.sink, rf, self.spec, f"{tx}: TX RF setting")
+        hint = getattr(pipe.sink, "tx_gate_hint", None)
+        if not hint:
+            return
+        region = hint.get("region") or self.tx_region or os.environ.get(txrules.REGION_ENV, "")
+        if not region:
+            raise AudioError(f"{tx}: an RF transmitter needs a TX region, e.g. region=lab-coax on the address; "
+                             f"have {', '.join(txrules.region_ids())}")
+        fs_dbm = hint.get("rx_fs_dbm")
+        can_sense = fs_dbm is not None and rx is not None
+        st = txrules.Station(float(hint["centre_hz"]), float(hint["bw_hz"]), hint.get("eirp_dbm"),
+                             bool(hint.get("hopping", False)), bool(hint.get("afa", False)), can_sense)
+        try:
+            plan = txrules.plan(region, st, hint.get("access") or self.tx_access or None)
+        except txrules.RulesError as e:
+            raise AudioError(f"{tx}: TX refused: {e}") from None
+        sense = txrules.ChannelSense(float(fs_dbm)) if can_sense else None
+        gate = txrules.TxGate(plan, sense=sense, margin=float(hint.get("margin") or self.tx_margin),
+                              on_event=self._tx_rule_event,
+                              tail_s=float(hint.get("burst_tail_s", 0.0)))
+        if sense is not None:
+            rate = float(self.spec.rate)
+
+            def feed(b, sense=sense, rate=rate):
+                x = b.samples
+                p = float(np.mean(np.abs(x) ** 2)) if len(x) else 0.0
+                sense.feed(len(x) / rate, 10 * math.log10(p) if p > 1e-20 else -200.0, b.tx_active)
+            pipe.rx_block_hooks.append(feed)
+        pipe.tx_gate = self.tx_gate = gate
+        self._tx_rule_event("plan", plan.describe())
+
+    def tx_rules_status(self) -> str:
+        """One line for the status bar: the plan, window use, holds and refusals; "" with no gate."""
+        g = self.tx_gate
+        return g.status() if g is not None else ""
 
     def _close_locked(self) -> None:
         if not self._pipe:

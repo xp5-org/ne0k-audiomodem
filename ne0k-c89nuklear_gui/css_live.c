@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <limits.h>
 #include "css_live.h"
 #include "css_enc.h"
 #include "css_trk.h"
@@ -139,6 +140,7 @@ long csl_tx_len(const csl_cfg *c, int n)
 {
     css_enc_cfg g;
     int sh, nf = csl_frames(c, n, &sh);
+    if (nf > CSL_SEQ_CHUNKS) return -8;            /* bit 7 of the seq byte is the last-chunk mark */
     if (csl_geom(c, sh, &g) != 0) return -1;
     return (long)csl_sps(c) * (CSL_LEAD + CSL_TAIL) +
            (long)nf * (csl_training(c->dur) + CSL_NPRE + g.frame_symbols) * csl_sps_eff(c);
@@ -191,7 +193,7 @@ long csl_tx_build(const csl_cfg *c, const unsigned char *raw, int n, float *out,
         for (i = 0; i < ch && f * ch + i < n; i++) chunk[i] = raw[f * ch + i];
         for (i = 0; i < train; i++) CSL_SYM(i % 2 == 0);
         for (i = 0; i < CSL_NPRE; i++) CSL_SYM(csl_pre[i]);
-        if (css_enc_inner(&g, f & 255, chunk, inner) < 0) { total = -5; goto out; }
+        if (css_enc_inner(&g, f | (c->last_flag && f == nf - 1 ? CSL_SEQ_LAST : 0), chunk, inner) < 0) { total = -5; goto out; }
         nframe = 1 + ch + c->crc;
         if (rs) {
             nframe = rs255_encode(rs, inner, nframe, frame, 1 + ch + 4 + 2 * c->rs_t + 16);
@@ -216,12 +218,21 @@ out:
  * geometries, grid phase 0 and 1/2 symbol), run a slice per feed call so audio keeps flowing, and merged by
  * chunk number; what is still missing is tier 5 (lost / delivered marked errored). */
 #define CSL_MAX_CHUNKS 256
+/* After a frame, a symbol this far under that frame's SNR is weak to the end rule and to the chunk count.  The
+ * room whitener's 8 s median PSD is mostly the sender's chirp for a few seconds after a loud burst, and the noise
+ * it shapes reads strong just over the floor.  The sender's next frame does not arrive 10 dB under the one just
+ * read, and when the frame itself is within 10 dB of the floor the rule changes nothing. */
+#define CSL_END_DROP_DB 10.0
 #define CSL_DELIV 64
+#define CSL_MAX_ERRS 32
+#define CSL_FRAME_PRE 256
+#define CSL_FRAME_END 64
 #define CSL_SEED_MAX_S 1800.0
 #define CSL_AUDIO_CAP_S 1200.0
 
 typedef struct {
-    int    seq, src_short;           /* src_short: read by the short-geometry scanner */
+    int    seq, src_short;           /* seq: chunk number; src_short: read by the short-geometry scanner */
+    int    last, raw;                /* last: bit 7 of the seq byte, the packet's last chunk; raw: the byte on the air */
     unsigned char data[256];
     int    n;
     long   g;                        /* RX index of the frame */
@@ -234,6 +245,8 @@ typedef struct {
     long   a0, a1;
     csl_rec *recs; int nrec, caprec;
     int    errors, rescue_ok, rescue_lost, strong, preambles, tier4_added;
+    long   eg[CSL_MAX_ERRS], epre[CSL_MAX_ERRS];   /* each live CRC failure: frame end, its preamble's start */
+    int    neg;
     double grid;
 } csl_burst;
 
@@ -247,11 +260,12 @@ struct csl_rx;
 typedef struct {
     struct csl_rx *rx;
     cmf   *d;
-    int    sh, primary, frame_syms, chunk;
+    int    sh, primary, frame_syms, chunk, train;
     long   base;
     csl_burst *burst;
     int    strong_run, weak_run, frame_end_on;
-    long   weak_from, frame_end;
+    long   weak_from, weak_from_g, frame_end;   /* weak_from_g: RX index the weak run started at */
+    double frame_snr;                /* the last frame's SNR, dB: the end rule's reference (CSL_END_DROP_DB) */
     double grid;
     double strong_db;
 } csl_scan;
@@ -281,6 +295,10 @@ struct csl_rx {
     float    *aud; long aud_lo, aud_n, aud_cap;
     struct { long g0, g1; int n; unsigned char k[CSL_MAX_PKT + 2]; } dl[CSL_DELIV];
     int       ndl, dl0;
+    long      fpre[CSL_FRAME_PRE];   /* preamble start of every frame either scanner read, a ring */
+    int       nfpre;
+    long      fend[CSL_FRAME_END];   /* RX index every frame either scanner read ended at, a ring ... */
+    int       fend_sh[CSL_FRAME_END], nfend;   /* ... and the geometry that read it */
     struct { double sps; long t; int on; } peer[16], lastc;
     double    trk_x; int trk_on;
     csl_job  *jobs[8]; int njobs;
@@ -310,6 +328,19 @@ static double rx_seed(const csl_rx *r)
 }
 
 /* ---- packets from chunk records (_packets / _gaps / _merge) */
+static void rc_seq(csl_rec *rc, int raw)
+{
+    rc->raw = raw & 255; rc->seq = raw & (CSL_SEQ_LAST - 1); rc->last = (raw & CSL_SEQ_LAST) != 0;
+}
+
+/* the chunk that carries the last-chunk mark, or -1: the sender does not mark or that chunk was not read */
+static int pk_last(const csl_pk *p)
+{
+    int i, l = -1;
+    for (i = 0; i < p->nrecs; i++) if (p->recs[i]->last && p->recs[i]->seq > l) l = p->recs[i]->seq;
+    return l;
+}
+
 static int pk_split(csl_rec *recs, int n, csl_pk *out, int maxp)
 {
     int np = 0, i;
@@ -317,7 +348,7 @@ static int pk_split(csl_rec *recs, int n, csl_pk *out, int maxp)
         int s = recs[i].seq;
         csl_pk *p = np ? &out[np - 1] : 0;
         if (s < 0 || s >= CSL_MAX_CHUNKS) continue;
-        if (!p || s == 0 || p->have[s] || s < p->maxs) {
+        if (!p || s == 0 || p->have[s] || s < p->maxs || pk_last(p) >= 0) {
             if (np == maxp) break;
             p = &out[np++];
             memset(p, 0, sizeof *p);
@@ -374,14 +405,70 @@ static int rx_covered(const csl_rx *r, long a0, long a1)
     return 0;
 }
 
-static void rx_deliver(csl_rx *r, int sc, const csl_burst *b, const csl_pk *p)
+/* the chunk passed its CRC only through a rescue: flipped symbols, a refit, a previous-frame or tier 4
+ * re-read.  Each rescue tries many readings, so its CRC-16 pass is far weaker evidence than a clean one. */
+static int rec_rescued(const csl_rec *c) { return strcmp(c->source, "mf") && strcmp(c->source, "tier4_mf"); }
+
+/* _misfits: drop rescued chunks whose arrival does not fit their number.  A packet's frames go out back to
+ * back, so chunk s arrives s - r frame periods after chunk r; a clean chunk of the packet is the reference.
+ * A rescue's false CRC pass on the next transmission's audio carries a number unrelated to its time. */
+static void pk_drop_misfits(csl_rx *r, int sc, const csl_burst *b, csl_pk *p)
+{
+    const csl_rec *ref = 0, *c;
+    double period = (double)r->s[sc].frame_syms * r->sps_eff, span;
+    int i, j, s;
+    char m[200];
+    for (i = 0; i < p->nrecs && !ref; i++) if (!rec_rescued(p->recs[i])) ref = p->recs[i];
+    if (!ref) return;
+    for (i = 0; i < p->nrecs; ) {
+        c = p->recs[i];
+        span = (double)(c->seq - ref->seq) * period;
+        if (!rec_rescued(c) || fabs((double)(c->g - ref->g) - span) <= period / 2 + 1e-3 * fabs(span)) { i++; continue; }
+        s = c->seq;
+        sprintf(m, "css mf[%s]: chunk %d via %.47s dropped: it arrived %.1fs into the transmission, off the packet's frame timing",
+                sc ? "short" : "main", s, c->source, (double)(c->g - b->a0) / r->c.fs);
+        rlog(r, m);
+        for (j = i; j + 1 < p->nrecs; j++) p->recs[j] = p->recs[j + 1];
+        p->nrecs--;
+        if (s >= 0 && s < CSL_MAX_CHUNKS && p->have[s] && p->r[s] == c) {
+            p->have[s] = 0; p->r[s] = 0; p->n--;
+            p->maxs = 0;
+            for (j = 0; j < CSL_MAX_CHUNKS; j++) if (p->have[j]) p->maxs = j;
+        }
+    }
+}
+
+/* Live CRC failures of b whose frame ended in (lo, hi] and that no frame accounts for.  A frame read by either
+ * scanner whose preamble starts inside a failed frame's span is what the failed read was: a header-only frame read
+ * through the main geometry, which locks on the same preamble, or the real frame the decoder found in a lost
+ * frame's window.  The frame before it ends where it starts and the frame after it starts after it ends, so
+ * neither counts.  Failures past CSL_MAX_ERRS have no position and always count. */
+static int b_errors(const csl_rx *r, const csl_burst *b, long lo, long hi)
+{
+    long m = 3L * r->sps_eff;
+    int i, q, n = b->errors - b->neg, nf = r->nfpre < CSL_FRAME_PRE ? r->nfpre : CSL_FRAME_PRE;
+    if (n < 0) n = 0;
+    for (i = 0; i < b->neg; i++) {
+        int seen = 0;
+        if (b->eg[i] <= lo || b->eg[i] > hi) continue;
+        for (q = 0; q < nf && !seen; q++) if (r->fpre[q] >= b->epre[i] - m && r->fpre[q] <= b->eg[i] - m) seen = 1;
+        if (!seen) n++;
+    }
+    return n;
+}
+
+static void rx_deliver(csl_rx *r, int sc, const csl_burst *b, csl_pk *p)
 {
     unsigned char raw[CSL_MAX_PKT + 260];
-    int n = 0, s, i, gaps = pk_gaps(p), unresolved;
+    int n = 0, s, i, gaps, unresolved, rescued = 0;
     long g0 = 0, g1 = 0, tol = (long)r->frame_syms * r->sps_eff;
     double snr = 0.0, grid;
     csl_packet pk;
     char m[300];
+    pk_drop_misfits(r, sc, b, p);
+    if (!p->n) return;
+    gaps = pk_gaps(p);
+    for (i = 0; i < p->nrecs; i++) if (rec_rescued(p->recs[i])) rescued = 1;
     if (gaps) {
         if (r->s[sc].primary) {
             int k = 0;
@@ -392,20 +479,30 @@ static void rx_deliver(csl_rx *r, int sc, const csl_burst *b, const csl_pk *p)
         }
         return;
     }
+    if (r->c.last_flag && pk_last(p) < 0) {
+        /* the network marks last chunks, so a packet without one was cut: its sender was still on the air */
+        if (r->s[sc].primary) {
+            sprintf(m, "css mf[main]: tier5 packet cut: chunks 0..%d read, no last-chunk mark", p->maxs);
+            rlog(r, m);
+        }
+        return;
+    }
     for (s = 0; s <= p->maxs; s++) {
         const csl_rec *c = p->r[s];
         int len = c->n;
         unsigned char tmp[260];
         memcpy(tmp, c->data, (size_t)len);
         if (r->short_chunk && p->n == 1 && len > r->short_chunk + r->crc) {
-            /* _unpad_short: a header-only frame read through the main geometry */
+            /* _unpad_short: a header-only frame read through the main geometry.  The bytes after its CRC
+             * are zero, or anything when a rescue passed the chunk: the rescue tries many readings of the
+             * noise after the short frame, and a valid short frame at its head is that short frame. */
             int nn = r->short_chunk, k = r->crc, z = 1, q;
             for (q = nn + k; q < len; q++) if (tmp[q]) z = 0;
-            if (z) {
+            if (z || rescued) {
                 unsigned char h[260];
                 unsigned long crc;
                 int match = 1;
-                h[0] = (unsigned char)(s & 0xFF); memcpy(h + 1, tmp, (size_t)nn);
+                h[0] = (unsigned char)c->raw; memcpy(h + 1, tmp, (size_t)nn);
                 crc = k == 2 ? (unsigned long)css_crc16(h, nn + 1) : css_crc32(h, nn + 1);
                 for (q = 0; q < k; q++) if (tmp[nn + q] != (unsigned char)((crc >> (8 * (k - 1 - q))) & 0xFF)) match = 0;
                 if (match) len = nn;
@@ -432,7 +529,9 @@ static void rx_deliver(csl_rx *r, int sc, const csl_burst *b, const csl_pk *p)
         int slot = r->ndl < CSL_DELIV ? r->ndl++ : (r->dl0++ % CSL_DELIV);
         r->dl[slot].g0 = g0; r->dl[slot].g1 = g1; r->dl[slot].n = n; memcpy(r->dl[slot].k, raw, (size_t)n);
     }
-    unresolved = r->s[sc].primary ? b->errors - b->tier4_added : 0;
+    /* a live CRC failure tier 4 did not make up for may be this packet's trailing chunk (no gap shows it): only a
+       failure where that chunk would be, a frame period after the packet's last chunk, marks it */
+    unresolved = r->s[sc].primary ? b_errors(r, b, g1, g1 + tol + 3L * r->sps_eff) - b->tier4_added : 0;
     if (unresolved < 0) unresolved = 0;
     snr = p->nrecs ? snr / p->nrecs : 0.0;
     grid = p->nrecs && p->recs[p->nrecs - 1]->grid > 0.0 ? p->recs[p->nrecs - 1]->grid : b->grid;
@@ -526,7 +625,7 @@ static void job_frame(void *u, const cmf_frame *f)
         j->got = q; j->capgot = nc;
     }
     memset(&rc, 0, sizeof rc);
-    rc.seq = f->seq; rc.n = f->ndata > 256 ? 256 : f->ndata; memcpy(rc.data, f->data, (size_t)rc.n);
+    rc_seq(&rc, f->seq); rc.n = f->ndata > 256 ? 256 : f->ndata; memcpy(rc.data, f->data, (size_t)rc.n);
     rc.g = j->off + f->at_sample; rc.snr = f->snr_db; rc.grid = f->grid_sps;
     sprintf(rc.source, "tier4_%.40s", f->source);
     j->got[j->ngot++] = rc;
@@ -555,7 +654,7 @@ static int job_start_pass(csl_rx *r, csl_job *j)
 }
 
 /* one pass ended: merge, decide whether another is worth it.  1 = the job is done */
-static int job_pass_done(csl_job *j)
+static int job_pass_done(const csl_rx *r, csl_job *j)
 {
     csl_pk *pk = (csl_pk *)calloc(32, sizeof(csl_pk)), *bt;
     int np, nb, i, done = 0, gaps = 0;
@@ -584,7 +683,7 @@ static int job_pass_done(csl_job *j)
         b->tier4_added += added;
         np = pk_split(b->recs, b->nrec, pk, 16);
         for (i = 0; i < np; i++) gaps += pk_gaps(&pk[i]);
-        if (!gaps && b->tier4_added >= b->errors) done = 1;
+        if (!gaps && b->tier4_added >= b_errors(r, b, LONG_MIN, LONG_MAX)) done = 1;
     }
     free(pk);
     cmf_free(j->d); j->d = 0;
@@ -604,7 +703,7 @@ static void jobs_run(csl_rx *r, long budget)
             if (k > 0) { cmf_push(j->d, j->x + j->pos, k); j->pos += k; budget -= k; }
             if (j->pos < j->nx) continue;
             cmf_flush(j->d);
-            if (!job_pass_done(j)) continue;
+            if (!job_pass_done(r, j)) continue;
         }
         finish(r, j, 1);
         memmove(r->jobs, r->jobs + 1, sizeof(csl_job *) * (size_t)(r->njobs - 1));
@@ -620,7 +719,7 @@ static int want_tier4(const csl_rx *r, const csl_burst *b)
     long expected = b->strong / (r->frame_syms > 1 ? r->frame_syms : 1);
     if (!pk) return 0;
     np = pk_split(b->recs, b->nrec, pk, 16);
-    if (b->errors) w = 1;
+    if (b_errors(r, b, LONG_MIN, LONG_MAX)) w = 1;
     for (i = 0; i < np; i++) if (pk_gaps(&pk[i])) w = 1;
     if (!w) {
         if (!np) w = b->preambles > 0 || b->strong >= r->head;
@@ -698,10 +797,24 @@ static void sc_close(csl_scan *s, long abs_)
     burst_done(s->rx, (int)(s - s->rx->s), b);
 }
 
+/* a frame read by the other geometry's scanner ended within 3 symbols of RX index g */
+static int other_frame_ended(const csl_rx *r, int sh, long g)
+{
+    long m = 3L * r->sps_eff;
+    int i, n = r->nfend < CSL_FRAME_END ? r->nfend : CSL_FRAME_END;
+    for (i = 0; i < n; i++)
+        if (r->fend_sh[i] != sh && r->fend[i] >= g - m && r->fend[i] <= g + m) return 1;
+    return 0;
+}
+
 static int sc_ended(csl_scan *s, const cmf_sym *y)
 {
     csl_rx *r = s->rx;
     if (s->weak_run >= r->hang_syms + s->frame_syms) return 1;
+    /* the other geometry read a frame that ended where these weak symbols began: that frame was the
+       transmission's last, read here through this geometry's layout (an ACK sent right behind a DATA keeps
+       the main scanner collecting a frame far longer than the ACK, never in reach of the rule below) */
+    if (s->weak_run >= r->end_syms && other_frame_ended(r, s->sh, s->weak_from_g)) return 1;
     if (!s->frame_end_on) return s->burst->preambles == 0;
     return y->state != CMF_COLLECT && s->weak_from - s->frame_end <= 2 && s->weak_run >= r->end_syms;
 }
@@ -711,13 +824,13 @@ static void sc_symbol(void *u, const cmf_sym *y)
     csl_scan *s = (csl_scan *)u;
     csl_rx *r = s->rx;
     s->grid = y->grid_sps;
-    if (y->strong) {
+    if (y->strong && !(s->frame_end_on && y->snr_db < s->frame_snr - CSL_END_DROP_DB)) {
         s->strong_run++; s->weak_run = 0;
         if (!s->burst && s->strong_run >= 2) sc_open(s, y->abs - (long)r->sps_eff);
         if (s->burst) { s->burst->strong++; s->burst->grid = y->grid_sps; }
     } else {
         s->strong_run = 0; s->weak_run++;
-        if (s->weak_run == 1) s->weak_from = y->sym;
+        if (s->weak_run == 1) { s->weak_from = y->sym; s->weak_from_g = s->base + y->abs; }
         if (s->burst && s->weak_run >= r->hang_syms && sc_ended(s, y)) sc_close(s, y->abs);
     }
     if (s->primary) r->st.synced = s->burst != 0 && y->strong;
@@ -736,11 +849,19 @@ static void sc_event(void *u, const cmf_ev *e)
         if (s->primary) { r->st.syncs++; r->st.last_sync_score = 1.0; }
         break;
     case CMF_EV_FRAME:
-        s->frame_end_on = 1; s->frame_end = e->end_sym;
+        s->frame_end_on = 1; s->frame_end = e->end_sym; s->frame_snr = e->snr_db;
         break;
     case CMF_EV_FRAME_ERROR:
-        s->frame_end_on = 1; s->frame_end = e->end_sym;
-        if (s->burst) s->burst->errors++;
+        s->frame_end_on = 1; s->frame_end = e->end_sym; s->frame_snr = e->snr_db;
+        if (s->burst) {
+            csl_burst *eb = s->burst;
+            if (eb->neg < CSL_MAX_ERRS) {
+                eb->eg[eb->neg] = s->base + e->abs;
+                eb->epre[eb->neg] = s->base + e->abs - (long)(s->frame_syms - s->train) * r->sps_eff;
+                eb->neg++;
+            }
+            eb->errors++;
+        }
         if (s->primary) r->st.frame_errors++;
         break;
     case CMF_EV_RESCAN:
@@ -762,17 +883,40 @@ static void sc_frame(void *u, const cmf_frame *f)
     csl_burst *b;
     char m[260];
     memset(&rc, 0, sizeof rc);
-    rc.seq = f->seq; rc.n = f->ndata > 256 ? 256 : f->ndata; memcpy(rc.data, f->data, (size_t)rc.n);
+    rc_seq(&rc, f->seq); rc.n = f->ndata > 256 ? 256 : f->ndata; memcpy(rc.data, f->data, (size_t)rc.n);
     rc.g = s->base + f->at_sample; rc.snr = f->snr_db; rc.grid = f->grid_sps; rc.src_short = s->sh;
+    r->fpre[r->nfpre++ % CSL_FRAME_PRE] = rc.g - (long)(s->frame_syms - s->train) * r->sps_eff;
+    r->fend[r->nfend % CSL_FRAME_END] = rc.g; r->fend_sh[r->nfend % CSL_FRAME_END] = s->sh;
+    if (++r->nfend >= 2 * CSL_FRAME_END) r->nfend -= CSL_FRAME_END;
     sprintf(rc.source, "%.47s", f->source);
-    b = sc_open(s, f->at_sample);
+    if (s->primary && rc.seq == 0 && s->burst && s->burst->nrec > 0) {
+        /* chunk 0 starts a packet, so the chunks the open transmission holds are whole packets: close it where
+           this frame began and open a new one for this packet.  Packets aired back to back with short gaps, a CSS
+           broadcast stream, never show hang_s of weak symbols in a row and would stay one transmission. */
+        long start = f->at_sample - (long)s->frame_syms * r->sps_eff;
+        int moved = s->burst->strong < s->frame_syms ? s->burst->strong : s->frame_syms;   /* this frame's, counted before it read */
+        if (start < s->burst->a0 - s->base) start = s->burst->a0 - s->base;
+        s->burst->strong -= moved;
+        sc_close(s, start);
+        b = sc_open(s, start);
+        if (b) b->strong += moved;
+    } else
+        b = sc_open(s, f->at_sample);
     if (!b) return;
     b_add(b, &rc);
     if (s->primary) r->st.frames++;
-    sprintf(m, "css rx chunk %d [%s] via %s snr=%.1fdB grid %+.1f ppm doubt=%d", f->seq, s->sh ? "short" : "main", f->source,
+    sprintf(m, "css rx chunk %d [%s] via %s snr=%.1fdB grid %+.1f ppm doubt=%d", rc.seq, s->sh ? "short" : "main", f->source,
             f->snr_db, rx_ppm(r, f->grid_sps), f->doubt);
     rlog(r, m);
-    if (!s->primary && f->seq == 0) {
+    if (s->primary && rc.last) {
+        /* the marked last chunk completes its packet: hand it up now, not at the end of the transmission.
+           The burst keeps the chunks; delivering them again at close is a duplicate the registry drops. */
+        csl_pk *pk = (csl_pk *)calloc(16, sizeof(csl_pk));
+        int np = pk ? pk_split(b->recs, b->nrec, pk, 16) : 0;
+        if (np && !pk_gaps(&pk[np - 1])) rx_deliver(r, 0, b, &pk[np - 1]);
+        free(pk);
+    }
+    if (!s->primary && rc.seq == 0) {
         /* a header-only frame is a whole packet: hand it up now, not at the end of the transmission */
         csl_pk p;
         memset(&p, 0, sizeof p);
@@ -832,6 +976,7 @@ static int sc_init(csl_rx *r, int k, int sh, char *err, int errlen)
     mc.seed_sps = rx_seed(r);
     if (k > 0) mc.min_snr_db = r->s[0].strong_db;   /* the same filter (sps, track, segments): its floor once */
     s->frame_syms = mc.train + mc.npre + mc.g.frame_symbols;
+    s->train = mc.train;
     s->chunk = mc.g.chunk_size;
     memset(&cb, 0, sizeof cb);
     cb.user = s; cb.on_symbol = sc_symbol; cb.on_event = sc_event; cb.on_frame = sc_frame; cb.on_log = sc_log;

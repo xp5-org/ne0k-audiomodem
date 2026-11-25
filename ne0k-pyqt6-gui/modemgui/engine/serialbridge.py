@@ -493,6 +493,29 @@ class SerialBridge:
             self.log(f"ack -> {dst} seq={seq}")
         threading.Thread(target=go, name="serial-ack", daemon=True).start()
 
+    def _css_unframe(self, ev: Decoded) -> bytes | None:
+        """The bridge's bytes out of a CSS DATA packet, or None when the packet is cut.
+
+        A css_modem packet has no length field, so the receiver cannot tell a transmission it lost after chunk k
+        from a packet that ends there; the bridge's length byte can.  The framed packet (header, length byte,
+        data) fills ceil(len / chunk_size) chunks: more than the chunks read means the rest was still on the air,
+        and that packet is neither delivered nor ACKed.  Fewer bytes than the length byte inside the chunks read
+        are the trailing NULs the receiver strips with the last chunk's padding, and come back as NULs."""
+        p = ev.payload
+        if not p:
+            return b""
+        n = p[0]
+        framed = 2 + 1 + n                       # css_modem header + length byte + data
+        frames = int(getattr(ev, "frames", 0) or 0)
+        room = frames * int(self.cfg.chunk_size)
+        if frames and framed > room:
+            msg = f"seq={ev.seq} cut: {frames} chunk(s) of {-(-framed // self.cfg.chunk_size)}, {len(p) - 1}B of {n}B"
+            self.log(f"rx {msg}: not delivered, not acked")
+            now = time.monotonic()
+            self.session._emit(LinkEvent("err", self.cfg.node_id, ev.src, now, now, f"DATA {msg}"))
+            return None
+        return (p[1:1 + n] + bytes(n))[:n]
+
     # -- receive ------------------------------------------------------------
 
     def _poll_rx(self) -> None:
@@ -520,6 +543,9 @@ class SerialBridge:
                 continue
             if ev.type_name != "DATA":
                 continue
+            data = self._css_unframe(ev)
+            if data is None:
+                continue
             if self.ack and ev.dst == me:        # unicast only; also re-ACK a duplicate
                 self._send_ack(ev.src, ev.seq)
             key = (ev.src, ev.seq)
@@ -527,7 +553,6 @@ class SerialBridge:
                 self.log(f"rx duplicate seq={ev.seq} dropped")
                 continue
             self._last_rx = key
-            data = unframe(ev.payload)
             self._tap(data)
             self._out += data
             self.rx_count += len(data)

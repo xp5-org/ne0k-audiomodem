@@ -232,8 +232,7 @@ def preview(path: str, ofdm_cfg, frame_bytes: int = 255) -> dict:
     chunk of ``chunk_bytes`` plays one note.  A DATA frame of n bytes is ceil((n + header) / chunk_bytes) chunks =
     that many notes; ``frame_bytes`` is the longest stop-and-wait frame.  Raises OSError / ValueError for a bad
     file."""
-    import contextlib
-    import io
+    from .quietio import capture as _capture
     from . import ofdm_link
     raw = load_score(path)
     H, _ = ofdm_link._imports()
@@ -251,7 +250,7 @@ def preview(path: str, ofdm_cfg, frame_bytes: int = 255) -> dict:
     for bits in sorted({1, 2, max(1, int(c.max_bits_per_bin))}):
         flat = np.full(len(sc.data_bins), bits, dtype=int)
         mod = AdaptiveModulator(cfg, sc.bat(flat, 0))
-        with contextlib.redirect_stdout(io.StringIO()):
+        with _capture():
             n = len(mod.encode_bytes(b"\0" * int(c.chunk_bytes)))
         note_s = (n - mod.frame_gap_samp) / float(c.fs)       # one chunk = one note, gap to the next included
         timing.append(dict(bits=bits, note_s=note_s, frame_min_s=chunks_min * note_s,

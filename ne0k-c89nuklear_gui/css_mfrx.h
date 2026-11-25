@@ -42,6 +42,7 @@ typedef struct {
     double seed_sps;            /* the sender's samples/symbol as a host measured it; 0 = nominal       */
     int    seg_trim;            /* matched-filter segments trimmed of 12; < 0 = the decoder's own auto  */
     int    whiten, rescan, prev_frame;
+    int    lost_research;       /* a lost frame's window is searched for a real preamble (mf_lost_window_research) */
     double max_ppm;             /* clock rates beyond this are not clocks (fold / rate list); 500       */
     double min_snr_db;          /* strong-symbol threshold; 0 = the filter's measured noise p99 (mf_min_snr_db) */
 } cmf_cfg;

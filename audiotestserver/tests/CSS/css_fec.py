@@ -327,6 +327,21 @@ def get_bytes_from_bits(bit_list):
     return bytes(out)
 
 
+SEQ_LAST = 0x80          # seq bit 7: the packet's last chunk
+SEQ_CHUNKS = 128           # chunk numbers a seq byte holds beside the last-chunk bit
+
+
+def split_seq(raw: int) -> tuple[int, bool]:
+    """A frame's seq byte -> (chunk number, last chunk of its packet)."""
+    return int(raw) & (SEQ_LAST - 1), bool(int(raw) & SEQ_LAST)
+
+
+def seq_fields(raw: int) -> dict:
+    """The seq keys of a decoded frame record: seq = chunk number, last, seq_raw = the byte on the air."""
+    chunk, last = split_seq(raw)
+    return {"seq": chunk, "last": last, "seq_raw": int(raw)}
+
+
 CRC_CHOICES = (4, 2)
 
 

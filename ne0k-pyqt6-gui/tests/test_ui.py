@@ -211,7 +211,7 @@ def test_one_shared_pll_bar_and_control_column(win):
 def test_modem_mode_lives_in_settings_and_front_panel_shows_it(win):
     from modemgui.ui.settings_dialog import SettingsDialog, _set
     dlg = SettingsDialog(win.app, win, "mode", io=win.io)
-    assert dlg.tabs.tabText(dlg.tabs.currentIndex()) == "Modem Mode"
+    assert dlg.tabs.tabText(dlg.tabs.currentIndex()) == "Modem"
     g = dlg.pages["general"].w
     assert {"modem", "topology", "node_id", "peer_id", "beacon", "beacon_min_s", "beacon_max_s"} <= set(g)
     _set(g["modem"], "css_promote_ofdm"); _set(g["topology"], "mesh")
@@ -245,7 +245,7 @@ def test_status_strip_and_dock_layout_round_trip(tmp_path):
     ini = str(tmp_path / "s.ini")
     w = MainWindow(Session(Registry()), QSettings(ini, QSettings.IniFormat))
     w.strip.refresh()
-    assert w.strip.cpu.text().startswith("CPU ") and "Memory" in w.strip.buf.text()
+    assert w.strip.cpu.text().startswith("CPU ") and " mem " in w.strip.buf.text()
     w.arrange("tabbed")                                   # tab, then pull one back out and float it
     assert len(w.tabifiedDockWidgets(w.panes[0])) == 3
     w.panes[2].setFloating(True)
@@ -268,14 +268,20 @@ def test_gui_runs_the_mesh_node_and_a_self_addressed_send_is_acked(tmp_path):
     app = QApplication.instance() or QApplication([])
     w = MainWindow(Session(Registry()), QSettings(str(tmp_path / "s.ini"), QSettings.IniFormat))
     w.app.css.hear_own = True
-    w.app.general.modem = "css"; w.app.general.node_id = 3; w.app.general.peer_id = 3
+    g = w.app.general
+    g.modem = "css"; g.topology = "mesh"; g.node_id = 3; g.mesh_dst = 3     # pinned to itself: one node on the loop
     w.session.open("loop:ab", "loop:ab")
+    end = time.monotonic() + 10
+    while not w.session.is_open and time.monotonic() < end:
+        app.processEvents(); time.sleep(0.05)
+    w._power_on()                                             # the link starts with the modem, not with audio
     end = time.monotonic() + 10
     while w.link is None and time.monotonic() < end:          # the bridge delivers the "open" status
         app.processEvents(); time.sleep(0.05)
     assert isinstance(w.link, MeshNode) and w.link.me == 3
     w.send_text("hi mesh")
-    end = time.monotonic() + 90
+    assert "to node 3" in w.statusBar().currentMessage()     # the outbox has a destination at once
+    end = time.monotonic() + 240                              # hearing its own DATA, the ACK can take 3 tries
     while w.link.tx_count == 0 and time.monotonic() < end:
         app.processEvents(); time.sleep(0.05)
     assert w.link.tx_count == 1 and w.link.rx_count >= 1           # DATA was ACKed through the control plane

@@ -7,6 +7,7 @@
 #include <math.h>
 #include <time.h>
 #include "hs_link.h"
+#include "batstore.h"
 #include "hs_msg.h"
 #include "ofdm_hs.h"
 #include "ql_frame.h"
@@ -14,6 +15,7 @@
 #include "dx_ec.h"
 #include "ofdm_cfg.h"
 #include "ofdm_fdd.h"
+#include "mel.h"
 
 #if OFDM_HS_BAT_MAX < HSW_MAX_BYTES
 #error "build with -DOFDM_HS_BAT_MAX=1544 (HSW_MAX_BYTES): ofdm_hs.c must hold a raw table of every geometry"
@@ -24,6 +26,7 @@
 #define TX_TAIL_S     0.3        /* _play: sink tail     */
 #define DEFER_S       15.0       /* _send_hs: never talk over the peer's tail */
 #define BUSY_LOOK_S   0.4        /* _air_busy            */
+#define CS_BATCH      4096       /* session.CS_BATCH: samples per carrier-sense detector push */
 #define MAX_DECODE_S  60.0
 #define MIN_DECODE_S  4.0
 #define NQ            8
@@ -36,6 +39,8 @@
 #define BLK_S         0.05       /* _bursts: 50 ms RMS gate */
 /* table change during the link (ofdm_link.py TABLE_SENDS / TBL_MAGIC, linktable.py) */
 #define TABLE_SENDS   4
+#define MEL_CACHE     8          /* score steps with a receive decoder kept                                   */
+#define MEL_LEAD_S    0.015      /* _PhraseDem.LEAD_S: a chunk's decode opens this far before its preamble    */
 #define TABLE_KEEP    3          /* tables sent, not yet seen in use: decode candidates (ofdm_link.TABLE_KEEP) */
 #define TBL_HDR       7          /* "TBL1" + gen u8 + crc16 of the replaced table u16 BE */
 #define TRK_MARGIN_DB 3.0        /* linktable.MARGIN_DB    */
@@ -51,6 +56,12 @@
 #define DX_WIN         64        /* ec_window at most                      */
 #define DX_Q           (HSL_MAX_SEND / 4 + 8)   /* pieces queued, not numbered yet */
 #define DX_MAX_FRM     64
+#define STA_MAX        100       /* RSV1 / STA1: chunk numbers per status, chunks per window at most */
+#define RSV_LEN        18        /* "RSV1" + <HHIIH> wid, chunks, first step, bytes, crc16 of the bytes */
+#define BCAST_HDR      2         /* bcast chunk length prefix              */
+#define BCAST_IDLE_S   10.0      /* bcast sender: unkey after this long with nothing queued */
+#define BCAST_BACKLOG_S 20.0     /* bcast sender: older queued bytes beyond this much air time are dropped */
+#define BCAST_LOG_S    10.0      /* bcast: one progress line per this long */
 
 /* data TX engine phases (_defer_for_air, keyup, _play) */
 #define DP_NONE  0
@@ -76,6 +87,10 @@ typedef struct { int kind, mtype; unsigned proof; int blen; unsigned char body[O
 struct hsl {
     hsl_cfg c;
     hsl_io io;
+    cca    *cs;                          /* the signal detector (carrier_sense symbol / carrier_detect signal), or 0 */
+    unsigned char *cs_fl;                /* bursts(): one flag per 50 ms block of the capture                  */
+    float  *cs_buf;                      /* Session CS_BATCH: the detector is fed in pushes of >= 4096 samples */
+    long    cs_n, cs_cap;
     /* level carrier sense: Qt LevelFloor(0.05, carrier_db, carrier_margin_db) fed by _Capture._level_feed */
     double lv_hist[LV_HIST], lv_floor, lv_acc;
     int lv_n, lv_pos, lv_have, lv_busy, lv_win, lv_cnt, lv_muted, lv_run;
@@ -93,6 +108,7 @@ struct hsl {
     int nq;
     hsl_status st;
     double probe_ratio;
+    long   id_end;                  /* capture index past the last MSG_IDENT logged: the same ID is never logged twice */
     /* data plane (OfdmLink once up) */
     qlf *qf;
     qlf_rx rx;
@@ -101,7 +117,7 @@ struct hsl {
     int dph, dfa_stage, tx_defer, tx_kind;
     double dfa_end, dfa_until, d_tail_until;
     long tx_n;
-    char tx_what[80];
+    char tx_what[240];
     int tx_seq, rx_next;
     /* oneway */
     unsigned char sbuf[HSL_MAX_SEND];
@@ -168,6 +184,51 @@ struct hsl {
     double prq_t, prq_tried, probe_t, hold_until;
     long prq_i0;
     int neg_rx[HSW_MAX_CARRIERS];
+    /* ---- stream (_listen(stream=True) / _stream_step) ---- */
+    int st_on, st_next, st_bad;
+    long st_a, st_frm, st_total, st_got, st_sent;      /* total: 4 + len + 2 once the length is in, else -1 */
+    unsigned st_crc;
+    unsigned char st_hdr[4], st_tail[2];
+    double st_tpoll;
+    long rxf_until;                                     /* _Capture.rx_until: decoding a frame of ours up to here */
+    qlf_frm *sfrm;
+    unsigned char *sout;                                /* one poll's new bytes: the on_data piece            */
+    /* ---- arq: _send_arq stop-and-wait, _listen_full, deliver ---- */
+    int aq, aq_attempt, aq_seq, aq_len, aq_acked, aq_owe, aq_acking;
+    double aq_until, aq_gap_until;
+    unsigned long aq_rng;
+    /* ---- bcast: _bcast_tx (the feed, the keying) / _listen_bcast (the ls_* fields above) ---- */
+    unsigned char *bfeed;
+    long bfeed_n, bfeed_max, bfeed_cap, bc_n1;
+    int bc_keyed, bc_seq, bc_dfa;
+    double bc_tdata, bc_tlog, bc_dfa_end, bc_dfa_until;
+    long bc_tot_data, bc_tot_fill, bc_tot_chunks;
+    /* ---- arq TX window reservation (tx_window_chunks): _send_rsv / _rsv_window (sender), _on_rsv_ctrl / rx_window
+       (receiver), the control frame queued for the TX (_rsv_send_ctrl) ---- */
+    int rv_id, rv_wid, rv_n, rv_tries, rv_reserved, rv_sta_have, rv_sta_n, rv_ntodo, rv_first;
+    int rv_sta[STA_MAX], rv_todo[STA_MAX];
+    long rv_len, rv_step0;
+    unsigned rv_crc;
+    double rv_until, rv_air;
+    int rr_on, rr_wid, rr_n, rr_done, rr_nexp;
+    int rr_exp[STA_MAX];
+    long rr_nbytes;
+    unsigned long rr_step0;
+    unsigned rr_crc;
+    unsigned char rr_have[STA_MAX];
+    unsigned char *rr_got;                              /* STA_MAX chunks of chunk_bytes                        */
+    int rc_pend, rc_len, rc_txing;
+    unsigned char rc_buf[64 + 2 * STA_MAX];
+    /* ---- carrier schedule (mel.h): the two scores, the step counters (_mel_tx_n / _mel_rx_n / _mel_rx_prev), the
+       step a frame in flight began on, and receive decoders per score step (_mel_dems) ---- */
+    mel *mtx, *mrx;
+    long mel_tx_n, mel_rx_n, mel_rx_prev, aq_step;
+    struct { long step; qlf *q; long air; } mc[MEL_CACHE];
+    int mc_next;
+    qlf_frm *mfrm;
+    /* ---- hsl_send_once ---- */
+    int once, once_seq, once_ack, once_len, rx_src, rx_dst;
+    unsigned char once_d[QLF_MAX_DATA];
 };
 
 static void lg(hsl *h, const char *s) { if (h->io.log) h->io.log(h->io.u, s); }
@@ -186,6 +247,7 @@ void hsl_defaults(hsl_cfg *c)
     c->duplex = 0; c->ec_taps = 256; c->ec_window = 32; c->duplex_split = 0; c->duplex_guard_hz = 600.0;
     c->share = 0.5; c->share_strict = 0; c->ack_wait_s = 8.0; c->stream_poll_s = 1.0;
     c->reprobe_s = 60.0; c->reprobe_off_s = 15.0; c->reprobe_bits = 6;
+    c->schedule_step_carriers = 4; c->schedule_boost_db = 12.0;
 }
 
 int hsl_role_auto(int node_id, int peer_id) { return node_id < peer_id; }
@@ -200,8 +262,8 @@ const char *hsl_state_name(int s)
 static const char *msg_name(int t)
 {
     static const char *nm[] = { "?", "BAT_REPORT", "BAT_ACK", "GO", "RETRY", "FIN", "BAND", "ANNOUNCE", "BLOCKOUT_REQ",
-                                "BLOCKOUT_END", "BAT_TABLES", "BEACON", "HUB" };
-    return t >= 1 && t <= 12 ? nm[t] : "?";
+                                "BLOCKOUT_END", "BAT_TABLES", "BEACON", "HUB", "IDENT" };
+    return t >= 1 && t <= 13 ? nm[t] : "?";
 }
 
 hsl *hsl_new(const hsl_cfg *c, const hsl_io *io, char *err, int errlen)
@@ -226,6 +288,11 @@ hsl *hsl_new(const hsl_cfg *c, const hsl_io *io, char *err, int errlen)
     h->st.f_lo = lo; h->st.f_hi = hi;
     h->keep = (long)(HSL_KEEP_S * h->fs);
     h->lv_win = (int)(0.05 * h->fs);
+    if (c->cs_symbol || c->sense_signal) {          /* cca.cs_for / for_session: one detector serves both */
+        h->cs = cca_new(&c->sense, 130.0);
+        h->cs_fl = (unsigned char *)malloc((size_t)(h->keep / h->lv_win + 2));
+        if (!h->cs || !h->cs_fl) { strcpy(e, "out of memory (carrier detector)"); goto fail; }
+    }
     h->pr = hsp_new(&h->c.probe, (long)(MAX_DECODE_S * h->fs) + 16, e, (int)sizeof e);
     if (!h->pr) goto fail;
     hsm_defaults(&mc);
@@ -261,6 +328,30 @@ fail:
     return 0;
 }
 
+hsm *hsl_msgs(hsl *h) { return h ? h->ms : 0; }
+
+void hsl_msg_scale(hsl *h, double *d, long n)
+{
+    int clamped = 0;
+    hsm_scale_tx(d, n, h->c.amplitude, h->probe_ratio, 0, &clamped);
+}
+
+/* a MSG_IDENT the receiver decoded out of the capture from index base: to io.ident, once per ID; returns the samples
+   from base to past the frame */
+static long heard_ident(hsl *h, long base, const unsigned char *msg, int ml, const hsm_rx_info *inf)
+{
+    char call[HSM_IDENT_MAX + 1], s[80];
+    long air = hsm_tx_len(h->ms, ml, 1);
+    if (air < 0) air = 0;
+    if (base + inf->start + air > h->id_end && hsm_ident_call(msg + 5, ml - 5, call) == 0) {
+        h->id_end = base + inf->start + air;
+        sprintf(s, "hs rx IDENT DE %s (G=%d)", call, inf->groups);
+        lg(h, s);
+        if (h->io.ident) h->io.ident(h->io.u, call);
+    }
+    return inf->start + air;
+}
+
 void hsl_free(hsl *h)
 {
     if (!h) return;
@@ -269,6 +360,10 @@ void hsl_free(hsl *h)
     free(h->ring); free(h->lin); free(h->txbuf);
     free(h->qq); free(h->hist_err); free(h->hist_ref); free(h->prev_snr); free(h->trk_snr);
     free(h->fwork); free(h->frm); hsp_free(h->pr_tx); hsp_free(h->pr_rx);
+    free(h->sfrm); free(h->sout); free(h->bfeed); free(h->rr_got);
+    mel_free(h->mtx); mel_free(h->mrx); free(h->mfrm);
+    { int i; for (i = 0; i < MEL_CACHE; i++) qlf_free(h->mc[i].q); }
+    cca_free(h->cs); free(h->cs_fl); free(h->cs_buf);
     free(h);
 }
 
@@ -328,8 +423,9 @@ static double lv_thr_db(const hsl *h)
 }
 static double lv_thr(const hsl *h) { return pow(10.0, lv_thr_db(h) / 20.0); }
 
-/* LevelFloor.update: one window's RMS; returns the threshold from before the window */
-static double lv_update(hsl *h, double rms, int in_burst)
+/* LevelFloor.update: one window's RMS; returns the threshold from before the window.  frame: the receiver is decoding a
+   frame of ours in this window, so it is not the room however long it runs: no hold jump, the in-burst rise only */
+static double lv_update(hsl *h, double rms, int in_burst, int frame)
 {
     double thr = lv_thr(h), v[LV_HIST], pos, target, lim;
     int i, j, lo;
@@ -345,7 +441,8 @@ static double lv_update(hsl *h, double rms, int in_burst)
     }
     pos = 0.10 * (h->lv_n - 1); lo = (int)pos;
     target = lo + 1 < h->lv_n ? v[lo] + (v[lo + 1] - v[lo]) * (pos - lo) : v[lo];
-    h->lv_run = in_burst ? h->lv_run + 1 : 0;
+    h->lv_run = in_burst && !frame ? h->lv_run + 1 : 0;
+    in_burst = in_burst || frame;
     if (!h->lv_have || target <= h->lv_floor || h->lv_run >= LV_HOLD) h->lv_floor = target;
     else {
         lim = h->lv_floor + (in_burst ? 0.02 : 0.5) * 0.05;
@@ -363,17 +460,29 @@ void hsl_feed(hsl *h, const float *x, long n, int muted)
         float v = x[k];
         h->ring[(h->n + k) % h->keep] = v;
         /* _Capture._level_feed: 50 ms windows; one holding any of our own muted TX is skipped (not the room); digital
-           silence is the room */
+           silence is the room.  Only without a detector: then the level is the carrier sense. */
+        if (h->cs) continue;
         h->lv_acc += (double)v * v; h->lv_muted += muted != 0; h->lv_cnt++;
         if (h->lv_cnt == h->lv_win) {
             if (!h->lv_muted) {
                 double rms = sqrt(h->lv_acc / h->lv_win);
-                h->lv_busy = rms > lv_update(h, rms, h->lv_busy);
+                h->lv_busy = rms > lv_update(h, rms, h->lv_busy, h->n + k + 1 <= h->rxf_until);
             }
             h->lv_acc = 0.0; h->lv_cnt = 0; h->lv_muted = 0;
         }
     }
     h->n += n;
+    if (h->cs) {                                    /* stage 1 on every sample, our own TX as the zeros it was fed as, */
+        if (h->cs_n + n > h->cs_cap) {              /* in pushes of >= CS_BATCH as Qt's session feeds cs_presence  */
+            long c = h->cs_n + n + CS_BATCH;
+            float *t = (float *)realloc(h->cs_buf, sizeof(float) * (size_t)c);
+            if (!t) return;
+            h->cs_buf = t; h->cs_cap = c;
+        }
+        memcpy(h->cs_buf + h->cs_n, x, sizeof(float) * (size_t)n);
+        h->cs_n += n;
+        if (h->cs_n >= CS_BATCH) { cca_push(h->cs, h->cs_buf, h->cs_n); h->cs_n = 0; }
+    }
 }
 
 /* capture [a, b) as double into h->lin; returns the count */
@@ -393,6 +502,8 @@ static int air_busy_s(hsl *h, double look_s)
     long n = (long)(look_s * h->fs), k, a = h->n - n;
     double ss = 0.0;
     if (h->c.ignore_busy) return 0;
+    if (h->n <= h->rxf_until) return 1;            /* decoding a frame of ours still on the air: a stream outlasts hold_s */
+    if (h->cs && h->c.cs_symbol) return cca_busy(h->cs, look_s);   /* _Capture.cs_busy: our symbols, not the level */
     if (a < 0) a = 0;
     if (a < h->n - h->keep) a = h->n - h->keep;
     if (h->n - a <= 0) return 0;
@@ -412,10 +523,15 @@ static int bursts(hsl *h, long i0, long i1, double gap_s, long *a0, long *b0, lo
     if (base < 0) base = 0;
     if (i1 > h->n) i1 = h->n;
     nb = i1 > base ? (i1 - base) / win : 0;
+    if (h->cs && h->c.sense_signal) nb = cca_flags(h->cs, base, base + nb * win, win, h->cs_fl, h->keep / h->lv_win + 2);
     for (j = 0; j < nb; j++) {
-        double ss = 0.0;
-        for (k = 0; k < win; k++) { double v = h->ring[(base + j * win + k) % h->keep]; ss += v * v; }
-        if (!(sqrt(ss / (double)win) > thr)) continue;
+        if (h->cs && h->c.sense_signal) {          /* busy_blocks: one of our signals in the block (signal sense) */
+            if (!h->cs_fl[j]) continue;
+        } else {
+            double ss = 0.0;
+            for (k = 0; k < win; k++) { double v = h->ring[(base + j * win + k) % h->keep]; ss += v * v; }
+            if (!(sqrt(ss / (double)win) > thr)) continue;
+        }
         if (cnt && j - cb <= gap) cb = j;
         else { ca = cb = j; cnt++; }
         if (cnt == 1 && a0) { *a0 = base + ca * win; *b0 = base + (cb + 1) * win; }
@@ -493,6 +609,12 @@ static void attempt_rx(hsl *h, double now)
         unsigned char msg[300];
         hsm_rx_info inf;
         int ml = hsm_rx(h->ms, h->lin, n, 1, msg, (int)sizeof msg, &inf);
+        if (ml > 0 && inf.mtype == HSM_MSG_IDENT) {      /* the peer's start ID: logged, the listen start moves past it */
+            h->listen += heard_ident(h, h->listen, msg, ml, &inf);
+            if (h->listen > h->n) h->listen = h->n;
+            h->st.decode_s += (double)(clock() - c0) / CLOCKS_PER_SEC;
+            return;
+        }
         if (ml > 0) {
             const unsigned char *body = msg + 5;
             static unsigned char raw[HSW_MAX_BYTES];
@@ -535,6 +657,8 @@ msg_done:
                     r.n_syms, r.n_active, r.n_data, r.snr_median_db, r.snr_max_db, r.n_bytes);
             lg(h, s);
             h->st.n_probe_rx++;
+            bats_record(h->c.peer_id, h->c.node_id, r.bytes, r.n_bytes, &h->c.probe, r.snr_median_db, r.snr_max_db,
+                        r.n_active, r.n_data);                /* BAT GET on the control port: the table for a one-way sender */
             { long a0, b0, aL, bL; if (bursts(h, h->listen, h->n, 0.5, &a0, &b0, &aL, &bL)) h->hs_rx_end = bL; }   /* _mark_rx */
             na = ofdm_hs_heard_probe(&h->sm, r.bytes, (size_t)r.n_bytes, hs_now(h, now), acts, OFDM_HS_MAX_ACTIONS);
             if (na > 0) take(h, acts, na);
@@ -567,7 +691,7 @@ static int dtx_start(hsl *h, double *d, long n, int defer, int kind, const char 
 /* returns 1 once the burst has played out (TX drained + the 0.3 s sink tail) */
 static int dtx_poll(hsl *h, double now)
 {
-    char s[160];
+    char s[300];
     if (h->dph == DP_DEFER) {                    /* _defer_for_air(40 s) */
         if (h->dfa_end < 0.0) h->dfa_end = now + DEFER_AIR_S;
         if (now >= h->dfa_end) {
@@ -589,7 +713,7 @@ static int dtx_poll(hsl *h, double now)
         int rc;
         if (now < h->own_end + OWN_GAP_S) return 0;
         if (h->io.tx_busy && h->io.tx_busy(h->io.u)) return 0;
-        sprintf(s, "tx %s (%.1fs)", h->tx_what, (double)h->tx_n / h->fs);
+        sprintf(s, "tx %.240s (%.1fs)", h->tx_what, (double)h->tx_n / h->fs);
         rc = h->io.play(h->io.u, h->txbuf, h->tx_n, h->tx_kind == TXK_DATA);   /* _send_oneway: ident=True */
         if (rc > 0) return 0;
         lg(h, s);
@@ -644,6 +768,7 @@ static int frame_from(hsl *h, int *seq, int *ack, const unsigned char **data, in
     char s[200];
     if (!(h->rx.n_chunks > 0 && h->rx.contiguous)) return 0;
     if (!qlf_unpack(h->rx.body, h->rx.body_len, &src, &dst, seq, ack, data, n)) { lg(h, "rx frame CRC fail"); return 0; }
+    h->rx_src = src; h->rx_dst = dst;
     if (!for_us(h, src, dst)) {
         h->st.foreign_frames++;
         sprintf(s, "rx frame %d->%d seq=%d ack=%d %dB: not for this link (%d->%d), ignored", src, dst, *seq, *ack, *n,
@@ -703,6 +828,33 @@ static void listen_step(hsl *h, double now)     /* _listen (not stream), every 0
     if ((n - b) >= (long)(h->c.hang_s * h->fs)) { oneway_rx(h, a, b); h->scan = b; }
 }
 
+static int need_txbuf(hsl *h, long n);
+
+/* _send_oneway's stream branch: body = 4-byte BE length + data + crc16 as 2 BE bytes; _frame_audio, i.e. make_data_audio
+   with chunks numbered from 0; played "STREAM nB" with ident=True, so _defer_for_air comes first */
+static int stream_tx(hsl *h)
+{
+    int bl = 4 + h->slen + 2;
+    unsigned crc = qlf_crc16(h->sbuf, h->slen);
+    unsigned char *body = (unsigned char *)malloc((size_t)bl);
+    long m, lead = h->c.keyup_tone && h->c.keyup_lead_s > 0.0 ? (long)(h->c.keyup_lead_s * h->fs) : 0;
+    double *d;
+    char what[40];
+    if (!body) return -1;
+    body[0] = (unsigned char)((unsigned long)h->slen >> 24); body[1] = (unsigned char)((h->slen >> 16) & 0xFF);
+    body[2] = (unsigned char)((h->slen >> 8) & 0xFF); body[3] = (unsigned char)(h->slen & 0xFF);
+    memcpy(body + 4, h->sbuf, (size_t)h->slen);
+    body[4 + h->slen] = (unsigned char)(crc >> 8); body[5 + h->slen] = (unsigned char)(crc & 0xFF);
+    m = qlf_tx_len(h->qf, bl);
+    d = m > 0 && need_txbuf(h, m + lead + 16) ? (double *)malloc(sizeof(double) * (size_t)m) : 0;
+    if (!d || qlf_tx(h->qf, body, bl, d, m) != m) { free(d); free(body); lg(h, "tx: stream encode failed"); return -1; }
+    free(body);
+    sprintf(what, "STREAM %dB", h->slen);
+    if (dtx_start(h, d, m, 1, TXK_DATA, what) != 0) { free(d); return -1; }
+    free(d);
+    return 0;
+}
+
 static void oneway_tx_step(hsl *h, double now)  /* _send_oneway */
 {
     char s[80];
@@ -729,6 +881,17 @@ static void oneway_tx_step(hsl *h, double now)  /* _send_oneway */
         if (h->spos >= h->slen) {
             h->ow = 0; h->st.sending = 0;
             if (h->io.sent) h->io.sent(h->io.u, 1);
+            return;
+        }
+        if (h->c.mode == HSL_MODE_STREAM) {          /* one burst: [len u32 BE][data][crc16 u16 BE] over the chunks */
+            if (stream_tx(h) != 0) {
+                h->ow = 0; h->st.sending = 0;
+                if (h->io.sent) h->io.sent(h->io.u, 0);
+                return;
+            }
+            h->st.tx_frames++;
+            h->spos = h->slen;
+            h->ow = OW_TX;
             return;
         }
         piece = h->slen - h->spos; if (piece > h->st.capacity) piece = h->st.capacity;
@@ -1013,7 +1176,8 @@ static void table_unseen(hsl *h, int decoded) { table_unseen2(h, decoded, 1); }
 /* _capacity at the current TX table (data_up's loop); 0 = not one frame fits */
 static int half_capacity(hsl *h)
 {
-    double usable = h->c.window_s - 2 * h->c.guard_s;
+    double lead = h->c.keyup_tone && h->c.keyup_lead_s > 0.0 ? h->c.keyup_lead_s : 0.0;   /* keyup_lead() */
+    double usable = h->c.window_s - 2 * h->c.guard_s - lead;   /* the lead tone sits inside our window, before the frame */
     int n = 0, cap;
     while (n < 64 && (double)qlf_tx_len(h->qf, (n + 1) * h->c.chunk_bytes) / h->fs <= usable) n++;
     if (!n) return 0;
@@ -1059,8 +1223,8 @@ static void on_table(hsl *h, int gen, unsigned proof, const unsigned char *wire,
     { qlf *o = h->qf; h->qf = q; cap = half_capacity(h);
       if (!cap) {
           h->qf = o; qlf_free(q);
-          sprintf(s, "table: TBL1 gen %d refused: window_s=%g guard_s=%g leaves no room for one %d-byte frame", gen,
-                  h->c.window_s, h->c.guard_s, h->c.chunk_bytes); lg(h, s);
+          sprintf(s, "table: TBL1 gen %d refused: window_s=%g guard_s=%g keyup_lead_s=%g leaves no room for one %d-byte frame",
+                  gen, h->c.window_s, h->c.guard_s, h->c.keyup_tone ? h->c.keyup_lead_s : 0.0, h->c.chunk_bytes); lg(h, s);
           return;
       }
       qlf_free(o); }
@@ -1184,13 +1348,15 @@ static void on_frame(hsl *h, int seq, int ack, const unsigned char *data, int n,
     }
 }
 
-static void maybe_msg(hsl *h, long n)           /* responder: an undecodable window may be the initiator re-asking for GO */
+/* an undecodable window may be a station ID (MSG_IDENT), or, at the responder, the initiator re-asking for GO */
+static void maybe_msg(hsl *h, long base, long n)
 {
     unsigned char msg[300];
     hsm_rx_info inf;
+    int ml = hsm_rx(h->ms, h->lin, n, 1, msg, (int)sizeof msg, &inf);
+    if (ml > 0 && inf.mtype == HSM_MSG_IDENT) { heard_ident(h, base, msg, ml, &inf); return; }
     if (h->c.initiator) return;
-    if (hsm_rx(h->ms, h->lin, n, 1, msg, (int)sizeof msg, &inf) > 0
-        && (inf.mtype == OFDM_HS_MSG_RETRY || inf.mtype == OFDM_HS_MSG_BAT_ACK)) {
+    if (ml > 0 && (inf.mtype == OFDM_HS_MSG_RETRY || inf.mtype == OFDM_HS_MSG_BAT_ACK)) {
         lg(h, "initiator missed GO -- resending in the next window");
         h->resend_go = 1;
     }
@@ -1221,7 +1387,7 @@ static void rx_window(hsl *h, double t_from, double t_to)
         grade(h, 0);
         sprintf(s, "rx window undecodable (%d chunks; burst at %+.2f..%+.2f s of the %.2f s window)", h->rx.n_chunks,
                 (double)(a - i0) / h->fs, (double)(bL - i0) / h->fs, (double)(i1 - i0) / h->fs); lg(h, s);
-        maybe_msg(h, n);
+        maybe_msg(h, i0, n);
         return;
     }
     if (at >= 0) table_confirmed(h, at);
@@ -1969,6 +2135,32 @@ static int cmp_frm(const void *a, const void *b)
     return x->seq < y->seq ? -1 : x->seq > y->seq;
 }
 
+/* _ec_fill: a chunk missing between two decoded ones sits at a known place: demodulate it there (got sorted by start) */
+static int ec_fill(hsl *h, qlf_frm *got, int ng, int cap)
+{
+    int k, j, ng0 = ng;
+    long L, pad = h->fs / 50;
+    if (!h->rx_len) h->rx_len = qlf_rx_frame_len(h->qf, 0);
+    L = h->rx_len;
+    for (k = 0; k + 1 < ng0; k++) {
+        long s1 = got[k].start, s2 = got[k + 1].start;
+        int c1 = got[k].seq, dk = (got[k + 1].seq - c1) & 0xFFFF;
+        if (!(dk >= 2 && dk <= 16) || labs((s2 - s1) - dk * L) > L / 20) continue;
+        for (j = 1; j < dk && ng < cap; j++) {
+            int cs = (c1 + j) & 0xFFFF;
+            long pos = s1 + (long)pyround((double)j * (double)(s2 - s1) / dk), nb, bb;
+            qlf_frm fr;
+            nb = rx_get(h, pos - pad, pos + L + pad, &bb);
+            if (nb < L + pad) continue;
+            if (qlf_decode_at(h->qf, h->lin, nb, (int)pad, &fr) != 1 || fr.seq != cs) continue;
+            fr.start = pos - pad + fr.start;
+            got[ng++] = fr;
+        }
+    }
+    if (ng > ng0) { h->st.dx_refilled += ng - ng0; qsort(got, (size_t)ng, sizeof(qlf_frm), cmp_frm); }
+    return ng;
+}
+
 /* ---- _ec_listen: lock on the peer's carrier once and follow its chunk counter ---- */
 static void dx_listen_step(hsl *h, double now)
 {
@@ -2021,28 +2213,7 @@ static void dx_listen_step(hsl *h, double now)
     }
     for (k = 0; k < ng; k++) seen[got[k].seq] = 0;
     qsort(got, (size_t)ng, sizeof(qlf_frm), cmp_frm);
-    {   /* _ec_fill: a chunk missing between two decoded ones sits at a known place: demodulate it there */
-        int ng0 = ng;
-        long L, pad = h->fs / 50;
-        if (!h->rx_len) h->rx_len = qlf_rx_frame_len(h->qf, 0);
-        L = h->rx_len;
-        for (k = 0; k + 1 < ng0; k++) {
-            long s1 = got[k].start, s2 = got[k + 1].start;
-            int c1 = got[k].seq, dk = (got[k + 1].seq - c1) & 0xFFFF;
-            if (!(dk >= 2 && dk <= 16) || labs((s2 - s1) - dk * L) > L / 20) continue;
-            for (j = 1; j < dk && ng < DX_MAX_FRM * (TABLE_KEEP + 1) + 64; j++) {
-                int cs = (c1 + j) & 0xFFFF;
-                long pos = s1 + (long)pyround((double)j * (double)(s2 - s1) / dk), nb, bb;
-                qlf_frm fr;
-                nb = rx_get(h, pos - pad, pos + L + pad, &bb);
-                if (nb < L + pad) continue;
-                if (qlf_decode_at(h->qf, h->lin, nb, (int)pad, &fr) != 1 || fr.seq != cs) continue;
-                fr.start = pos - pad + fr.start;
-                got[ng++] = fr;
-            }
-        }
-        if (ng > ng0) { h->st.dx_refilled += ng - ng0; qsort(got, (size_t)ng, sizeof(qlf_frm), cmp_frm); }
-    }
+    ng = ec_fill(h, got, ng, DX_MAX_FRM * (TABLE_KEEP + 1) + 64);
     lost0 = (int)h->ls_lost;
     for (k = 0; k < ng; k++) {
         int seq, ack, len, fr, cs = got[k].seq;
@@ -2114,14 +2285,982 @@ static int dx_send(hsl *h, const unsigned char *d, int n, char *e)
     return 0;
 }
 
+/* ---- stream: _listen(stream=True) / _stream_step / _stream_end; the sender is oneway_tx_step + stream_tx ---- */
+
+#define STREAM_MAX_CHUNKS 65535L      /* ofdm_link.MAX_CHUNKS: the chunk counter is 2 bytes */
+#define SFRM_MAX          QLF_MAX_STATS
+
+static void stream_end(hsl *h, int ok, const char *why, long scan)
+{
+    char s[200];
+    h->rxf_until = 0;
+    if (ok) h->st.rx_frames++;
+    else h->st.rx_errors++;
+    sprintf(s, "stream end ok=%s %ldB %.120s", ok ? "True" : "False", h->st_sent, why); lg(h, s);
+    h->st_on = 0;
+    h->scan = scan;
+}
+
+static long after_frame(hsl *h, long i0, long n)  /* _after_frame: the end of the burst in progress at i0 */
+{
+    long a, b;
+    return bursts(h, i0, n, 0.1, &a, &b, 0, 0) ? b : n;
+}
+
+/* one chunk's bytes onto the stream: [len u32 BE][data][crc16 u16 BE], padding past it ignored; data bytes go to sout */
+static int stream_take(hsl *h, const unsigned char *c, int cb, int *np)
+{
+    int i;
+    for (i = 0; i < cb; i++) {
+        long p = h->st_got;
+        if (h->st_total >= 0 && p >= h->st_total) break;
+        if (p < 4) {
+            h->st_hdr[p] = c[i];
+            if (p == 3) {
+                unsigned long len = ((unsigned long)h->st_hdr[0] << 24) | ((unsigned long)h->st_hdr[1] << 16)
+                                  | ((unsigned long)h->st_hdr[2] << 8) | h->st_hdr[3];
+                if (len > (unsigned long)(STREAM_MAX_CHUNKS * cb)) return -1;
+                h->st_total = 4 + (long)len + 2;
+                if (h->st_total > STREAM_MAX_CHUNKS * cb) return -1;
+            }
+        } else if (p < h->st_total - 2) {
+            int b;
+            h->st_crc ^= ((unsigned)c[i]) << 8;
+            for (b = 0; b < 8; b++) h->st_crc = ((h->st_crc & 0x8000u) ? ((h->st_crc << 1) ^ 0x1021u) : (h->st_crc << 1)) & 0xFFFFu;
+            h->sout[(*np)++] = c[i];
+        } else h->st_tail[p - (h->st_total - 2)] = c[i];
+        h->st_got++;
+    }
+    return 0;
+}
+
+static void stream_step(hsl *h, long a, long n, int closed, double now)
+{
+    long base, m;
+    int nf, j, np = 0, bad = 0;
+    double evm = 0.0;
+    char s[200];
+    if (!h->st_on) {
+        h->st_on = 1; h->st_a = a; h->st_frm = a; h->st_next = 0; h->st_total = -1; h->st_got = 0; h->st_sent = 0;
+        h->st_crc = 0xFFFFu; h->st_tpoll = -1e9;
+        lg(h, "rx stream start");
+    }
+    if (!closed && now - h->st_tpoll < h->c.stream_poll_s) return;
+    h->st_tpoll = now;
+    m = rx_get(h, h->st_frm - (long)(0.2 * h->fs), h->n, &base);
+    nf = m > 0 ? qlf_decode_list(h->qf, h->lin, m, h->sfrm, SFRM_MAX, 0) : 0;
+    if (nf < 0) nf = 0;
+    for (;;) {                                   /* while next in chunks: the first copy's bytes, the last copy's start */
+        int first = -1, last = -1;
+        for (j = 0; j < nf; j++)
+            if (h->sfrm[j].seq == (h->st_next & 0xFFFF)) { if (first < 0) first = j; last = j; }
+        if (first < 0) break;
+        if (!bad && stream_take(h, h->sfrm[first].chunk, h->c.chunk_bytes, &np) != 0) bad = 1;
+        evm = h->sfrm[first].evm_pct;
+        h->st_next++;
+        h->st_frm = base + h->sfrm[last].start + 1;     /* resume inside the last delivered frame */
+    }
+    if (bad) { stream_end(h, 0, "bad stream length", n); return; }
+    /* the peer's stream is on the air and we are decoding it: carrier sense says busy and the room floor does not take it
+       for the room however long it plays, until the next poll plus a stall, or its end */
+    if (h->st_next) h->rxf_until = h->n + (long)((h->c.stream_poll_s + STREAM_STALL_S) * h->fs);
+    if (np) {
+        h->st_sent += np;
+        if (h->io.deliver) h->io.deliver(h->io.u, h->sout, np, -1, evm);
+    }
+    if (h->st_total >= 0 && h->st_got >= h->st_total) {
+        unsigned want = ((unsigned)h->st_tail[0] << 8) | h->st_tail[1];
+        int ok = (h->st_crc & 0xFFFFu) == want;
+        stream_end(h, ok, ok ? "" : "crc mismatch", ok ? after_frame(h, h->st_frm, n) : n);
+        return;
+    }
+    if (closed) {
+        if (h->st_total >= 0) sprintf(s, "truncated: %ld of %ld bytes", h->st_sent, h->st_total - 6);
+        else sprintf(s, "truncated: %ld bytes", h->st_sent);
+        stream_end(h, 0, s, n);
+    }
+}
+
+static void stream_listen_step(hsl *h, double now)
+{
+    long n = h->n, a, b;
+    /* a stream is one long burst played chunk by chunk: quiet inside it is not its end, it ends on its length */
+    double hang = h->c.hang_s > STREAM_STALL_S ? h->c.hang_s : STREAM_STALL_S;
+    if (now - h->last_listen < LISTEN_S) return;
+    h->last_listen = now;
+    if (!bursts(h, h->scan, n, hang, &a, &b, 0, 0)) {
+        if (h->scan < n - h->fs) h->scan = n - h->fs;              /* a burst may be starting right now */
+        return;
+    }
+    stream_step(h, a, n, (n - b) >= (long)(hang * h->fs), now);
+}
+
+/* ---- carrier schedule (carrier_schedule.py, mel.c) ---- */
+
+static void mel_clear_cache(hsl *h)
+{
+    int i;
+    for (i = 0; i < MEL_CACHE; i++) { qlf_free(h->mc[i].q); h->mc[i].q = 0; h->mc[i].step = -1; }
+    h->mc_next = 0;
+}
+
+static void mel_setup(hsl *h)                         /* _setup_schedule, once the link is up */
+{
+    int d;
+    char e[200], s[400];
+    for (d = 0; d < 2; d++) {
+        const char *path = d ? h->c.schedule_rx : h->c.schedule_tx;
+        mel *m = 0;
+        if (path[0]) {
+            if (h->c.mode != HSL_MODE_ARQ) {
+                sprintf(s, "schedule %s: %.200s: arq links only -- off", d ? "rx" : "tx", path);
+                lg(h, s);
+            } else {
+                m = mel_load(path, h->fs, h->c.probe.n_fft, h->c.probe.cp_ratio, h->st.f_lo, h->st.f_hi,
+                             h->c.probe.pilot_spacing, h->c.chunk_bytes, h->c.schedule_step_carriers, e, (int)sizeof e);
+                if (m && mel_n_data(m) != qlf_n_data(h->qf)) { mel_free(m); m = 0; strcpy(e, "data carriers disagree"); }
+                if (m) { char t[300]; mel_summary(m, t, (int)sizeof t); sprintf(s, "schedule %s: %.300s", d ? "rx" : "tx", t); }
+                else sprintf(s, "schedule %s: %.200s: %.150s -- off", d ? "rx" : "tx", path, e);
+                lg(h, s);
+            }
+        }
+        if (d) { mel_free(h->mrx); h->mrx = m; } else { mel_free(h->mtx); h->mtx = m; }
+    }
+    h->mel_tx_n = h->mel_rx_n = h->mel_rx_prev = 0;
+    mel_clear_cache(h);
+    if (h->mrx && !h->mfrm) h->mfrm = (qlf_frm *)malloc(sizeof(qlf_frm) * (size_t)(QLF_MAX_STATS + 16));
+}
+
+static int chunks_of(const hsl *h, int n)            /* _chunks_of: chunks one link frame carrying n bytes takes */
+{
+    int k = (n + QLF_HDR + h->c.chunk_bytes - 1) / h->c.chunk_bytes;
+    return k > 1 ? k : 1;
+}
+
+/* the receive decoder of score step `step` (_mel_dem) and its air, preamble to the next chunk's (_mel_chunk_air) */
+static qlf *mel_q(hsl *h, long step, long *air)
+{
+    static int sb[HSW_MAX_CARRIERS];
+    long s = step % mel_len(h->mrx);
+    int i;
+    char e[160];
+    qlf *q;
+    for (i = 0; i < MEL_CACHE; i++) if (h->mc[i].q && h->mc[i].step == s) { *air = h->mc[i].air; return h->mc[i].q; }
+    mel_bat(h->mrx, qlf_rx_bat(h->qf), s, sb);
+    q = qlf_new_bat(&h->qc, sb, &h->qc, sb, e, (int)sizeof e);
+    if (!q) { char t[220]; sprintf(t, "schedule rx: step %ld: %.150s", s, e); lg(h, t); return 0; }
+    i = h->mc_next; h->mc_next = (h->mc_next + 1) % MEL_CACHE;
+    qlf_free(h->mc[i].q);
+    h->mc[i].q = q; h->mc[i].step = s;
+    h->mc[i].air = (qlf_rx_frame_len(q, 1) + qlf_rx_frame_len(q, 0)) / 2;      /* [gap, frame, gap] -> frame + gap */
+    *air = h->mc[i].air;
+    return q;
+}
+
+/* _PhraseDem.decode_samples over x[0..n): chunk k on step start + k, each from just before where it is due; fills
+   h->rx as qlf_decode does.  1 = a whole frame (it unpacks), 0 = none */
+static int mel_phrase(hsl *h, long start, const double *x, long n)
+{
+    int cb = h->c.chunk_bytes, kmax = (255 + cb - 1) / cb, k, i, ng, nst = 0;
+    long at = -1, lead = (long)(MEL_LEAD_S * h->fs), off, air;
+    double evm = 0.0;
+    if (!h->mfrm) return 0;
+    for (k = 0; k < kmax; k++) {
+        int src, dst, sq, ak, ln;
+        const unsigned char *dd;
+        qlf *q = mel_q(h, start + k, &air);
+        qlf_frm *f = 0;
+        if (!q) return 0;
+        off = at < 0 ? 0 : (at - lead > 0 ? at - lead : 0);
+        if (off >= n) return 0;
+        ng = qlf_decode_list(q, x + off, n - off, h->mfrm, QLF_MAX_STATS + 16, 0);
+        for (i = 0; i < ng; i++) if (h->mfrm[i].seq == k) { f = &h->mfrm[i]; break; }
+        if (!f) return 0;
+        memcpy(h->rx.body + (size_t)k * (size_t)cb, f->chunk, (size_t)cb);
+        nst++; evm += f->evm_pct;
+        if (qlf_unpack(h->rx.body, (k + 1) * cb, &src, &dst, &sq, &ak, &dd, &ln)) {
+            h->rx.n_stats = nst; h->rx.n_chunks = k + 1; h->rx.contiguous = 1; h->rx.body_len = (k + 1) * cb;
+            h->rx.evm_pct = evm / nst;
+            return 1;
+        }
+        at = off + f->start + air;
+    }
+    return 0;
+}
+
+/* _tx_frame_full(step=...): one frame, chunk k on score step step + k, the note carriers boosted; then dtx_start */
+static int dtx_frame_mel(hsl *h, int seq, int ack, const unsigned char *data, int n, long step, const char *what)
+{
+    static int sb[HSW_MAX_CARRIERS];
+    unsigned char body[QLF_HDR + QLF_MAX_DATA + 256];
+    int bl = qlf_pack(h->c.node_id & 0xF, h->c.peer_id & 0xF, seq, ack, data, n, body), cb = h->c.chunk_bytes, nch, k, rc;
+    long tot = 0, off = 0, gap = mel_frame_gap(h->mtx), L = mel_len(h->mtx);
+    double *d;
+    char w[300], notes[400], cars[120], t[64];
+    if (bl < 0) return -1;
+    nch = (bl + cb - 1) / cb;
+    memset(body + bl, 0, (size_t)(nch * cb - bl));
+    notes[0] = cars[0] = 0;
+    for (k = 0; k < nch; k++) {
+        long m;
+        int on = mel_bat(h->mtx, qlf_tx_bat(h->qf), step + k, sb);
+        m = mel_chunk_len(h->mtx, sb);
+        if (m <= 0) { lg(h, "tx: schedule step table unusable"); return -1; }
+        tot += m - (k < nch - 1 ? gap : 0);
+        mel_describe(h->mtx, step + k, t, (int)sizeof t);
+        if (strlen(notes) + strlen(t) + 2 < sizeof notes) { if (k) strcat(notes, " "); strcat(notes, t); }
+        sprintf(t, "%s%d", k ? "/" : "", on);
+        if (strlen(cars) + strlen(t) < sizeof cars) strcat(cars, t);
+    }
+    d = (double *)malloc(sizeof(double) * (size_t)tot);
+    if (!d) return -1;
+    for (k = 0; k < nch; k++) {
+        long m;
+        mel_bat(h->mtx, qlf_tx_bat(h->qf), step + k, sb);
+        m = mel_chunk(h->mtx, sb, (unsigned)k, body + (size_t)k * (size_t)cb, h->c.schedule_boost_db, d + off, tot - off);
+        if (m <= 0) { free(d); lg(h, "tx: schedule encode failed"); return -1; }
+        off += m - (k < nch - 1 ? gap : 0);
+    }
+    sprintf(w, "%.60s schedule steps %ld-%ld/%ld [%.100s] %.40s carriers", what, step % L, (step + nch - 1) % L, L, notes, cars);
+    rc = dtx_start(h, d, off, 1, TXK_DATA, w);
+    free(d);
+    return rc;
+}
+
+/* rx_window with a receive score: every expected slot decoded on its own step, from where the schedule puts it.
+   Returns as rsv_rx_window; x / n the burst from 0.2 s before it */
+static int rsv_rx_mel(hsl *h, const double *x, long n, int *got_n)
+{
+    long at = -1, skipped = 0, lead = (long)(MEL_LEAD_S * h->fs), air, y0, yl;
+    int j, i, ng, cb = h->c.chunk_bytes, got = 0;
+    *got_n = 0;
+    if (!h->mfrm) return 0;
+    for (j = 0; j < h->rr_nexp; j++) {
+        int k = h->rr_exp[j];
+        qlf_frm *f = 0;
+        qlf *q = mel_q(h, (long)h->rr_step0 + k, &air);
+        if (!q) return 0;
+        if (at < 0) { y0 = 0; yl = skipped + air + (long)((2.0 + h->c.keyup_lead_s) * h->fs); }
+        else { y0 = at - lead > 0 ? at - lead : 0; yl = at + air + lead - y0; }
+        if (y0 >= n) break;
+        if (y0 + yl > n) yl = n - y0;
+        ng = qlf_decode_list(q, x + y0, yl, h->mfrm, QLF_MAX_STATS + 16, 0);
+        for (i = 0; i < ng; i++) if (h->mfrm[i].seq == k) { f = &h->mfrm[i]; break; }
+        if (f) {
+            if (!got) {                                 /* a control frame, not the stream */
+                int src, dst, sq, ak, ln;
+                const unsigned char *dd;
+                if (qlf_unpack(f->chunk, cb, &src, &dst, &sq, &ak, &dd, &ln) && ln >= 4
+                    && (!memcmp(dd, "RSV1", 4) || !memcmp(dd, "STA1", 4))) return 0;
+            }
+            if (!h->rr_have[k]) { memcpy(h->rr_got + (size_t)k * (size_t)cb, f->chunk, (size_t)cb); h->rr_have[k] = 1; }
+            got++;
+            at = y0 + f->start + air;
+        } else if (at >= 0) at += air;                  /* the slot is lost; the next one starts where the schedule says */
+        else skipped += air;
+    }
+    *got_n = got;
+    return got > 0;
+}
+
+/* ---- arq: _send_arq, stop-and-wait with one burst per frame; _listen_full / _full_rx, deliver / _on_frame ---- */
+
+#define AQ_PIECE   1
+#define AQ_ATTEMPT 2
+#define AQ_BACKOFF 3
+#define AQ_CS      4
+#define AQ_TX      5
+#define AQ_PLAY    6
+#define AQ_GAPW    7
+#define AQ_WAIT    8
+#define RV_RES     9             /* window: queue the reserve frame        */
+#define RV_RESW    10            /* window: reserve on the air, then gap_s */
+#define RV_WAIT    11            /* window: waiting for the peer's status  */
+#define RV_STR     12            /* window: the chunks to (re)send         */
+#define RV_SPLAY   13
+#define RV_SGAP    14
+
+static double aq_uniform(hsl *h, double hi)        /* random.uniform(0, hi) */
+{
+    h->aq_rng = (h->aq_rng * 1103515245UL + 12345UL) & 0xFFFFFFFFUL;
+    return hi * (double)((h->aq_rng >> 8) & 0xFFFFUL) / 65536.0;
+}
+
+static int aq_inflight(const hsl *h) { return h->aq >= AQ_ATTEMPT && !h->aq_acked; }
+
+static void arq_on_frame(hsl *h, int seq, int ack, const unsigned char *data, int n, double evm)   /* _on_frame */
+{
+    char s[120];
+    if (aq_inflight(h) && ack == ((h->aq_seq + 1) & 0xFF)) {
+        sprintf(s, "ack seq=%d", h->aq_seq); lg(h, s);
+        h->aq_acked = 1;
+    }
+    if (!n) return;
+    h->aq_owe = 1;                                  /* also for a duplicate: our ACK may be the lost one */
+    if (seq == ((h->rx_next - 1) & 0xFF)) { sprintf(s, "rx duplicate seq=%d dropped", seq); lg(h, s); return; }
+    if (seq != h->rx_next) { sprintf(s, "rx seq gap: expected %d got %d (resync)", h->rx_next, seq); lg(h, s); }
+    h->rx_next = (seq + 1) & 0xFF;
+    /* schedule: one score step per chunk of the frame; the peer's next new frame starts after them */
+    h->mel_rx_prev = h->mel_rx_n;
+    h->mel_rx_n += chunks_of(h, n);
+    if (h->io.deliver) h->io.deliver(h->io.u, data, n, seq, evm);
+}
+
+static int on_rsv_ctrl(hsl *h, const unsigned char *d, int n);
+static int rsv_rx_window(hsl *h, long a, long b);
+
+static void arq_rx(hsl *h, long a, long b)        /* _full_rx -> deliver */
+{
+    long i0 = a - (long)(0.2 * h->fs), n;
+    int seq, ack, len, fr;
+    const unsigned char *data;
+    char s[200];
+    int phrase = 0;
+    if (i0 < 0) i0 = 0;
+    n = cap_get(h, i0, b + (long)(0.3 * h->fs));
+    /* rx_demods_for: with a receive score, the peer's next new frame, a resend of its last, then the full table */
+    if (h->mrx) {
+        phrase = mel_phrase(h, h->mel_rx_n, h->lin, n);
+        if (!phrase && h->mel_rx_prev != h->mel_rx_n) phrase = mel_phrase(h, h->mel_rx_prev, h->lin, n);
+    }
+    if (!phrase) qlf_decode(h->qf, h->lin, n, &h->rx);
+    fr = frame_from(h, &seq, &ack, &data, &len);
+    if (fr < 0) return;
+    if (fr == 0) {
+        if (h->c.bcast_rx == 2) return;             /* the broadcast receiver: the hub's unicast bursts are not its table */
+        h->st.rx_errors++;
+        sprintf(s, "rx frame undecodable: %d chunk(s) from %d demodulated frame(s)%s", h->rx.n_chunks, h->rx.n_stats,
+                h->rx.n_stats ? "" : " (no frame in the burst demodulated)");
+        lg(h, s);
+        return;
+    }
+    if (h->c.bcast_rx == 2 || (h->c.bcast_rx == 1 && h->rx_dst == 15)) {
+        if (h->c.bcast_rx == 2 && h->rx_dst == 15 && h->io.bcast) {
+            h->st.rx_frames++;
+            h->io.bcast(h->io.u, h->rx_src, seq, data, len);
+        }
+        return;                                     /* broadcasts are the broadcast receiver's, unicasts the link's */
+    }
+    if (phrase) h->st.mel_rx_frames++;
+    h->st.last_activity = h->ref_t;
+    h->st.rx_frames++;
+    if (len) sprintf(s, "rx DATA seq=%d ack=%d %dB evm=%.1f%%", seq, ack, len, h->rx.evm_pct);
+    else sprintf(s, "rx ACK ack=%d evm=%.1f%%", ack, h->rx.evm_pct);
+    lg(h, s);
+    /* a window reservation's control frame, whatever our own tx_window_chunks (the reserve frame carries the window's
+       length); a payload that only starts with the magic is data */
+    if (len >= 4 && (!memcmp(data, "RSV1", 4) || !memcmp(data, "STA1", 4)) && on_rsv_ctrl(h, data, len)) return;
+    arq_on_frame(h, seq, ack, data, len, h->rx.evm_pct);
+}
+
+static void arq_listen_step(hsl *h, double now)  /* _listen_full, every 0.25 s */
+{
+    long n = h->n, a, b;
+    if (h->c.bcast_rx == 3) return;
+    if (now - h->last_listen < LISTEN_S) return;
+    h->last_listen = now;
+    if (!bursts(h, h->scan, n, h->c.hang_s, &a, &b, 0, 0)) {
+        if (h->scan < n - h->fs) h->scan = n - h->fs;
+        return;
+    }
+    if ((n - b) >= (long)(h->c.hang_s * h->fs)) {
+        if (!rsv_rx_window(h, a, b)) arq_rx(h, a, b);   /* an armed window's burst is its stream */
+        h->scan = b;
+    }
+}
+
+/* deliver's "ACK at once": an owed ACK keys up as soon as the TX is free, Qt's _txlock, with no carrier-sense defer;
+   _tx_frame_full holds the TX for gap_s after every frame.  Returns 1 while an ACK owns the TX. */
+static int arq_ack_step(hsl *h, double now)
+{
+    if (h->aq_acking) {
+        if (dtx_poll(h, now)) { h->aq_acking = 0; h->aq_gap_until = now + h->c.gap_s; }
+        return 1;
+    }
+    if (h->aq_owe && h->dph == DP_NONE && h->aq != AQ_PLAY && h->aq != RV_SPLAY && !h->rc_txing && now >= h->aq_gap_until) {
+        unsigned char z = 0;
+        char w[40];
+        h->aq_owe = 0;
+        sprintf(w, "ACK ack=%d", h->rx_next);
+        if (dtx_frame(h, (h->tx_seq - 1) & 0xFF, h->rx_next, &z, 0, 0, TXK_DATA, w) == 0) {
+            h->aq_acking = 1; h->st.tx_frames++;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void arq_done(hsl *h, int ok)
+{
+    h->aq = 0; h->st.sending = 0;
+    if (h->io.sent) h->io.sent(h->io.u, ok);
+}
+
+
+/* ---- arq TX window reservation (OfdmConfig.tx_window_chunks): RSV1 / STA1 control frames as ordinary frame data ---- */
+static void put16(unsigned char *p, unsigned v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); }
+static unsigned get16(const unsigned char *p) { return (unsigned)p[0] | (unsigned)p[1] << 8; }
+static void put32(unsigned char *p, unsigned long v) { put16(p, (unsigned)(v & 0xFFFF)); put16(p + 2, (unsigned)(v >> 16 & 0xFFFF)); }
+static unsigned long get32(const unsigned char *p) { return (unsigned long)get16(p) | (unsigned long)get16(p + 2) << 16; }
+
+static void rsv_send_ctrl(hsl *h, const unsigned char *d, int n)    /* _rsv_send_ctrl: the next free TX, deferred */
+{
+    memcpy(h->rc_buf, d, (size_t)n); h->rc_len = n; h->rc_pend = 1;
+}
+
+static void rsv_reply(hsl *h)                         /* _rsv_reply: STA1, the chunks still missing ([] = all in) */
+{
+    unsigned char b[8 + 2 * STA_MAX];
+    int k, m = h->rr_done ? 0 : h->rr_nexp;
+    memcpy(b, "STA1", 4); put16(b + 4, (unsigned)h->rr_wid); put16(b + 6, (unsigned)m);
+    for (k = 0; k < m; k++) put16(b + 8 + 2 * k, (unsigned)h->rr_exp[k]);
+    rsv_send_ctrl(h, b, 8 + 2 * m);
+}
+
+static int rsv_ctrl_ok(const hsl *h, const unsigned char *d, int n)   /* _rsv_ctrl_ok */
+{
+    if (n >= 8 && !memcmp(d, "STA1", 4)) { int k = (int)get16(d + 6); return k <= STA_MAX && n == 8 + 2 * k; }
+    if (n == RSV_LEN && !memcmp(d, "RSV1", 4)) {
+        long cnt = (long)get16(d + 6), nb = (long)get32(d + 12);
+        return cnt >= 1 && cnt <= STA_MAX && (cnt - 1) * h->c.chunk_bytes < nb && nb <= cnt * h->c.chunk_bytes;
+    }
+    return 0;
+}
+
+static int on_rsv_ctrl(hsl *h, const unsigned char *d, int n)       /* _on_rsv_ctrl: 0 = not one (deliver as data) */
+{
+    char s[160];
+    int k;
+    if (!rsv_ctrl_ok(h, d, n)) return 0;
+    if (!memcmp(d, "STA1", 4)) {
+        int wid = (int)get16(d + 4), m = (int)get16(d + 6);
+        if (!(h->aq >= RV_RES && h->aq <= RV_SGAP) || wid != h->rv_wid) return 1;   /* a stale status */
+        for (k = 0; k < m; k++) h->rv_sta[k] = (int)get16(d + 8 + 2 * k);
+        h->rv_sta_n = m; h->rv_sta_have = 1;
+        if (m) sprintf(s, "window %d: status %d chunk(s) to send again", wid, m);
+        else sprintf(s, "window %d: status all in", wid);
+        lg(h, s);
+    } else {
+        int wid = (int)get16(d + 4);
+        if (!h->rr_on || h->rr_wid != wid) {
+            if (!h->rr_got) h->rr_got = (unsigned char *)malloc((size_t)STA_MAX * 256);
+            if (!h->rr_got) return 1;
+            h->rr_on = 1; h->rr_wid = wid; h->rr_n = (int)get16(d + 6); h->rr_step0 = get32(d + 8);
+            h->rr_nbytes = (long)get32(d + 12); h->rr_crc = get16(d + 16); h->rr_done = 0;
+            memset(h->rr_have, 0, sizeof h->rr_have);
+            h->rr_nexp = h->rr_n < STA_MAX ? h->rr_n : STA_MAX;
+            for (k = 0; k < h->rr_nexp; k++) h->rr_exp[k] = k;
+            h->st.rsv_windows++;
+            sprintf(s, "window %d: reserved %d chunks (%ld B) from step %lu", wid, h->rr_n, h->rr_nbytes, h->rr_step0); lg(h, s);
+        }
+        rsv_reply(h);
+    }
+    return 1;
+}
+
+/* rx_window: the reserved stream in burst [a, b): the expected chunks (numbered 0..n-1, window bytes), then our
+   status.  0 when the burst is not the stream (the ordinary frame decode takes it).  On one table every slot decodes
+   in one pass, in chunk-counter order; with a receive score each slot is read on its own step (rsv_rx_mel). */
+static int rsv_rx_window(hsl *h, long a, long b)
+{
+    long i0 = a - (long)(0.2 * h->fs), n;
+    int ng, k, j, got = 0, miss[STA_MAX], nm = 0, cb = h->c.chunk_bytes;
+    char s[160];
+    if (!h->rr_on || h->rr_done || !h->rr_nexp) return 0;
+    if (i0 < 0) i0 = 0;
+    if (!h->frm) h->frm = (qlf_frm *)malloc(sizeof(qlf_frm) * (size_t)(DX_MAX_FRM * (TABLE_KEEP + 1) + 64));
+    if (!h->frm) return 0;
+    n = cap_get(h, i0, b + (long)(0.3 * h->fs));
+    if (h->mrx) {
+        if (!h->rr_got) return 0;
+        if (!rsv_rx_mel(h, h->lin, n, &got)) return 0;
+        ng = 0;
+    } else {
+        ng = qlf_decode_list(h->qf, h->lin, n, h->frm, STA_MAX + 16, 0);
+        if (ng <= 0) return 0;
+        qsort(h->frm, (size_t)ng, sizeof(qlf_frm), cmp_frm);
+    }
+    for (k = 0; k < ng; k++) {
+        int c = h->frm[k].seq, want = 0;
+        for (j = 0; j < h->rr_nexp; j++) if (h->rr_exp[j] == c) { want = 1; break; }
+        if (!want || h->rr_have[c]) continue;
+        if (!got) {                                 /* a control frame, not the stream */
+            int src, dst, sq, ak, ln;
+            const unsigned char *dd;
+            if (qlf_unpack(h->frm[k].chunk, cb, &src, &dst, &sq, &ak, &dd, &ln) && ln >= 4
+                && (!memcmp(dd, "RSV1", 4) || !memcmp(dd, "STA1", 4))) return 0;
+        }
+        memcpy(h->rr_got + (size_t)c * (size_t)cb, h->frm[k].chunk, (size_t)cb);
+        h->rr_have[c] = 1; got++;
+    }
+    if (!got) return 0;
+    for (k = 0; k < h->rr_n && k < STA_MAX; k++) if (!h->rr_have[k]) miss[nm++] = k;
+    sprintf(s, "window %d: %d/%d chunks this burst, %d/%d in", h->rr_wid, got, h->rr_nexp, h->rr_n - nm, h->rr_n); lg(h, s);
+    if (!nm) {
+        if (qlf_crc16(h->rr_got, (int)h->rr_nbytes) == h->rr_crc) {
+            h->rr_done = 1; h->rr_nexp = 0;
+            h->st.rx_frames++;
+            h->st.last_activity = h->ref_t;
+            if (h->mrx) h->st.mel_rx_frames++;
+            if (h->io.deliver) h->io.deliver(h->io.u, h->rr_got, (int)h->rr_nbytes, h->rr_wid, h->mrx ? 0.0 : h->frm[0].evm_pct);
+        } else {
+            sprintf(s, "window %d: crc mismatch -- every chunk again", h->rr_wid); lg(h, s);
+            memset(h->rr_have, 0, sizeof h->rr_have);
+            for (k = 0; k < h->rr_n && k < STA_MAX; k++) miss[k] = k;
+            nm = k;
+        }
+    }
+    if (!h->rr_done) { h->rr_nexp = nm; memcpy(h->rr_exp, miss, sizeof(int) * (size_t)nm); }
+    rsv_reply(h);
+    return 1;
+}
+
+/* the queued control frame: _tx_frame_full(seq, 0, payload), deferred for the air like any DATA, gap_s after it */
+static int arq_ctrl_step(hsl *h, double now)
+{
+    if (h->rc_txing) {
+        if (dtx_poll(h, now)) { h->rc_txing = 0; h->aq_gap_until = now + h->c.gap_s; }
+        return 1;
+    }
+    if (h->rc_pend && h->dph == DP_NONE && !h->aq_acking && h->aq != AQ_PLAY && h->aq != RV_SPLAY && now >= h->aq_gap_until) {
+        char w[60];
+        int seq = h->tx_seq;
+        h->tx_seq = (h->tx_seq + 1) & 0xFF;
+        h->rc_pend = 0;
+        sprintf(w, "DATA seq=%d ack=0 %dB", seq, h->rc_len);
+        if (dtx_frame(h, seq, 0, h->rc_buf, h->rc_len, 1, TXK_DATA, w) == 0) { h->rc_txing = 1; h->st.tx_frames++; return 1; }
+    }
+    return 0;
+}
+
+/* _rsv_stream: chunks rv_todo of the window, back to back in one burst (chunk k numbered k) */
+static int rsv_stream(hsl *h)
+{
+    int i, cb = h->c.chunk_bytes, nb;
+    long tot = 0, off = 0, full, fgap;
+    double *d;
+    char w[120];
+    const unsigned char *win = h->sbuf + h->spos;
+    static int sb[HSW_MAX_CARRIERS];
+    /* encode_bytes(body, seq0=k): [gap][frame][gap]; every part but the last loses its trailing gap.  With a score,
+       chunk k plays step step0 + k (its own length) */
+    full = qlf_tx_len_ex(h->qf, cb, 1); fgap = (full - qlf_tx_len_ex(h->qf, cb, 0)) / 2;
+    for (i = 0; i < h->rv_ntodo; i++) {
+        long m = full;
+        if (h->mtx) { mel_bat(h->mtx, qlf_tx_bat(h->qf), h->rv_step0 + h->rv_todo[i], sb); m = mel_chunk_len(h->mtx, sb); }
+        if (m <= 0) return -1;
+        tot += m - (i == h->rv_ntodo - 1 ? 0 : fgap);
+    }
+    if (tot <= 0) return -1;
+    d = (double *)malloc(sizeof(double) * (size_t)tot);
+    if (!d) return -1;
+    for (i = 0; i < h->rv_ntodo; i++) {
+        unsigned char body[256];
+        int k = h->rv_todo[i], last = i == h->rv_ntodo - 1;
+        long have = h->rv_len - (long)k * cb, m;
+        memset(body, 0, sizeof body);
+        if (have > 0) memcpy(body, win + (size_t)k * (size_t)cb, (size_t)(have < cb ? have : cb));
+        if (h->mtx) {
+            mel_bat(h->mtx, qlf_tx_bat(h->qf), h->rv_step0 + k, sb);
+            m = mel_chunk(h->mtx, sb, (unsigned)k, body, h->c.schedule_boost_db, d + off, tot - off);
+        } else m = qlf_tx_ex(h->qf, body, cb, (unsigned long)k, 1, d + off, full) == full ? full : -1;
+        if (m <= 0) { free(d); return -1; }
+        off += m - (last ? 0 : fgap);
+    }
+    nb = (int)(h->rv_len < (long)h->rv_ntodo * cb ? h->rv_len : (long)h->rv_ntodo * cb);
+    sprintf(w, "DATA seq=%d ack=0 %dB window %d: %d chunks%s", h->rv_wid, nb, h->rv_wid, h->rv_ntodo, h->rv_first ? "" : " (again)");
+    if (h->mtx) {
+        char t[60];
+        long L = mel_len(h->mtx);
+        if (h->rv_first) sprintf(t, " schedule steps %ld+%d/%ld", h->rv_step0 % L, h->rv_ntodo, L);
+        else sprintf(t, " schedule resend from step %ld", (h->rv_step0 + h->rv_todo[0]) % L);
+        strcat(w, t);
+    }
+    i = dtx_start(h, d, off, 1, TXK_DATA, w);
+    free(d);
+    return i;
+}
+
+static void rsv_fail(hsl *h)
+{
+    char s[120];
+    h->st.fail_count++;
+    sprintf(s, "window %d: no progress after %d retries", h->rv_wid, h->c.retries); lg(h, s);
+    arq_done(h, 0);
+}
+
+static void rsv_step(hsl *h, double now)          /* _send_rsv / _rsv_window */
+{
+    char s[160];
+    int cb = h->c.chunk_bytes;
+    if (h->aq == AQ_PIECE) {
+        int per = h->c.tx_window_chunks < STA_MAX ? h->c.tx_window_chunks : STA_MAX;
+        if (h->spos >= h->slen) { arq_done(h, 1); return; }
+        h->rv_len = h->slen - h->spos;
+        if (h->rv_len > (long)per * cb) h->rv_len = (long)per * cb;
+        h->rv_n = (int)((h->rv_len + cb - 1) / cb);
+        h->rv_wid = h->rv_id; h->rv_id = (h->rv_id + 1) & 0xFFFF;
+        h->rv_crc = qlf_crc16(h->sbuf + h->spos, (int)h->rv_len);
+        h->rv_tries = 0; h->rv_reserved = 0; h->rv_sta_have = 0;
+        h->rv_step0 = h->mel_tx_n; h->mel_tx_n += h->rv_n;    /* step0 = _mel_tx_n; _mel_tx_n += n */
+        h->st.rsv_windows++;
+        h->aq = RV_RES;
+    }
+    if (h->aq == RV_RES) {
+        unsigned char r[RSV_LEN];
+        if (h->rc_pend || h->rc_txing) return;
+        sprintf(s, "window %d: reserve %d chunks (%ld B)", h->rv_wid, h->rv_n, h->rv_len); lg(h, s);
+        memcpy(r, "RSV1", 4); put16(r + 4, (unsigned)h->rv_wid); put16(r + 6, (unsigned)h->rv_n);
+        put32(r + 8, (unsigned long)h->rv_step0); put32(r + 12, (unsigned long)h->rv_len); put16(r + 16, h->rv_crc);
+        rsv_send_ctrl(h, r, RSV_LEN);
+        h->rv_sta_have = 0;
+        h->aq = RV_RESW;
+        return;
+    }
+    if (h->aq == RV_RESW) {                          /* the reserve played, its gap_s held: then ack_wait_s for the status */
+        if (h->rc_pend || h->rc_txing || now < h->aq_gap_until) return;
+        h->rv_until = now + h->c.ack_wait_s;
+        h->aq = RV_WAIT;
+        return;
+    }
+    if (h->aq == RV_WAIT) {
+        int k, j;
+        if (h->rv_sta_have) {
+            h->rv_sta_have = 0;
+            if (!h->rv_reserved) {
+                h->rv_reserved = 1;
+                h->rv_ntodo = h->rv_sta_n; memcpy(h->rv_todo, h->rv_sta, sizeof(int) * (size_t)h->rv_sta_n);
+                h->rv_first = h->rv_ntodo == h->rv_n;
+            } else {
+                int none = 1;                          /* set(status) >= set(todo): nothing got through */
+                for (k = 0; k < h->rv_ntodo && none; k++) {
+                    int in = 0;
+                    for (j = 0; j < h->rv_sta_n; j++) if (h->rv_sta[j] == h->rv_todo[k]) { in = 1; break; }
+                    if (!in) none = 0;
+                }
+                if (none) { if (++h->rv_tries > h->c.retries) { rsv_fail(h); return; } }
+                else h->rv_tries = 0;
+                h->rv_ntodo = h->rv_sta_n; memcpy(h->rv_todo, h->rv_sta, sizeof(int) * (size_t)h->rv_sta_n);
+                h->rv_first = 0;
+            }
+            if (!h->rv_ntodo) {
+                sprintf(s, "window %d: all %d chunks in", h->rv_wid, h->rv_n); lg(h, s);
+                h->spos += (int)h->rv_len;
+                h->aq = AQ_PIECE;
+                return;
+            }
+            h->aq = RV_STR;
+        } else if (now >= h->rv_until) {
+            h->rv_reserved = 0;                       /* status lost: reserve again, the receiver repeats it */
+            if (++h->rv_tries > h->c.retries) { rsv_fail(h); return; }
+            h->aq = RV_RES;
+            return;
+        } else return;
+    }
+    if (h->aq == RV_STR) {
+        if (h->aq_acking || h->rc_pend || h->rc_txing || h->dph != DP_NONE || now < h->aq_gap_until) return;
+        if (!h->rv_first) h->st.rsv_resent += h->rv_ntodo;
+        if (rsv_stream(h) != 0) { lg(h, "tx: window encode failed"); arq_done(h, 0); return; }
+        h->st.tx_frames++;
+        h->rv_air = (double)h->tx_n / h->fs;
+        h->aq = RV_SPLAY;
+        return;
+    }
+    if (h->aq == RV_SPLAY) { if (!dtx_poll(h, now)) return; h->aq_gap_until = now + h->c.gap_s; h->aq = RV_SGAP; }
+    if (h->aq == RV_SGAP) {
+        if (now < h->aq_gap_until) return;
+        h->rv_until = now + h->c.ack_wait_s + 0.25 * h->rv_ntodo + h->rv_air * 0.05;
+        h->aq = RV_WAIT;
+    }
+}
+
+/* hsl_send_once: one frame keyed after the carrier-sense defer, gap_s held after it, no ACK awaited */
+static int once_step(hsl *h, double now)
+{
+    if (h->once == 2) {
+        if (!dtx_poll(h, now)) return 1;
+        h->once = 0; h->aq_gap_until = now + h->c.gap_s;
+        if (h->io.sent) h->io.sent(h->io.u, 1);
+        return 0;
+    }
+    if (h->once == 1 && h->dph == DP_NONE && !h->aq_acking && !h->rc_txing && h->aq != AQ_PLAY && h->aq != RV_SPLAY
+        && now >= h->aq_gap_until) {
+        char w[60];
+        sprintf(w, "DATA seq=%d ack=%d %dB (once)", h->once_seq, h->once_ack, h->once_len);
+        if (dtx_frame(h, h->once_seq, h->once_ack, h->once_d, h->once_len, 1, TXK_WIN, w) != 0) {   /* ident=False, as _key */
+            h->once = 0;
+            if (h->io.sent) h->io.sent(h->io.u, 0);
+            return 0;
+        }
+        h->st.tx_frames++;
+        h->once = 2;
+        return 1;
+    }
+    return 0;
+}
+
+static void arq_step(hsl *h, double now)          /* _send_arq */
+{
+    char s[120];
+    if (h->once && once_step(h, now)) return;
+    arq_ctrl_step(h, now);
+    arq_ack_step(h, now);
+    if (!h->aq) return;
+    if (h->c.tx_window_chunks > 0) { rsv_step(h, now); return; }   /* _send_rsv */
+    if (h->aq == AQ_PIECE) {
+        if (h->spos >= h->slen) { arq_done(h, 1); return; }
+        h->aq_len = h->slen - h->spos; if (h->aq_len > h->st.capacity) h->aq_len = h->st.capacity;
+        h->aq_seq = h->tx_seq; h->tx_seq = (h->tx_seq + 1) & 0xFF;
+        h->aq_acked = 0; h->aq_attempt = 0;
+        h->aq_step = h->mel_tx_n; h->mel_tx_n += chunks_of(h, h->aq_len);   /* step, _mel_tx_n += _chunks_of(piece) */
+        h->aq = AQ_ATTEMPT;
+    }
+    if (h->aq == AQ_ATTEMPT) {
+        if (h->aq_attempt) {
+            h->st.retry_count++;
+            sprintf(s, "retry seq=%d attempt %d", h->aq_seq, h->aq_attempt); lg(h, s);
+        }
+        if (h->c.sender == 2) {
+            /* both ends may send DATA: listen before talking, and back a resend off by a random fraction of a frame gap */
+            h->aq_until = now + (h->aq_attempt ? aq_uniform(h, 2.0 * h->c.gap_s + 1.0) : 0.0);
+            h->aq = AQ_BACKOFF;
+        } else h->aq = AQ_TX;
+    }
+    if (h->aq == AQ_BACKOFF) { if (now < h->aq_until) return; h->aq_until = now + 30.0; h->aq = AQ_CS; }
+    if (h->aq == AQ_CS) { if (air_busy_s(h, h->c.hang_s) && now < h->aq_until) return; h->aq = AQ_TX; }
+    if (h->aq == AQ_TX) {
+        if (h->aq_acking || h->dph != DP_NONE || now < h->aq_gap_until) return;
+        sprintf(s, "DATA seq=%d ack=%d %dB", h->aq_seq, h->rx_next, h->aq_len);
+        if ((h->mtx ? dtx_frame_mel(h, h->aq_seq, h->rx_next, h->sbuf + h->spos, h->aq_len, h->aq_step, s)
+                    : dtx_frame(h, h->aq_seq, h->rx_next, h->sbuf + h->spos, h->aq_len, 1, TXK_DATA, s)) != 0) { arq_done(h, 0); return; }
+        h->st.tx_frames++;
+        h->aq = AQ_PLAY;
+        return;
+    }
+    if (h->aq == AQ_PLAY) { if (!dtx_poll(h, now)) return; h->aq_gap_until = now + h->c.gap_s; h->aq = AQ_GAPW; }
+    if (h->aq == AQ_GAPW) { if (now < h->aq_gap_until) return; h->aq_until = now + h->c.ack_wait_s; h->aq = AQ_WAIT; }
+    if (h->aq == AQ_WAIT) {
+        if (h->aq_acked) { h->spos += h->aq_len; h->aq = AQ_PIECE; return; }
+        if (now < h->aq_until) return;
+        if (++h->aq_attempt > h->c.retries) {
+            h->st.fail_count++;
+            sprintf(s, "no ACK after %d retries", h->c.retries); lg(h, s);
+            arq_done(h, 0);
+            return;
+        }
+        h->aq = AQ_ATTEMPT;
+    }
+}
+
+/* ---- bcast (continuous broadcast): _bcast_tx, _listen_bcast, feed ---- */
+static int bc_sender(const hsl *h) { return h->c.sender == (h->c.initiator ? 0 : 1); }   /* role == cfg.sender */
+
+/* _bcast_audio: one chunk [len u16 BE][piece][zero pad] numbered cseq, levelled; gap (and the key-up tone) for the
+   first chunk of a keying.  Into txbuf; its length, or -1 */
+static long bc_audio(hsl *h, const unsigned char *piece, int n, int cseq, int gap)
+{
+    unsigned char b[256];
+    long m, r;
+    double *d;
+    int clamped = 0;
+    memset(b, 0, sizeof b);
+    b[0] = (unsigned char)(n >> 8); b[1] = (unsigned char)n;
+    if (n) memcpy(b + BCAST_HDR, piece, (size_t)n);
+    m = qlf_tx_len_ex(h->qf, h->c.chunk_bytes, gap);
+    if (m <= 0) return -1;
+    d = (double *)malloc(sizeof(double) * (size_t)m);
+    if (!d || qlf_tx_ex(h->qf, b, h->c.chunk_bytes, (unsigned long)cseq, gap, d, m) != m) { free(d); return -1; }
+    if (gap) {                                       /* keyup(): lead-in tone, then the silence, then the chunk */
+        if (!need_txbuf(h, m + (long)(h->c.keyup_lead_s * h->fs) + 16)) { free(d); return -1; }
+        r = stage(h, d, m, 0, &clamped);
+    } else {
+        long i;
+        if (!need_txbuf(h, m)) { free(d); return -1; }
+        hsm_scale_tx(d, m, h->c.amplitude, h->probe_ratio, 0, &clamped);
+        for (i = 0; i < m; i++) h->txbuf[i] = (float)d[i];
+        r = m;
+    }
+    free(d);
+    return r;
+}
+
+static void bc_feed(hsl *h, const unsigned char *d, int n)    /* feed(): the oldest bytes go past the backlog cap */
+{
+    long over;
+    if (n <= 0) return;
+    if (h->bfeed_n + n > h->bfeed_cap) {
+        long cap = h->bfeed_n + n + 4096;
+        unsigned char *b = (unsigned char *)realloc(h->bfeed, (size_t)cap);
+        if (!b) { h->st.bcast_dropped += n; return; }
+        h->bfeed = b; h->bfeed_cap = cap;
+    }
+    memcpy(h->bfeed + h->bfeed_n, d, (size_t)n);
+    h->bfeed_n += n;
+    over = h->bfeed_n - h->bfeed_max;
+    if (h->bfeed_max > 0 && over > 0) {
+        memmove(h->bfeed, h->bfeed + over, (size_t)(h->bfeed_n - over));
+        h->bfeed_n -= over;
+        h->st.bcast_dropped += over;
+    }
+}
+
+static void bc_tx_start(hsl *h)
+{
+    char s[200];
+    double rate;
+    h->bc_n1 = qlf_tx_len_ex(h->qf, h->c.chunk_bytes, 0);
+    rate = h->bc_n1 > 0 ? (double)(h->c.chunk_bytes - BCAST_HDR) * h->fs / h->bc_n1 : 0.0;
+    h->bfeed_max = (long)(BCAST_BACKLOG_S * rate);
+    h->bc_keyed = 0; h->bc_seq = 0; h->bc_tdata = 0.0; h->bc_dfa = 0; h->bc_dfa_end = -1.0;
+    h->bc_tot_data = h->bc_tot_fill = h->bc_tot_chunks = 0;
+    sprintf(s, "bcast ready: %.2f s per %d B chunk, %.0f bit/s payload, backlog cap %ld B", (double)h->bc_n1 / h->fs,
+            h->c.chunk_bytes, rate * 8, h->bfeed_max);
+    lg(h, s);
+}
+
+static void bc_tx_step(hsl *h, double now)
+{
+    long pending, m;
+    int room = h->c.chunk_bytes - BCAST_HDR, n, first;
+    char s[200];
+    if (!h->io.stream || !h->io.tx_pending || h->bc_n1 <= 0) return;
+    if (h->bfeed_n) h->bc_tdata = now;
+    if (!h->bc_keyed) {
+        if (!h->bfeed_n) return;
+        /* _defer_for_air: busy -> wait; node_id % 8 * 0.25 s, busy again -> wait; DEFER_AIR_S at most */
+        if (h->bc_dfa_end < 0.0) { h->bc_dfa_end = now + DEFER_AIR_S; h->bc_dfa = 0; }
+        if (now < h->bc_dfa_end && !h->c.ignore_busy) {
+            if (h->bc_dfa == 0) {
+                if (air_busy_s(h, DEFER_LOOK_S)) return;
+                h->bc_dfa_until = now + (h->c.node_id % 8) * 0.25; h->bc_dfa = 1;
+                return;
+            }
+            if (now < h->bc_dfa_until) return;
+            if (air_busy_s(h, DEFER_LOOK_S)) { h->bc_dfa = 0; return; }
+        }
+        h->bc_keyed = 1; h->bc_dfa_end = -1.0;
+        sprintf(s, "bcast carrier up at seq=%d", h->bc_seq); lg(h, s);
+    } else if (!h->bfeed_n && now - h->bc_tdata > BCAST_IDLE_S) {
+        if (h->io.tx_pending(h->io.u)) return;
+        h->bc_keyed = 0;
+        sprintf(s, "bcast carrier down at seq=%d: nothing queued for %.0f s", h->bc_seq, BCAST_IDLE_S); lg(h, s);
+        return;
+    }
+    pending = h->io.tx_pending(h->io.u);
+    if (pending > h->bc_n1 / 2) return;                     /* one chunk ahead is enough; wait for it to drain */
+    n = h->bfeed_n < room ? (int)h->bfeed_n : room;
+    first = pending == 0;                                   /* first chunk of a keying (or after an underrun) */
+    m = bc_audio(h, h->bfeed, n, h->bc_seq, first);
+    if (m < 0) { lg(h, "bcast: chunk encode failed"); return; }
+    if ((first ? h->io.play(h->io.u, h->txbuf, m, 1) : h->io.stream(h->io.u, h->txbuf, m)) != 0) return;
+    if (n) { memmove(h->bfeed, h->bfeed + n, (size_t)(h->bfeed_n - n)); h->bfeed_n -= n; }
+    h->st.n_tx++; h->st.tx_frames++;
+    h->st.bcast_chunks++; h->st.bcast_bytes += n;
+    h->bc_tot_chunks++;
+    if (n) h->bc_tot_data += n; else h->bc_tot_fill++;
+    h->bc_seq = (h->bc_seq + 1) & 0xFFFF;
+    h->own_end = now + (double)(pending + m) / h->fs;
+    if (now - h->bc_tlog >= BCAST_LOG_S) {
+        h->bc_tlog = now;
+        sprintf(s, "bcast tx: chunks=%ld data=%ldB filler=%ld backlog=%ldB dropped=%ldB", h->bc_tot_chunks, h->bc_tot_data,
+                h->bc_tot_fill, h->bfeed_n, h->st.bcast_dropped);
+        lg(h, s);
+    }
+}
+
+static void bc_listen_step(hsl *h, double now)
+{
+    long n = h->n, base, nx;
+    int k, ng;
+    long n_one;
+    char s[260];
+    qlf_frm *got;
+    if (now - h->last_ls < LISTEN_S) return;
+    h->last_ls = now;
+    if (!h->ls_on) {
+        long a, b;
+        if (!bursts(h, h->ls_scan, n, h->c.hang_s > 0.5 ? h->c.hang_s : 0.5, &a, &b, 0, 0)) {
+            if (h->ls_scan < n - h->fs) h->ls_scan = n - h->fs;
+            return;
+        }
+        h->ls_on = 1; h->ls_frm = a; h->ls_last = -1; h->ls_tpoll = 0.0; h->ls_tgot = now;
+        h->ls_chunks = h->ls_data = h->ls_lost = 0; h->ls_tlog = now;
+        lg(h, "bcast carrier heard, acquiring");
+    }
+    if (now - h->ls_tpoll < h->c.stream_poll_s) return;
+    h->ls_tpoll = now;
+    if (!h->frm) h->frm = (qlf_frm *)malloc(sizeof(qlf_frm) * (size_t)(DX_MAX_FRM * (TABLE_KEEP + 1) + 64));
+    if (!h->frm) return;
+    got = h->frm;
+    nx = rx_get(h, h->ls_frm - (long)(0.2 * h->fs), n, &base);
+    ng = qlf_decode_list(h->qf, h->lin, nx, got, DX_MAX_FRM, 0);
+    if (ng < 0) ng = 0;
+    for (k = 0; k < ng; k++) got[k].start += base;
+    qsort(got, (size_t)ng, sizeof(qlf_frm), cmp_frm);
+    ng = ec_fill(h, got, ng, DX_MAX_FRM * (TABLE_KEEP + 1) + 64);
+    if (!h->rx_len) h->rx_len = qlf_rx_frame_len(h->qf, 0);
+    n_one = h->rx_len;
+    for (k = 0; k < ng; k++) {
+        int cs = got[k].seq, ln;
+        const unsigned char *body = got[k].chunk;
+        if (h->ls_last < 0) {
+            sprintf(s, "bcast lock at seq=%d", cs); lg(h, s);
+        } else {
+            int d = (cs - h->ls_last) & 0xFFFF;
+            if (d == 0 || d >= 0x8000) continue;            /* already delivered (or a stale echo) */
+            if (d > 1) {
+                h->ls_lost += d - 1; h->st.lost_frames += d - 1;
+                sprintf(s, "bcast gap: %d chunk(s) lost before seq=%d (total lost=%ld)", d - 1, cs, h->ls_lost); lg(h, s);
+            }
+        }
+        h->ls_last = cs; h->ls_frm = got[k].start + 1; h->ls_tgot = now;
+        h->ls_chunks++; h->st.bcast_chunks++;
+        ln = body[0] << 8 | body[1];
+        if (ln > h->c.chunk_bytes - BCAST_HDR) {
+            h->st.rx_errors++;
+            sprintf(s, "bcast seq=%d bad length %d", cs, ln); lg(h, s);
+            continue;
+        }
+        if (ln) {
+            h->st.rx_frames++; h->st.bcast_bytes += ln; h->ls_data += ln;
+            if (h->io.deliver) h->io.deliver(h->io.u, body + BCAST_HDR, ln, cs, got[k].evm_pct);
+        }
+    }
+    (void)n_one;
+    if (!ng) {
+        if (n - h->ls_frm > 6L * h->fs) h->ls_frm = n - 2L * h->fs;   /* several chunks' worth that will not decode */
+        if (now - h->ls_tgot > STREAM_STALL_S + 2 * h->c.stream_poll_s && !air_busy_s(h, STREAM_STALL_S)) {
+            sprintf(s, "bcast carrier lost after seq=%d: chunks=%ld data=%ldB lost=%ld", h->ls_last, h->ls_chunks, h->ls_data,
+                    h->ls_lost);
+            lg(h, s);
+            h->ls_on = 0; h->ls_scan = n;
+            return;
+        }
+    }
+    if (now - h->ls_tlog >= BCAST_LOG_S) {
+        h->ls_tlog = now;
+        sprintf(s, "bcast rx: seq=%d chunks=%ld data=%ldB lost=%ld", h->ls_last, h->ls_chunks, h->ls_data, h->ls_lost);
+        lg(h, s);
+    }
+}
+
 static void data_poll(hsl *h, double now)
 {
     if (!h->qf) return;
     if (h->c.mode == HSL_MODE_ONEWAY) {
         if (h->listener) listen_step(h, now);
         oneway_tx_step(h, now);
+    } else if (h->c.mode == HSL_MODE_STREAM) {
+        if (h->listener) stream_listen_step(h, now);
+        oneway_tx_step(h, now);
+    } else if (h->c.mode == HSL_MODE_ARQ) {
+        arq_listen_step(h, now);
+        arq_step(h, now);
     } else if (h->c.mode == HSL_MODE_HALF) windows_step(h, now);
-    else if (h->c.mode == HSL_MODE_FULL) {                 /* _run_ec: the TX loop and the listener */
+    else if (h->c.mode == HSL_MODE_BCAST) {                /* _bcast_tx() if role == cfg.sender else _listen_bcast() */
+        if (bc_sender(h)) bc_tx_step(h, now);
+        else bc_listen_step(h, now);
+    } else if (h->c.mode == HSL_MODE_FULL) {                 /* _run_ec: the TX loop and the listener */
         if (!h->dx_started) dx_tx_start(h, now);
         dx_tx_step(h, now);
         dx_listen_step(h, now);
@@ -2134,7 +3273,7 @@ static int data_up(hsl *h, double now)
     qlf_cfg qc;
     char e[200], s[260];
     long need;
-    static const char *mn[] = { "half", "oneway", "other", "full" };
+    static const char *mn[] = { "half", "oneway", "other", "full", "stream", "arq", "bcast" };
     qc.fs = h->fs; qc.n_fft = h->c.probe.n_fft; qc.pilot_spacing = h->c.probe.pilot_spacing; qc.chunk_bytes = h->c.chunk_bytes;
     qc.cp_ratio = h->c.probe.cp_ratio; qc.f_lo = h->st.f_lo; qc.f_hi = h->st.f_hi;
     h->qc = qc;
@@ -2150,18 +3289,35 @@ static int data_up(hsl *h, double now)
         h->txbuf = t; h->txcap = need;
     }
     if (h->c.mode == HSL_MODE_HALF) {                                         /* _capacity */
-        double usable = h->c.window_s - 2 * h->c.guard_s;
-        int n = 0;
-        while (n < 64 && (double)qlf_tx_len(h->qf, (n + 1) * h->c.chunk_bytes) / h->fs <= usable) n++;
-        if (!n) {
+        h->st.capacity = half_capacity(h);
+        if (!h->st.capacity) {
             sprintf(h->st.fail_reason, "window_s leaves no room for a frame");
-            sprintf(s, "window_s=%g guard_s=%g leaves no room for one %d-byte frame", h->c.window_s, h->c.guard_s, h->c.chunk_bytes);
+            sprintf(s, "window_s=%g guard_s=%g keyup_lead_s=%g leaves no room for one %d-byte frame", h->c.window_s,
+                    h->c.guard_s, h->c.keyup_tone ? h->c.keyup_lead_s : 0.0, h->c.chunk_bytes);
             lg(h, s); return -1;
         }
-        h->st.capacity = n * h->c.chunk_bytes - QLF_HDR; if (h->st.capacity > 255) h->st.capacity = 255;
     } else if (h->c.mode == HSL_MODE_ONEWAY) h->st.capacity = 255 - QLF_HDR;
     else if (h->c.mode == HSL_MODE_FULL) h->st.capacity = h->c.chunk_bytes - QLF_HDR;
+    else if (h->c.mode == HSL_MODE_ARQ) h->st.capacity = 255 - QLF_HDR;
+    else if (h->c.mode == HSL_MODE_BCAST) {
+        h->st.capacity = h->c.chunk_bytes - BCAST_HDR;
+        h->ls_on = 0; h->last_ls = -1e9; h->bc_tlog = now;
+        if (bc_sender(h)) bc_tx_start(h);
+    }
+    else if (h->c.mode == HSL_MODE_STREAM) {
+        /* Qt: MAX_CHUNKS * chunk_bytes - 6; one c89 send is at most HSL_MAX_SEND, the receiver takes any length */
+        long q = STREAM_MAX_CHUNKS * h->c.chunk_bytes - 6;
+        h->st.capacity = q < HSL_MAX_SEND ? (int)q : HSL_MAX_SEND;
+        if (!h->sfrm) h->sfrm = (qlf_frm *)malloc(sizeof(qlf_frm) * SFRM_MAX);
+        if (!h->sout) h->sout = (unsigned char *)malloc((size_t)SFRM_MAX * 256);
+        if (!h->sfrm || !h->sout) { strcpy(h->st.fail_reason, "out of memory"); return -1; }
+        h->st_on = 0;
+    }
     else h->st.capacity = 0;
+    h->rxf_until = 0;
+    h->aq = 0; h->aq_owe = 0; h->aq_acking = 0; h->aq_gap_until = -1e9;
+    h->rv_id = 0; h->rr_on = 0; h->rc_pend = h->rc_txing = 0;
+    h->aq_rng = (unsigned long)(h->c.node_id + 1) * 2654435761UL ^ (unsigned long)time(0);
     h->st.tx_gen = h->st.rx_gen = 0;
     h->trk = 0;
     h->probe_go = h->probe_done = -1;
@@ -2184,9 +3340,10 @@ static int data_up(hsl *h, double now)
             memcpy(h->neg_rx, qlf_rx_bat(h->qf), sizeof(int) * (size_t)qlf_n_data(h->qf));
         }
     }
+    mel_setup(h);
     h->epoch = !h->c.initiator && h->go_end >= 0.0 ? h->go_end : now;
     h->mine = h->c.initiator ? 0 : 1; h->k = 0;
-    h->listener = h->c.sender == 2 || h->c.sender != (h->c.initiator ? 0 : 1);
+    h->listener = h->c.mode == HSL_MODE_ARQ || h->c.sender == 2 || h->c.sender != (h->c.initiator ? 0 : 1);
     h->scan = !h->c.initiator && h->go_end >= 0.0 ? idx_of(h, h->go_end) : h->hs_rx_end;
     if (h->scan < h->n - h->keep) h->scan = h->n - h->keep;
     if (h->scan < 0) h->scan = 0;
@@ -2194,9 +3351,9 @@ static int data_up(hsl *h, double now)
     if (h->ls_scan < h->n - h->keep) h->ls_scan = h->n - h->keep;
     if (h->ls_scan < 0) h->ls_scan = 0;
     sprintf(s, "bat exchanged tx=%d carriers rx=%d carriers capacity=%dB (%s)", qlf_tx_carriers(h->qf), qlf_rx_carriers(h->qf),
-            h->st.capacity, mn[h->c.mode < 0 || h->c.mode > 3 ? 2 : h->c.mode]);
+            h->st.capacity, mn[h->c.mode < 0 || h->c.mode > 6 ? 2 : h->c.mode]);
     lg(h, s);
-    if (h->c.mode == HSL_MODE_OTHER) lg(h, "data plane: this link type is not in the c89 build (half, oneway and full are): handshake only");
+    if (h->c.mode == HSL_MODE_OTHER) lg(h, "data plane: this link type is not in the c89 build (half, oneway, stream, full and arq are): handshake only");
     return 0;
 }
 
@@ -2210,14 +3367,38 @@ int hsl_send(hsl *h, const unsigned char *d, int n, char *why, int whylen)
         if (n > (h->st.capacity > 1 ? h->st.capacity : 1)) sprintf(e, "%d bytes exceeds the window capacity %d", n, h->st.capacity);
         else if (h->pend || h->inflight) strcpy(e, "a payload is already in flight");
         else { h->pend = 1; h->pend_len = n; memcpy(h->pend_data, d, (size_t)n); h->st.sending = 1; }
-    } else if (h->c.mode == HSL_MODE_ONEWAY) {
+    } else if (h->c.mode == HSL_MODE_ONEWAY || h->c.mode == HSL_MODE_STREAM) {
         if (h->c.sender != 2 && h->c.sender != (h->c.initiator ? 0 : 1))
-            sprintf(e, "mode oneway: this end (%s) only listens", h->c.initiator ? "initiator" : "responder");
+            sprintf(e, "mode %s: this end (%s) only listens", h->c.mode == HSL_MODE_STREAM ? "stream" : "oneway",
+                    h->c.initiator ? "initiator" : "responder");
         else if (h->ow) strcpy(e, "TX busy: the previous send is still on the air");
         else if (!n) { if (h->io.sent) h->io.sent(h->io.u, 1); }
         else { memcpy(h->sbuf, d, (size_t)n); h->slen = n; h->spos = 0; h->ow = OW_PRE0; h->st.sending = 1; }
+    } else if (h->c.mode == HSL_MODE_ARQ) {
+        if (h->c.sender != 2 && h->c.sender != (h->c.initiator ? 0 : 1))
+            sprintf(e, "mode arq: this end (%s) only listens", h->c.initiator ? "initiator" : "responder");
+        else if (h->aq) strcpy(e, "a payload is already in flight");
+        else if (!n) { if (h->io.sent) h->io.sent(h->io.u, 1); }
+        else { memcpy(h->sbuf, d, (size_t)n); h->slen = n; h->spos = 0; h->aq = AQ_PIECE; h->st.sending = 1; }
     } else if (h->c.mode == HSL_MODE_FULL) dx_send(h, d, n, e);
-    else strcpy(e, "this link type is not in the c89 build (half, oneway and full are)");
+    else if (h->c.mode == HSL_MODE_BCAST) {                 /* bcast: queue for the running broadcast; True at once */
+        if (!bc_sender(h)) sprintf(e, "mode bcast: this end (%s) only listens", h->c.initiator ? "initiator" : "responder");
+        else { bc_feed(h, d, n); if (h->io.sent) h->io.sent(h->io.u, 1); }
+    }
+    else strcpy(e, "this link type is not in the c89 build (half, oneway, stream, full and arq are)");
+    if (why && whylen > 0) { strncpy(why, e, (size_t)whylen - 1); why[whylen - 1] = 0; }
+    return e[0] ? -1 : 0;
+}
+
+int hsl_send_once(hsl *h, int seq, int ack, const unsigned char *d, int n, char *why, int whylen)
+{
+    char e[160];
+    e[0] = 0;
+    if (!h || h->state != HSL_UP || !h->qf) strcpy(e, "OFDM link not up");
+    else if (h->c.mode != HSL_MODE_ARQ) strcpy(e, "one frame without an ACK: arq links only");
+    else if (n < 0 || n > QLF_MAX_DATA) sprintf(e, "%d bytes is over one frame", n);
+    else if (h->once) strcpy(e, "the previous frame is still on the air");
+    else { h->once = 1; h->once_seq = seq & 0xFF; h->once_ack = ack & 0xFF; h->once_len = n; memcpy(h->once_d, d, (size_t)n); }
     if (why && whylen > 0) { strncpy(why, e, (size_t)whylen - 1); why[whylen - 1] = 0; }
     return e[0] ? -1 : 0;
 }
@@ -2245,6 +3426,26 @@ static void finish(hsl *h, double now, int ok)
         sprintf(s, "hs: handshake failed (%s) after %.1f s", h->st.fail_reason, now - h->st.started);
     }
     lg(h, s);
+}
+
+int hsl_preset(hsl *h, const unsigned char *my_tx, int my_len, const unsigned char *peer_tx, int peer_len, double now)
+{
+    char s[200];
+    if (!h || my_len <= 0 || peer_len <= 0 || my_len > HSW_MAX_BYTES || peer_len > HSW_MAX_BYTES) return -1;
+    h->t0 = now; h->started = 1; h->go_end = -1.0; h->own_end = -1e9; h->last_poll = -1e9;
+    h->st.started = now; h->st.finished = now;
+    memcpy(h->st.my_tx_bat, my_tx, (size_t)my_len); h->st.my_tx_len = my_len;
+    memcpy(h->st.peer_tx_bat, peer_tx, (size_t)peer_len); h->st.peer_tx_len = peer_len;
+    h->hs_rx_end = h->n;
+    h->ref_t = now; h->ref_n = h->n;
+    lg(h, "link up from a saved BAT: no handshake on the air");
+    if (data_up(h, now) != 0) {
+        h->state = HSL_FAILED;
+        sprintf(s, "link failed (%s)", h->st.fail_reason); lg(h, s);
+        return -1;
+    }
+    h->state = HSL_UP;
+    return 0;
 }
 
 int hsl_poll(hsl *h, double now)
@@ -2321,4 +3522,14 @@ void hsl_get(const hsl *h, hsl_status *s)
     *s = h->st;
     s->state = h->state; s->sm_state = (int)h->sm.state; s->retries = h->sm.retries;
     s->carrier_thr_db = lv_thr_db(h); s->carrier_floor_db = h->lv_have ? h->lv_floor : -120.0;
+    s->mel_tx_on = h->mtx != 0; s->mel_rx_on = h->mrx != 0;
+    s->mel_tx_len = mel_len(h->mtx); s->mel_rx_len = mel_len(h->mrx);
+    s->mel_tx_n = h->mel_tx_n; s->mel_rx_n = h->mel_rx_n;
+    s->sense_stats[0] = 0;
+    if (h->cs && h->c.cs_symbol) {                  /* carrier_state() */
+        char d[160];
+        cca_spec_describe(&h->c.sense, d);
+        sprintf(s->carrier, "%s: %.180s", h->c.sense_signal ? "signal" : "symbol", d);
+    } else sprintf(s->carrier, "level: thr %.1f dBFS floor %.1f dBFS", s->carrier_thr_db, s->carrier_floor_db);
+    if (h->cs) cca_stats(h->cs, s->sense_stats);
 }

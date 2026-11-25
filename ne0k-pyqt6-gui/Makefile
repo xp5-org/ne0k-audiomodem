@@ -10,6 +10,7 @@
 #   make            -> build/libofdm.so  build/libofdm32.so  build/libcssmf.so
 #                      build/libcssenc.so
 #   make check      -> load every library and resolve its entry points
+#   make mesh-order -> the mesh test modules whole, in order (PLAN.md T6)
 #   make clean
 
 REF     ?= ../audiotestserver/tests
@@ -67,4 +68,10 @@ check: all
 clean:
 	rm -rf build
 
-.PHONY: all check clean
+# The mesh modules run whole and in this order, one process: fixture order matters, test_serial_bridge_over_mesh
+# fails only after the 3-node mesh fixture (PLAN.md D1, test case T6).  About 15 minutes.
+PYTHON ?= python3
+mesh-order:
+	$(PYTHON) -m pytest tests/test_mesh.py tests/test_mesh_bat.py -p no:cacheprovider -q -rfxX
+
+.PHONY: all check clean mesh-order

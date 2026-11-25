@@ -37,6 +37,7 @@ _HERE = Path(__file__).resolve().parent
 if str(_HERE.parent) not in sys.path:
     sys.path.insert(0, str(_HERE.parent))
 import cbackend  # noqa: E402
+from css_fec import seq_fields  # noqa: E402
 
 MAX_PRE = 64
 
@@ -458,7 +459,7 @@ class PllStream:
         f = fp.contents
         data = bytes(ctypes.cast(f.data, ctypes.POINTER(ctypes.c_ubyte * f.ndata)).contents)
         if self._user_frame is not None:
-            self._user_frame({"sym": f.sym, "seq": f.seq, "data": data,
+            self._user_frame({"sym": f.sym, **seq_fields(f.seq), "data": data,
                               "snr_db": f.snr_db, "rs_errors": f.rs_errors,
                               "source": SOURCES.get(f.source, str(f.source))})
 
@@ -539,7 +540,7 @@ def decode(cfg, stop_event=None, f64: bool | None = None):
 
     def on_frame(fr):
         msg = fr["data"].decode("utf-8", errors="replace")
-        rec = {"seq": fr["seq"], "text": msg, "bytes_hex": fr["data"].hex(),
+        rec = {"seq": fr["seq"], "last": fr["last"], "seq_raw": fr["seq_raw"], "text": msg, "bytes_hex": fr["data"].hex(),
                "snr_db": round(fr["snr_db"], 1), "rs_errors": fr["rs_errors"],
                "source": fr["source"]}
         print(f"FRAME seq={fr['seq']} snr={fr['snr_db']:.1f}dB rs={fr['rs_errors']} "

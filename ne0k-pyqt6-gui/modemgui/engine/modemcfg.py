@@ -65,6 +65,9 @@ class CssConfig(_Config):
     short_frames: bool = F(True, "Short header-only frames", "Framing and FEC",
                            "Send ACKs and beacons (2-byte packets) as 2-byte frames, and listen for them: "
                            "15.5 s instead of 23 s at 0.15 s symbols.  Every station must have it on.")
+    last_flag: bool = F(False, "Mark the last chunk", "Framing and FEC",
+                        "Set bit 7 of the last frame's chunk number, and treat a packet that ends without it as cut: "
+                        "no delivery, no ACK.  Every station reads the mark already; turn it on everywhere at once.")
     crc_bytes: int = F(2, "Frame check bytes", "Framing and FEC",
                        "4 = CRC-32, 2 = CRC-16.  CRC-16 is 16 chirps (2.4 s at 0.15 s symbols) shorter "
                        "per frame; the packet header still has to make sense on top.  Every station "
@@ -436,6 +439,28 @@ class GeneralConfig(_Config):
     hs_guard_s: float = F(45.0, "Handshake guard (s)", "Mesh channel access",
                           "A handshake may only START in the first (window - guard) seconds of its window, so it can "
                           "finish before the next link's window opens.", 0.0, 300.0)
+    req_retries: int = F(2, "REQ resends", "Mesh tuning",
+                         "CSS REQ resends when the CSS ACK does not come back.", 0, 10)
+    data_retries: int = F(2, "CSS DATA resends", "Mesh tuning", "Resends of a CSS DATA frame that is not ACKed.", 0, 10)
+    mesh_ack_wait_s: float = F(0.0, "CSS ACK wait (s)", "Mesh tuning",
+                               "How long to wait for a CSS ACK; 0 derives it from the ACK airtime.", 0.0, 120.0)
+    hold_s: float = F(150.0, "Quiet after an overheard REQ (s)", "Mesh tuning",
+                      "Stay off the air this long after overhearing a REQ between two other nodes.", 0.0, 1200.0)
+    link_idle_s: float = F(90.0, "OFDM link idle teardown (s)", "Mesh tuning",
+                           "Tear an on-demand OFDM link down after this much silence.", 5.0, 3600.0)
+    tx_tail_s: float = F(2.0, "Wait after own frame (s)", "Mesh tuning",
+                         "After our own frame, wait this before backoff: the listeners' end-of-frame lag.", 0.0, 30.0)
+    cw_id_hold_s: float = F(2.0, "CW ID busy hold (s)", "Mesh tuning",
+                            "Ham CW ID on: carrier sense stays busy for the CW gap plus this after any burst.", 0.0, 30.0)
+    id_slot_s: float = F(0.1, "Per-id backoff phase (s)", "Mesh tuning",
+                         "Backoff phase per node id, id modulo 16 slots, so equal draws do not collide.", 0.0, 5.0)
+    hs_init_offset_s: float = F(6.0, "Initiator window offset (s)", "Mesh tuning",
+                                "Airtime windows: how far into its window the initiator starts the handshake.", 0.0, 120.0)
+    ofdm_detect_period_s: float = F(5.0, "OFDM detect period (s)", "Mesh tuning",
+                                    "OFDM activity detection: seconds of audio judged per check.", 0.5, 60.0)
+    ofdm_detect_thr: float = F(0.5, "OFDM detect threshold", "Mesh tuning",
+                               "OFDM activity detection: cyclic prefix coherence above this counts as OFDM on air.",
+                               0.05, 1.0)
     blockout_role: str = F("off", "Blockout role", "Blockout",
                            "Mesh only. 'announce': at blockout_at_s after this node's mesh link starts, "
                            "broadcast an exclusive window with blockout_peer and send blockout_payload "
@@ -554,7 +579,7 @@ class HamConfig(_Config):
                         "nothing is announced.", choices=["ham", "numeric"])
     enabled: bool = F(False, "Identify this station", "Station",
                       "Transmit the callsign as set below.")
-    callsign: str = F("", "Callsign", "Station", "Sent as 'DE <CALLSIGN>'.")
+    callsign: str = F("", "Callsign", "Station", "Sent as 'DE <CALLSIGN>'.  ID mode ofdm takes 1-12 of A-Z 0-9 / -.")
     id_interval_s: float = F(600.0, "Timer 1: ID at least every (s)", "Timers",
                              "Checked on every outgoing frame; the first frame of a session counts. "
                              "600 = every 10 minutes.", 10, 7200, step=30)
@@ -563,8 +588,10 @@ class HamConfig(_Config):
                               "old and an ID is owed.  0 = off.", 0, 600, step=1)
     id_mode: str = F("cw", "ID mode", "Mode",
                      "cw = Morse beeps after the frame.  ascii = binary-coded ASCII (AFSK) in front "
-                     "of the framing.  both = ascii in front, cw after.",
-                     choices=["cw", "ascii", "both"])
+                     "of the framing.  both = ascii in front, cw after.  ofdm = an OFDM frame of its own "
+                     "at the most robust RobustLink rate, about 37 bps, callsign up to 12 characters, "
+                     "for OFDM links.",
+                     choices=["cw", "ascii", "both", "ofdm"])
     id_amplitude: float = F(0.3, "ID level", "Mode", "Peak amplitude of the ID audio, 0..1.",
                             0.01, 1.0, step=0.05)
     cw_wpm: float = F(15.0, "CW speed (wpm)", "CW", "", 5, 40, step=1)

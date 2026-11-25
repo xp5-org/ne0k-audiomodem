@@ -250,10 +250,16 @@ class MeshReceiver:
                 break
             n += 1
             self.msgs += 1
-            if self.announce:
-                self.announce.rx_msg(got, end_t)
-            if self.on_msg:
-                self.on_msg(got)
+            if got[1] == H.MSG_IDENT:                    # a station ID: the Identifier logs it, nothing else takes it
+                call = H.ident_call(got[3])
+                ident = getattr(self.session, "ident", None)
+                if call and ident is not None:
+                    ident.note_heard_ofdm(call)
+            else:
+                if self.announce:
+                    self.announce.rx_msg(got, end_t)
+                if self.on_msg:
+                    self.on_msg(got)
             if st.get("frame_start") is None:
                 break
             with _quiet("encode"):

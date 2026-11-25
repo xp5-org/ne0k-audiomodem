@@ -44,6 +44,7 @@
 #include <time.h>
 #include <sys/ioctl.h>
 #include <fcntl.h>
+#include <sys/un.h>
 #include <sys/select.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -70,11 +71,21 @@
 #include "ofdm_rxs.h"
 #include "ofdm_live.h"
 #include "hs_link.h"
+#include "batstore.h"
+#include "diagcap.h"
+char *realpath(const char *path, char *resolved);   /* XSI: hidden by _POSIX_C_SOURCE 200112L on glibc */
+int posix_openpt(int flags); int grantpt(int fd); int unlockpt(int fd); char *ptsname(int fd);   /* XSI too: the PORT pty */
+#include "iq_link.h"
 #include "dx_ec.h"
 #include "aio.h"
 #include "css_live.h"
 #include "drift.h"
 #include "ranging.h"
+#include "calib.h"
+#include "cssbcast.h"
+#include "promote.h"
+#include "mesh.h"
+#include "hub.h"
 #include "rl_live.h"
 #include "ofdm_rl.h"
 
@@ -85,7 +96,7 @@
 #define MAXLOG 400
 #define MAXREG 240
 #define MAXSETF 200
-#define SETLEN 48
+#define SETLEN 200      /* a value: paths (diag.out_dir, *.link_path, udp.bat_file) need room */
 
 int rk_selftest(void);
 
@@ -197,6 +208,7 @@ static int headless;                             /* --headless: no window; log t
 static void logf1(const char *s)
 {
     if (headless) { printf("%s\n", s); fflush(stdout); }
+    dgc_log(s);
     if (nlog == MAXLOG) { memmove(logbuf[0], logbuf[1], sizeof(logbuf[0]) * (MAXLOG - 1)); nlog--; }
     strncpy(logbuf[nlog], s, 95); logbuf[nlog][95] = 0; nlog++;
     log_dirty = 1;
@@ -357,6 +369,7 @@ static struct sockaddr_in udp_dest;
    LOG SECTIONS LIST GET SET QUIT.  Decoded messages are held for READ / READTEXT (and streamed after EVENTS 1). ---- */
 #define CTL_VER "ne0k-nuklear-c89 2"
 #define RXKEEP 4096
+#define SEND_MAX HSL_MAX_SEND   /* one SEND / WRITE / UDP datagram / data-port message: what hs_link takes */
 /* descriptors the platform layer wakes on: 0 serial console, 1 data port, 2 audio, 3 TCP listen, 4.. TCP clients */
 int plat_fds[PLAT_NFD] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
 #define FD_SER 0
@@ -367,6 +380,8 @@ int plat_fds[PLAT_NFD] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
 static int ctl_cur = -1;                         /* who ctl_cmd answers: -1 the serial console, else a TCP client */
 static int ctl_quit, ser_wait_tx;
 static void co(const char *s);                   /* one answer line to the current control client */
+static void diag_attach(void);                   /* diag.* captures: start / keep / restart them */
+static char diag_want[600];
 static int  ctl_more(char *line, char *rest);    /* the commands below ctl_cmd (audio, power, capture, ...) */
 static void info_more(void);
 static int  ctl_sendwait(void);                  /* 1: the OK txdone comes later, when the TX queue drains */
@@ -377,9 +392,9 @@ static void iot_from_setting(void);
 static int dat_fd = -1, dat_mode_rts;            /* the data port, below */
 static long dat_tx, dat_rx;
 static int ser_fd = -1;
-static char ser_line[RK_MAX_MSG + 40];
+static char ser_line[2 * SEND_MAX + 40];           /* a WRITEHEX of SEND_MAX bytes fits */
 static int ser_n;
-static char ctl_tx[RK_MAX_MSG + 1];              /* the TX buffer: WRITE fills it, RTS 1 sends it */
+static char ctl_tx[SEND_MAX + 1];                /* the TX buffer: WRITE fills it, RTS 1 sends it */
 static int ctl_txn, ctl_rts, ctl_events;
 static unsigned char ctl_rx[RXKEEP];
 static int ctl_rxn;
@@ -392,7 +407,24 @@ static void ser_puts(const char *s)
 
 static void ser_line_out(const char *s) { ser_puts(s); ser_puts("\r\n"); }
 
-static void do_send(const char *m);
+static void do_sendn(const char *m, int n);
+static int tx_all_done(void);
+static hub *hbk;                                 /* general.topology hub / hub_relay with ofdm_only: the hub MAC (hub.c) owns the links */
+static int hub_dst_next = -1;                    /* the PORT's page address (serial.page_addr ascii) for the next send */
+static int hs_last_ok = 1;                       /* the last send's outcome: a hub page's TXDONE / TXFAIL on the PORT */
+static int cal_busy(void);
+static cbc *bcast;                               /* the CSS broadcast port, below */
+static pmc *pm;                                  /* general.modem css_promote_ofdm (promote.c), below */
+static double mono_s(void);
+static void pm_start(void);
+static void pm_stop(void);
+static int pm_force = -1;                        /* hs_begin for promote: -1 no, 1 initiator, 0 responder */
+static char last_phy[8];                         /* INFO last_rx.phy: css | ofdm */
+static void bcast_open(void);
+static void bcast_close(void);
+static int live;                                 /* audio open (defined with the live I/O below) */
+static const char *sv(const char *key, const char *dflt);
+static int sf_bool(const char *key);
 
 static void ser_open(const char *dev)
 {
@@ -416,7 +448,7 @@ static int hexv(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <
 
 static void ctl_tx_now(void)
 {
-    if (ctl_txn > 0) { ctl_tx[ctl_txn] = 0; ctl_tx_count += ctl_txn; ser_out++; do_send(ctl_tx); }
+    if (ctl_txn > 0) { ctl_tx[ctl_txn] = 0; ctl_tx_count += ctl_txn; ser_out++; do_sendn(ctl_tx, ctl_txn); }
     ctl_txn = 0;
 }
 
@@ -424,7 +456,7 @@ static void bench_serial(const char *s) { co(s); }
 
 static void ctl_cmd(char *line)
 {
-    char *rest, o[300];
+    char *rest, o[400];
     int i, n;
     while (*line == ' ') line++;
     rest = line;
@@ -437,12 +469,13 @@ static void ctl_cmd(char *line)
         co("RTS 0|1  STATUS  WRITE <text>  WRITEHEX <hex>  SEND <text>  SENDWAIT <text>  READ [n]  READTEXT [n]");
         co("BENCH [fs lo hi nfft pilot]  CSSBENCH [dur frames snr trace]  EVENTS 0|1  SECTIONS  LIST [section]  GET section.key  SET section.key value  INFO  LOG [n]  HELP  QUIT");
         co("AUDIO OPEN [rx [tx]] | CLOSE  DEVICES  POWER ON|OFF  RESTART  CAPTURE [secs]  MIXER [GET] | SET in|out <0..1|N%> | MUTE in|out on|off | SNAPSHOT | RESTORE");
-        co("DESCRIBE section.key  PROFILE LIST|SAVE|LOAD|SHOW|DELETE <name>");
-        co("UDP OPEN|CLOSE  TEXT <msg>  IDENT  SAVE  GATE [dB over floor]  (addresses: pulse: alsa: ca:/sd: [/iq] iq: gr: rtlsdr: cmd: file: loop: null:)");
+        co("DESCRIBE section.key  PROFILE LIST|SAVE|LOAD|SHOW|DELETE <name>  BAT LIST | GET [peer] | PUT [name=N] <json> | CLEAR  DIAG LIST | GET <session>/<file> [offset] [nbytes]");
+        co("PORT OPEN|CLOSE  UDP OPEN|CLOSE  TEXT <msg>  IDENT  SAVE  GATE [dB over floor]  (addresses: pulse: alsa: ca:/sd: [/iq] iq: gr: rtlsdr: cmd: file: loop: null:)");
         co("RANGE RESPOND [secs] | INIT [secs] | SOLVE rtt= turn=  [band=lo-hi sym= amp= margin= ppm= save=]  DRIFT [AUTO|OFF|RESET|<ppm>]  (SET general.modem css|ofdm_only)");
+        co("CALIBRATE NOISE [secs] | SELF | LISTEN [secs] | SEND  [band=lo-hi] [css=lo-hi]  (modem off: the acoustic channel, the Qt app's probe)");
         co("OK");
     } else if (!strcmp(line, "STATUS")) {
-        sprintf(o, "CTS 1"); co(o); sprintf(o, "BUF %d/%d", ctl_txn, RK_MAX_MSG); co(o); co("OK");
+        sprintf(o, "CTS 1"); co(o); sprintf(o, "BUF %d/%d", ctl_txn, SEND_MAX); co(o); co("OK");
     } else if (!strcmp(line, "RTS")) {
         int v = atoi(rest);
         if (v && !ctl_rts) ctl_tx_now();
@@ -450,17 +483,17 @@ static void ctl_cmd(char *line)
     } else if (!strcmp(line, "WRITE") || !strcmp(line, "WRITEHEX")) {
         int hex = line[5] == 'H', acc = 0, off = (int)strlen(rest);
         if (hex) {
-            for (i = 0; i + 1 < off && ctl_txn < RK_MAX_MSG; i += 2) {
+            for (i = 0; i + 1 < off && ctl_txn < SEND_MAX; i += 2) {
                 int a = hexv(rest[i]), b = hexv(rest[i + 1]);
                 if (a < 0 || b < 0) { co("ERR bad hex"); return; }
                 ctl_tx[ctl_txn++] = (char)(a * 16 + b); acc++;
             }
             off = off / 2;
-        } else for (i = 0; i < off && ctl_txn < RK_MAX_MSG; i++) { ctl_tx[ctl_txn++] = rest[i]; acc++; }
+        } else for (i = 0; i < off && ctl_txn < SEND_MAX; i++) { ctl_tx[ctl_txn++] = rest[i]; acc++; }
         sprintf(o, "OK %d/%d", acc, off); co(o);
     } else if (!strcmp(line, "SEND") || !strcmp(line, "SENDWAIT")) {
         n = (int)strlen(rest);
-        if (n > RK_MAX_MSG) { co("ERR text too long"); return; }
+        if (n > SEND_MAX) { sprintf(o, "ERR text too long: %d B, one send takes %d", n, SEND_MAX); co(o); return; }
         memcpy(ctl_tx, rest, (size_t)n); ctl_txn = n;
         ctl_tx_now();                               /* the engine transfers synchronously, so SENDWAIT == SEND */
         if (line[4] != 'W') co("OK queued");
@@ -500,7 +533,7 @@ static void ctl_cmd(char *line)
         int l = (int)strlen(rest);
         for (i = 0; i < nsetf; i++) {
             if (l && (strncmp(SETF[i].key, rest, (size_t)l) || SETF[i].key[l] != '.')) continue;
-            sprintf(o, "%.100s=%.150s\tapply=%s", SETF[i].key, setv[i], !is_implemented(SETF[i].key) ? "none" : is_live(i) ? "live" : "restart"); co(o);
+            sprintf(o, "%.100s=%.200s\tapply=%s", SETF[i].key, setv[i], !is_implemented(SETF[i].key) ? "none" : is_live(i) ? "live" : "restart"); co(o);
         }
         co("OK");
     } else if (!strcmp(line, "GET")) {
@@ -514,9 +547,10 @@ static void ctl_cmd(char *line)
         if (i < 0) { co(v ? "ERR unknown setting" : "ERR SET section.key value"); return; }
         strncpy(setv[i], v, SETLEN - 1); setv[i][SETLEN - 1] = 0;
         sf_clamp(i);
-        sprintf(o, "%.100s=%.150s", SETF[i].key, setv[i]); co(o);
+        sprintf(o, "%.100s=%.200s", SETF[i].key, setv[i]); co(o);
         if (!strcmp(SETF[i].key, "output.io_type")) iot_from_setting();
         if (!is_implemented(SETF[i].key)) { co("OK stored (not implemented in the c89 build)"); return; }
+        if (!strncmp(SETF[i].key, "diag.", 5)) { diag_attach(); co("OK applied"); return; }
         if (!strcmp(SETF[i].key, "general.modem")) {     /* css / css_promote_ofdm: CSS; ofdm_only / ofdm_broadcast: OFDM */
             modsel = !strcmp(setv[i], "robustlink") ? MOD_RL : !strncmp(setv[i], "ofdm", 4) ? 1 : 0;
             sprintf(o, "modulation: %s", MODS[modsel]); logf1(o); co("OK applied");
@@ -533,6 +567,7 @@ static void ctl_cmd(char *line)
         sprintf(o, "snr_db=%.0f", eng.snr_db); co(o);
         sprintf(o, "last_evm=%.3f", lastevm); co(o);
         sprintf(o, "last_rx=%s", lasttext); co(o);
+        sprintf(o, "last_rx.phy=%s", last_phy); co(o);
         sprintf(o, "serial=%s", ser_fd >= 0 ? "ttyS0 open" : "closed"); co(o);
         sprintf(o, "serial.tx_bytes=%ld", ctl_tx_count); co(o);
         sprintf(o, "serial.rx_bytes=%ld", ctl_rx_count); co(o);
@@ -540,6 +575,9 @@ static void ctl_cmd(char *line)
         sprintf(o, "control.rx_dropped=%ld", ctl_rx_dropped); co(o);
         sprintf(o, "data=%s tx=%ld rx=%ld", dat_fd >= 0 ? (dat_mode_rts ? "open rts" : "open auto") : "closed", dat_tx, dat_rx); co(o);
         sprintf(o, "udp=%s", udp_fd >= 0 ? "open" : "closed"); co(o);
+        sprintf(o, "cssbcast=%s", bcast ? "open" : "closed"); co(o);
+        if (bcast) { cbc_status(bcast, o, 200); co(o); cbc_time_line(bcast, o, 200); co(o); }
+        if (pm) { strcpy(o, "promote="); pmc_status(pm, mono_s(), o + 8, 300); co(o); }
         info_more();
         co("OK");
     } else if (!strcmp(line, "BENCH")) {
@@ -588,7 +626,7 @@ int plat_timeout_ms;                             /* plat.h: wake after this long
 static int dat_timeout_ms;
 static int dat_rts_in, dat_size = 32, dat_n;
 static double dat_idle_s = 2.0;
-static char dat_buf[RK_MAX_MSG + 1];
+static char dat_buf[SEND_MAX + 1];
 static time_t dat_last;
 
 static void dat_cts(int on)
@@ -611,7 +649,7 @@ static void dat_open(const char *dev)
         t.c_cc[VMIN] = 0; t.c_cc[VTIME] = 0; cfsetispeed(&t, B115200); cfsetospeed(&t, B115200);
         tcsetattr(dat_fd, TCSANOW, &t);
     }
-    if ((v = getenv("NE0K_DATA_BUF")) && atoi(v) > 0) dat_size = atoi(v) > RK_MAX_MSG ? RK_MAX_MSG : atoi(v);
+    if ((v = getenv("NE0K_DATA_BUF")) && atoi(v) > 0) dat_size = atoi(v) > SEND_MAX ? SEND_MAX : atoi(v);
     if ((v = getenv("NE0K_DATA_IDLE")) && atof(v) > 0.0) dat_idle_s = atof(v);
     dat_mode_rts = (v = getenv("NE0K_DATA_MODE")) != 0 && !strcmp(v, "rts");
     plat_fds[FD_DAT] = dat_fd;
@@ -620,38 +658,218 @@ static void dat_open(const char *dev)
     logf1(s);
 }
 
+/* PORT OPEN: the data port on a pty, as the Qt SerialBridge -- serial.link_path (default ~/modem0) is a symlink to
+   the pty, and the modem lines travel on a unix socket beside it, <link>.ctl, one text line per event:
+     host -> modem   RTS 1 | RTS 0 | STATUS
+     modem -> host   CTS 1|0   CD 1|0   BUF <n>/<N>   RX <n>   TXDONE   ERR <why>
+   The host writes <= serial.buffer bytes while CTS is high, then the send trigger (serial.mode: rts = the RTS rising
+   edge on the socket, auto = buffer full or serial.idle_s of silence, fifo = whenever bytes wait and the air is free)
+   puts them on the air; CTS stays low until the frame has played (TXDONE).  Decoded messages are written to the pty.
+   serial.ack / retries (the Qt CSS link ACK) are not in the c89 build: TXDONE is "on the air", never "acked". */
+#define PTY_NCLI 4
+static int pty_on, pty_lfd = -1, pty_cfd[PTY_NCLI] = { -1, -1, -1, -1 }, pty_cn[PTY_NCLI], dat_mode_fifo, dat_txing, pty_cts = 1;
+static char pty_link[SETLEN + 16], pty_ctl[SETLEN + 32], pty_slave[128], pty_cin[PTY_NCLI][256];
+
+static void pty_note(const char *line)
+{
+    int i;
+    char b[300];
+    sprintf(b, "%.290s\n", line);
+    for (i = 0; i < PTY_NCLI; i++)
+        if (pty_cfd[i] >= 0 && send(pty_cfd[i], b, strlen(b), 0) < 0) { close(pty_cfd[i]); pty_cfd[i] = -1; }
+}
+
+static void pty_set_cts(int on)
+{
+    pty_cts = on;
+    if (pty_on) pty_note(on ? "CTS 1" : "CTS 0");
+    dat_cts(on);
+}
+
+static void pty_status(void)
+{
+    char b[64];
+    pty_note(pty_cts ? "CTS 1" : "CTS 0");
+    pty_note(live && power ? "CD 1" : "CD 0");
+    sprintf(b, "BUF %d/%d", dat_n, dat_size); pty_note(b);
+}
+
 static void dat_send(void)
 {
-    if (dat_n <= 0) return;
-    dat_buf[dat_n] = 0; dat_tx += dat_n; dat_n = 0;
-    dat_cts(0);
-    do_send(dat_buf);
-    dat_cts(1);
+    int n = dat_n, off = 0;
+    if (n <= 0 || dat_txing) return;
+    dat_buf[n] = 0; dat_tx += n; dat_n = 0;
+    pty_set_cts(0);
+    hs_last_ok = 1;
+    if (hbk && !strcmp(sv("serial.page_addr", "off"), "ascii") && n >= 3 && dat_buf[0] == '@' && dat_buf[2] == ':') {
+        /* serialbridge.parse_page_addr: '@<hex id>:' or '@*:' (every station) names the page's destination */
+        int c = dat_buf[1];
+        if (c == '*') { hub_dst_next = 15; off = 3; }
+        else if (c >= '0' && c <= '9') { hub_dst_next = c - '0'; off = 3; }
+        else if ((c | 32) >= 'a' && (c | 32) <= 'f') { hub_dst_next = (c | 32) - 'a' + 10; off = 3; }
+    }
+    do_sendn(dat_buf + off, n - off);
+    dat_txing = 1;                               /* CTS comes back once the frame has played (dat_poll) */
+}
+
+static void pty_line(const char *l)
+{
+    if (!strncmp(l, "RTS", 3)) {
+        int up = atoi(l + 3) != 0;
+        if (up && !dat_rts_in && dat_mode_rts) dat_send();
+        dat_rts_in = up;
+    } else if (!strcmp(l, "STATUS")) pty_status();
+    else if (l[0]) { char b[300]; sprintf(b, "ERR unknown %.200s (RTS 1|0, STATUS)", l); pty_note(b); }
+}
+
+static void pty_poll(void)
+{
+    int i, k, r;
+    if (!pty_on) return;
+    for (;;) {                                   /* new control clients */
+        fd_set rs; struct timeval tv;
+        int fd;
+        FD_ZERO(&rs); FD_SET(pty_lfd, &rs); tv.tv_sec = 0; tv.tv_usec = 0;
+        if (select(pty_lfd + 1, &rs, 0, 0, &tv) <= 0) break;
+        fd = accept(pty_lfd, 0, 0);
+        if (fd < 0) break;
+        for (i = 0; i < PTY_NCLI && pty_cfd[i] >= 0; i++) ;
+        if (i == PTY_NCLI) { close(fd); continue; }
+        pty_cfd[i] = fd; pty_cn[i] = 0;
+    }
+    for (i = 0; i < PTY_NCLI; i++) {
+        fd_set rs; struct timeval tv;
+        char *nl;
+        if (pty_cfd[i] < 0) continue;
+        FD_ZERO(&rs); FD_SET(pty_cfd[i], &rs); tv.tv_sec = 0; tv.tv_usec = 0;
+        if (select(pty_cfd[i] + 1, &rs, 0, 0, &tv) <= 0) continue;
+        r = (int)recv(pty_cfd[i], pty_cin[i] + pty_cn[i], sizeof pty_cin[i] - 1 - (size_t)pty_cn[i], 0);
+        if (r <= 0) { close(pty_cfd[i]); pty_cfd[i] = -1; continue; }
+        pty_cn[i] += r; pty_cin[i][pty_cn[i]] = 0;
+        while ((nl = strchr(pty_cin[i], '\n')) != 0) {
+            *nl = 0;
+            k = (int)(nl - pty_cin[i]);
+            if (k && pty_cin[i][k - 1] == '\r') pty_cin[i][k - 1] = 0;
+            pty_line(pty_cin[i]);
+            if (pty_cfd[i] < 0) break;
+            memmove(pty_cin[i], nl + 1, (size_t)(pty_cn[i] - k)); pty_cn[i] -= k + 1;
+        }
+        if (pty_cn[i] >= (int)sizeof pty_cin[i] - 1) pty_cn[i] = 0;
+    }
 }
 
 static void dat_poll(void)
 {
     int room, r, bits;
     if (dat_fd < 0) return;
-    room = dat_size - dat_n;
+    pty_poll();
+    if (dat_txing && tx_all_done()) {
+        dat_txing = 0;
+        if (pty_on) pty_note(hbk && !hs_last_ok ? "TXFAIL" : "TXDONE");   /* a hub page: delivered or failed */
+        pty_set_cts(1);
+    }
+    room = dat_txing ? 0 : dat_size - dat_n;     /* the modem takes bytes only while CTS is high */
     if (room > 0) {
         r = (int)read(dat_fd, dat_buf + dat_n, (size_t)room);
-        if (r > 0) { dat_n += r; dat_last = time(0); }
+        if (r > 0) {
+            dat_n += r; dat_last = time(0);
+            if (pty_on) { char b[40]; sprintf(b, "BUF %d/%d", dat_n, dat_size); pty_note(b); }
+        }
     }
     if (dat_mode_rts) {
-        if (ioctl(dat_fd, TIOCMGET, &bits) == 0) {
+        if (!pty_on && ioctl(dat_fd, TIOCMGET, &bits) == 0) {
             int up = (bits & TIOCM_CTS) != 0;
             if (up && !dat_rts_in) dat_send();
             dat_rts_in = up;
         }
-    } else if (dat_n >= dat_size || (dat_n > 0 && difftime(time(0), dat_last) >= dat_idle_s)) dat_send();
-    dat_timeout_ms = (dat_n > 0 && !dat_mode_rts) ? 250 : 0;
+    } else if (dat_mode_fifo) { if (dat_n > 0) dat_send(); }
+    else if (dat_n >= dat_size || (dat_n > 0 && difftime(time(0), dat_last) >= dat_idle_s)) dat_send();
+    dat_timeout_ms = pty_on || dat_txing ? 100 : (dat_n > 0 && !dat_mode_rts) ? 250 : 0;
 }
 
 static void dat_deliver(const char *p, int n)
 {
     if (dat_fd < 0 || n <= 0) return;
-    if (write(dat_fd, p, (size_t)n) > 0) dat_rx += n;
+    if (write(dat_fd, p, (size_t)n) > 0) {
+        dat_rx += n;
+        if (pty_on) { char b[40]; sprintf(b, "RX %d", n); pty_note(b); }
+    }
+}
+
+static void port_close(void)
+{
+    int i;
+    if (!pty_on) return;
+    for (i = 0; i < PTY_NCLI; i++) if (pty_cfd[i] >= 0) { close(pty_cfd[i]); pty_cfd[i] = -1; }
+    if (pty_lfd >= 0) close(pty_lfd);
+    close(dat_fd);
+    unlink(pty_ctl); unlink(pty_link);
+    pty_lfd = dat_fd = -1; plat_fds[FD_DAT] = -1; pty_on = 0; dat_n = 0; dat_txing = 0; pty_cts = 1;
+    {
+        char s[300];
+        sprintf(s, "serial port closed (tx %ld B, rx %ld B)", dat_tx, dat_rx); logf1(s);
+    }
+}
+
+/* 0 = open; -1 with why */
+static int port_open(char *why, int whylen)
+{
+    const char *lp = sv("serial.link_path", ""), *home = getenv("HOME"), *mode = sv("serial.mode", "rts");
+    char *sl, s[700];
+    struct termios t;
+    struct sockaddr_un a;
+    int fd;
+    if (pty_on) return 0;
+    if (dat_fd >= 0) { strncpy(why, "the data port (NE0K_DATA) is open", (size_t)whylen - 1); why[whylen - 1] = 0; return -1; }
+    if (!home) home = ".";
+    if (!lp[0]) sprintf(pty_link, "%.180s/modem0", home);
+    else if (lp[0] == '~' && lp[1] == '/') sprintf(pty_link, "%.100s%.100s", home, lp + 1);
+    else sprintf(pty_link, "%.199s", lp);
+    sprintf(pty_ctl, "%.199s.ctl", pty_link);
+    if (strlen(pty_ctl) >= sizeof a.sun_path) { strncpy(why, "serial.link_path is too long for a unix socket", (size_t)whylen - 1); why[whylen - 1] = 0; return -1; }
+    fd = posix_openpt(O_RDWR | O_NOCTTY);
+    if (fd < 0 || grantpt(fd) != 0 || unlockpt(fd) != 0 || !(sl = ptsname(fd))) {
+        if (fd >= 0) close(fd);
+        strncpy(why, "no pty (posix_openpt)", (size_t)whylen - 1); why[whylen - 1] = 0; return -1;
+    }
+    strncpy(pty_slave, sl, sizeof pty_slave - 1); pty_slave[sizeof pty_slave - 1] = 0;
+    {   /* the host side sees a raw 8-bit line: no echo, no line discipline */
+        int sfd = open(pty_slave, O_RDWR | O_NOCTTY);
+        if (sfd >= 0) {
+            if (tcgetattr(sfd, &t) == 0) {
+                t.c_iflag = 0; t.c_oflag = 0; t.c_lflag = 0; t.c_cflag &= ~(unsigned)(CSIZE | PARENB); t.c_cflag |= CS8 | CLOCAL | CREAD;
+                t.c_cc[VMIN] = 1; t.c_cc[VTIME] = 0;
+                tcsetattr(sfd, TCSANOW, &t);
+            }
+            close(sfd);
+        }
+    }
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    unlink(pty_link);
+    if (symlink(pty_slave, pty_link) != 0) {
+        close(fd); sprintf(s, "cannot make the link %.300s", pty_link);
+        sprintf(why, "%.*s", whylen - 1, s); return -1;
+    }
+    unlink(pty_ctl);
+    memset(&a, 0, sizeof a); a.sun_family = AF_UNIX; strcpy(a.sun_path, pty_ctl);
+    pty_lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (pty_lfd < 0 || bind(pty_lfd, (struct sockaddr *)&a, sizeof a) != 0 || listen(pty_lfd, 4) != 0) {
+        if (pty_lfd >= 0) close(pty_lfd);
+        pty_lfd = -1; close(fd); unlink(pty_link);
+        sprintf(s, "cannot listen on %.300s", pty_ctl);
+        sprintf(why, "%.*s", whylen - 1, s); return -1;
+    }
+    dat_fd = fd; pty_on = 1; plat_fds[FD_DAT] = dat_fd;
+    dat_size = (int)sf_num("serial.buffer");
+    if (dat_size < 1) dat_size = 1;
+    if (dat_size > SEND_MAX) dat_size = SEND_MAX;
+    dat_idle_s = sf_num("serial.idle_s") > 0.0 ? sf_num("serial.idle_s") : 2.0;
+    dat_mode_rts = !strcmp(mode, "rts"); dat_mode_fifo = !strcmp(mode, "fifo");
+    dat_n = 0; dat_txing = 0; dat_rts_in = 0; pty_cts = 1;
+    sprintf(s, "serial: ready link=%.200s tty=%.100s buf=%d mode=%.10s (serial.ack: not in the c89 build)", pty_link, pty_slave,
+            dat_size, mode);
+    logf1(s);
+    return 0;
 }
 
 static void ser_deliver(const char *p, int n)
@@ -666,6 +884,7 @@ static void ser_deliver(const char *p, int n)
     ctl_events_line(b);
 }
 
+static int udp_bcast(void);
 static void udp_deliver(const char *p, int n)
 {
     ser_deliver(p, n); dat_deliver(p, n);
@@ -702,46 +921,59 @@ static int udp_open(void)
         logf1("udp port: bad address (Settings > Broadcast)"); return -1;
     }
     udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (udp_bcast() && !strcmp(sv("udp.role", "send"), "receive")) {   /* UdpBridge receive: datagrams out only */
+        if (udp_fd < 0) { logf1("udp port: no socket"); return -1; }
+        udp_in = udp_out = 0;
+        sprintf(s, "udp port open: OFDM broadcast -> udp://%.40s:%d", dh, dp);
+        logf1(s);
+        return 0;
+    }
     if (udp_fd < 0 || bind(udp_fd, (struct sockaddr *)&a, sizeof a) != 0) {
         sprintf(s, "udp port: cannot bind %.40s:%d", lh, lp); logf1(s);
         if (udp_fd >= 0) close(udp_fd);
         udp_fd = -1; return -1;
     }
     udp_in = udp_out = 0;
-    sprintf(s, "udp port open: udp://%.40s:%d -> modem -> udp://%.40s:%d", lh, lp, dh, dp);
+    if (udp_bcast()) sprintf(s, "udp port open: udp://%.40s:%d -> OFDM broadcast", lh, lp);
+    else sprintf(s, "udp port open: udp://%.40s:%d -> modem -> udp://%.40s:%d", lh, lp, dh, dp);
     logf1(s);
     return 0;
 }
 
 /* ======================= engine actions ======================= */
-static void do_send(const char *m);
+static void do_sendn(const char *m, int n);
 
+static int udp_bcast_feed(void);
 static void udp_poll(void)   /* every waiting datagram is one message on the air */
 {
-    char d[RK_MAX_MSG + 1];
+    char d[SEND_MAX + 1];
     long n;
     if (udp_fd < 0) return;
+    if (udp_bcast()) { udp_bcast_feed(); return; }
     for (;;) {
         fd_set r; struct timeval tv;
         FD_ZERO(&r); FD_SET(udp_fd, &r); tv.tv_sec = 0; tv.tv_usec = 0;
         if (select(udp_fd + 1, &r, 0, 0, &tv) <= 0) return;
-        n = (long)recv(udp_fd, d, RK_MAX_MSG, 0);
+        n = (long)recv(udp_fd, d, SEND_MAX, 0);
         if (n <= 0) return;
         while (n > 0 && (d[n - 1] == '\n' || d[n - 1] == '\r')) n--;
         d[n] = 0;
         udp_in++;
-        if (n > 0) do_send(d);
+        if (n > 0) do_sendn(d, (int)n);
     }
 }
 
 static void id_poll(void);
-static int live_send(const char *m);             /* audio open: the frame goes to the TX device */
+static int live_sendn(const char *m, int n);     /* audio open: the frame goes to the TX device */
+#define live_send(m) live_sendn((m), (int)strlen(m))
+#define do_send(m) do_sendn((m), (int)strlen(m))
 
-static void do_send(const char *m)
+/* one message, n bytes, binary safe on the OFDM / complex links; CSS, RobustLink and the offline demo cap it */
+static void do_sendn(const char *m, int n)
 {
     char s[120];
     int rc;
-    if (live_send(m)) return;
+    if (live_sendn(m, n)) return;
     if (modsel == 0) {
         long n = rk_css_burst(&eng);
         sprintf(s, "CSS TX burst: %ld samples (the CSS modem runs on an open device: AUDIO OPEN loop: loop: for a self-test)", n);
@@ -784,7 +1016,6 @@ static void do_send(const char *m)
 #define LV_PI 3.14159265358979323846
 #define LV_NB 64
 typedef struct { double b0, b1, b2, a1, a2, z1, z2; } biq;
-static int live;                                 /* audio open */
 static ofl *rxs;                                 /* gate-free OFDM receiver (ofdm_live.c), ofdm.power_save off */
 static ofdm_rxs *grx;                            /* gated OFDM receiver (ofdm_rxs), ofdm.power_save on */
 static void *grx_mem;
@@ -820,6 +1051,8 @@ static long lv_css_pkts;
 /* TX beyond the device queue (a CSS packet runs for tens of seconds) */
 static float *txq;
 static long txq_n, txq_pos;
+static float *cq_i, *cq_q;                      /* the complex link's TX (iq_link.c): after the real queue */
+static long cq_n, cq_pos;
 
 static void biq_set(biq *q, int hp, double f, double fs)
 {
@@ -861,7 +1094,7 @@ static void css_cfg_get(csl_cfg *c)
     c->chunk = (int)sf_num("css.chunk_size"); c->crc = (int)sf_num("css.crc_bytes") == 4 ? 4 : 2;
     c->diff = sf_bool("css.diff_encode"); c->rs_t = (int)sf_num("css.rs_t");
     c->conv = !strcmp(sv("css.conv_code", "none"), "k7r12"); c->ilv = (int)sf_num("css.interleave_rows");
-    c->short_frames = sf_bool("css.short_frames"); c->hear_own = sf_bool("css.hear_own");
+    c->short_frames = sf_bool("css.short_frames"); c->hear_own = sf_bool("css.hear_own"); c->last_flag = sf_bool("css.last_flag");
     c->hang_s = sf_num("css.hang_s");
     if (c->f_max > 0.45 * c->fs) c->f_max = 0.45 * c->fs;
 }
@@ -1178,6 +1411,14 @@ static void css_on_pkt(void *u, const csl_packet *p)
         sprintf(s, "css rx: %s from node %d for node %d (not us)", csl_type_name(p->type), p->src, p->dst); logf1(s);
         return;
     }
+    if (pm) {                                    /* css_promote_ofdm: control packets and framed DATA, delivered by promote.c */
+        lv_rx_frames++; lv_css_pkts++;
+        sprintf(s, "css rx src=%d dst=%d %s seq=%d %d B, MF snr %.1f dB%s", p->src, p->dst, csl_type_name(p->type), p->seq, p->len,
+                p->snr_db, p->errored ? " (errored: dropped)" : "");
+        logf1(s);
+        if (!p->errored) pmc_css_rx(pm, p->src, p->dst, p->type, p->seq, p->data, p->len, mono_s());
+        return;
+    }
     lv_rx_frames++; lv_css_pkts++; eng.rx_msgs++;
     n = p->len > RK_MAX_MSG ? RK_MAX_MSG : p->len;
     memcpy(lasttext, p->data, (size_t)n); lasttext[n] = 0;
@@ -1186,6 +1427,15 @@ static void css_on_pkt(void *u, const csl_packet *p)
             p->src, p->dst, csl_type_name(p->type), p->seq, p->len, p->frames, p->snr_db, p->decoder ? " (short frame)" : "",
             p->errored ? " -- a chunk failed and was not recovered, the packet may be short" : "");
     logf1(s); event('R', p->len ? lasttext : csl_type_name(p->type)); strcpy(status, "link up");
+    strcpy(last_phy, "css");
+    if (bcast) {                                 /* t_last: the wall clock at its last frame, from the RX index */
+        double t_last = (double)time(0), lag = crx ? (double)(csl_rx_abs(crx) - p->abs_end) / eng.fs : 0.0;
+        struct timespec ts;
+        if (clock_gettime(CLOCK_REALTIME, &ts) == 0) t_last = (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+        cbc_rx(bcast, p->src, p->dst, p->type, p->seq, p->data, p->len, p->frames, !p->errored, p->snr_db,
+               t_last - (lag > 0.0 ? lag : 0.0));
+        return;
+    }
     if (p->type == 1 && n > 0) udp_deliver((const char *)p->data, n);
 }
 
@@ -1196,12 +1446,21 @@ static void tx_topup(void)
         k = txq_n - txq_pos > 8192 ? 8192 : txq_n - txq_pos;
         k = aio_tx_push(txq + txq_pos, 0, k);
         if (k <= 0) break;
+        dgc_tx(txq + txq_pos, k, aio_rx_total());
         txq_pos += k;
     }
     if (txq && txq_pos >= txq_n) { free(txq); txq = 0; txq_n = txq_pos = 0; }
+    while (!txq && cq_i && cq_pos < cq_n && aio_tx_pending() < 4L * eng.fs) {
+        k = cq_n - cq_pos > 8192 ? 8192 : cq_n - cq_pos;
+        k = aio_tx_push(cq_i + cq_pos, cq_q + cq_pos, k);
+        if (k <= 0) break;
+        dgc_tx(cq_i + cq_pos, k, aio_rx_total());              /* I only: the WAV is mono */
+        cq_pos += k;
+    }
+    if (cq_i && cq_pos >= cq_n) { free(cq_i); free(cq_q); cq_i = cq_q = 0; cq_n = cq_pos = 0; }
 }
 
-static int tx_busy(void) { return (txq && txq_pos < txq_n) || aio_tx_pending() > 0 || aio_tx_total() < tx_end_mark; }
+static int tx_busy(void) { return (txq && txq_pos < txq_n) || (cq_i && cq_pos < cq_n) || aio_tx_pending() > 0 || aio_tx_total() < tx_end_mark; }
 
 /* full duplex: x[n] (levelled) straight after whatever is queued, no gap (session.play into a running pipe); returns the
    raw RX index at which it is handed to the device (AudioPipe's onset index: the canceller's reference timebase) */
@@ -1217,7 +1476,7 @@ static long tx_append(const float *x, long n)
     tx_topup();
     return start;
 }
-static long tx_queued(void) { return aio_tx_pending() + (txq ? txq_n - txq_pos : 0); }   /* AudioPipe.tx_pending */
+static long tx_queued(void) { return aio_tx_pending() + (txq ? txq_n - txq_pos : 0) + (cq_i ? cq_n - cq_pos : 0); }   /* AudioPipe.tx_pending */
 
 /* queue x[n] (already levelled; taken over) after the inter-frame gap; returns the raw RX index it enters the line */
 static long tx_queue(float *x, long n)
@@ -1226,7 +1485,7 @@ static long tx_queue(float *x, long n)
     long queued_end = aio_tx_total() + aio_tx_pending(), gap, k, start;
     /* inter-frame gap: the receiver closes a burst after 0.3 s of quiet and decodes one frame per burst */
     gap = tx_end_mark - aio_tx_latency() + (long)(0.45 * eng.fs) - queued_end;
-    while (gap > 0) { k = gap > 4096 ? 4096 : gap; aio_tx_push(z, 0, k); gap -= k; }
+    while (gap > 0) { k = gap > 4096 ? 4096 : gap; k = aio_tx_push(z, 0, k); if (k <= 0) break; dgc_tx(z, k, aio_rx_total()); gap -= k; }
     start = aio_rx_total() + aio_tx_pending() + aio_tx_latency();
     tx_end_mark = aio_tx_total() + aio_tx_pending() + n + aio_tx_latency();
     free(txq); txq = x; txq_n = n; txq_pos = 0;
@@ -1238,16 +1497,19 @@ static long tx_queue(float *x, long n)
    before any data, on every link type, as the Qt link does.  It hears the clock-corrected receive stream with our own TX window
    muted (Qt's _collect), plays through the TX queue, and the OFDM data receiver is not fed until the link is up.  Up: the
    negotiated tables are logged and kept (INFO ofdm.link.*).  Once up the same object runs the Qt data plane on those tables
-   (general.link_type half: windows + ACK/retries; oneway: general.sender's frames, the other end listens): SEND goes to hsl_send,
+   (general.link_type half: windows + ACK/retries; oneway / stream: general.sender's frames or streams, the other end listens;
+   arq: stop-and-wait bursts + ACKs; full: the continuous carrier): SEND goes to hsl_send,
    frames for us reach udp_deliver, and the old fixed-table receivers (ofl / ofdm_rxs) are not fed while it exists. ---- */
 static hsl *hsk;
 static int hsk_last = -1;
+static msh *msk;                                 /* general.topology mesh with ofdm_only: the mesh node (mesh.c) owns the link */
 static dx_ec *hs_ec;                             /* duplex ec: the echo canceller on the raw capture (Qt's _collect) */
 static int hs_full;                              /* general.link_type full: our own TX is not muted once the far end can talk over it */
 static int hs_disable;                           /* --selftest-live only: a one-node loopback cannot handshake with itself */
 
 static long id_wrap(float **buf, long *nt, int inl);
 static long id_before(float **buf, long *nt);
+static void hs_ident(void *u, const char *call);
 static int hs_play(void *u, const float *x, long n, int ident)      /* session.play(audio, ident) */
 {
     long start;
@@ -1303,18 +1565,154 @@ static void hs_deliver(void *u, const unsigned char *d, int n, int seq, double e
     lastevm = evm / 100.0; last_lock = 1; eng.rx_ok = 1; eng.rx_len = m; eng.info.evm = evm / 100.0;
     sprintf(s, "RX ok: %d B  seq %d  EVM %.1f%%  (Qt frame, negotiated table)", n, seq, evm);
     logf1(s); event('R', lasttext); strcpy(status, "link up");
+    if (headless) {                              /* ModemFeed.on_data: the window prints each piece it hears */
+        int k;
+        fputs("mesh rx: '", stdout);
+        for (k = 0; k < n; k++) {
+            int c = d[k];
+            if (c == '\\' || c == '\'') printf("\\%c", c);
+            else if (c >= 32 && c < 127) putchar(c);
+            else printf("\\x%02x", c);
+        }
+        printf("' %dB\n", n); fflush(stdout);
+    }
+    strcpy(last_phy, "ofdm");
+    if (pm) { pmc_link_rx(pm, d, n); return; }  /* it delivers (pm_deliver) */
     udp_deliver((const char *)d, n);
 }
+/* HubMac.on_data(origin, page): the window prints the page; the host gets it as SerialBridge._mesh_rx does, with
+   '@<origin>:' in front under serial.page_addr ascii */
+static void hub_page(void *u, int origin, const unsigned char *d, int n)
+{
+    char s[160], *b;
+    int m = n > RK_MAX_MSG ? RK_MAX_MSG : n, k;
+    (void)u;
+    lv_rx_frames++; eng.rx_msgs++;
+    memcpy(lasttext, d, (size_t)m); lasttext[m] = 0;
+    last_lock = 1; eng.rx_ok = 1; eng.rx_len = m;
+    sprintf(s, "RX ok: %d B page from node %d (hub)", n, origin);
+    logf1(s); event('R', lasttext); strcpy(status, "page received");
+    if (headless) {
+        fputs("mesh rx: '", stdout);
+        for (k = 0; k < n; k++) {
+            int c = d[k];
+            if (c == '\\' || c == '\'') printf("\\%c", c);
+            else if (c >= 32 && c < 127) putchar(c);
+            else printf("\\x%02x", c);
+        }
+        printf("' %dB\n", n); fflush(stdout);
+    }
+    strcpy(last_phy, "ofdm");
+    if (strcmp(sv("serial.page_addr", "off"), "ascii")) { udp_deliver((const char *)d, n); return; }
+    b = (char *)malloc((size_t)n + 4);
+    if (!b) return;
+    sprintf(b, "@%X:", origin & 0xF);
+    memcpy(b + 3, d, (size_t)n);
+    udp_deliver(b, n + 3);
+    free(b);
+}
+
 static int hs_sending;                           /* a SEND the link has not finished (SENDWAIT waits for it) */
 static void hs_sent(void *u, int ok)
 {
     (void)u;
     hs_sending = 0;
+    hs_last_ok = ok;
+    if (pm) pmc_link_sent(pm, ok);
     if (ok) { eng.tx_msgs++; logf1("OFDM send done"); }
     else { eng.retries++; logf1("OFDM send failed: no ACK after the window retries"); event('X', "send failed"); }
 }
 
-static void hs_stop(void) { hsl_free(hsk); hsk = 0; hsk_last = -1; dx_ec_free(hs_ec); hs_ec = 0; hs_full = 0; }
+/* ---- the complex-baseband OFDM link (iq_link.c, the Qt app's IqLink under iq_phy.IqPeerLink): an I/Q device on both sides
+   (iq: socket or a stereo card /iq) with general.modem ofdm_only, or the complex modulation picked.  The Qt app picks this PHY
+   from the interface alone; its IqConfig is iq_device_cfg(output.sample_rate): 48 kHz here, the band 8 % inside +-24 kHz.
+   Raw I/Q in, no band filters or clock correction; TX through the complex queue.  Role and ofdm.hs_timeout_s as the real link. ---- */
+static iql *iqk;
+static int iqk_last = -1, iq_sending;
+static int iq_mode(void) { return live && (modsel == 1 || modsel == 2) && aio_rx_iq() && aio_tx_iq(); }
+static int iq_play(void *u, const float *i, const float *q, long n)    /* Session.play_raw: after whatever is queued */
+{
+    long left = cq_i ? cq_n - cq_pos : 0;
+    float *a, *b;
+    (void)u;
+    if (!live || rng_busy()) return -1;
+    a = (float *)malloc(sizeof(float) * (size_t)(left + n)); b = (float *)malloc(sizeof(float) * (size_t)(left + n));
+    if (!a || !b) { free(a); free(b); return -1; }
+    if (left) { memcpy(a, cq_i + cq_pos, sizeof(float) * (size_t)left); memcpy(b, cq_q + cq_pos, sizeof(float) * (size_t)left); }
+    memcpy(a + left, i, sizeof(float) * (size_t)n); memcpy(b + left, q, sizeof(float) * (size_t)n);
+    free(cq_i); free(cq_q); cq_i = a; cq_q = b; cq_n = left + n; cq_pos = 0;
+    tx_end_mark = aio_tx_total() + aio_tx_pending() + cq_n + aio_tx_latency();
+    tx_topup();
+    lv_tx_frames++;
+    return 0;
+}
+static long iq_pending(void *u) { (void)u; return tx_queued(); }
+static void iq_log(void *u, const char *m) { (void)u; logf1(m); }
+static void iq_deliver(void *u, const unsigned char *d, long n)       /* IqPeerLink.on_data */
+{
+    char s[160];
+    long m = n > RK_MAX_MSG ? RK_MAX_MSG : n;
+    (void)u;
+    lv_rx_frames++; eng.rx_msgs++;
+    memcpy(lasttext, d, (size_t)m); lasttext[m] = 0;
+    last_lock = 1; eng.rx_ok = 1; eng.rx_len = (int)m;
+    sprintf(s, "RX ok (complex): %ld B", n);
+    logf1(s); event('R', lasttext); strcpy(status, "link up");
+    udp_deliver((const char *)d, (int)n);
+}
+static void iq_sent(void *u, int ok, const char *why)
+{
+    char s[240];
+    (void)u;
+    iq_sending = 0;
+    if (ok) { eng.tx_msgs++; logf1("complex send done"); }
+    else { eng.retries++; sprintf(s, "complex send failed: %.200s", why); logf1(s); event('X', "send failed"); }
+}
+static void iq_stop(void) { iql_free(iqk); iqk = 0; iqk_last = -1; iq_sending = 0; free(cq_i); free(cq_q); cq_i = cq_q = 0; cq_n = cq_pos = 0; }
+static void iq_begin(void)
+{
+    iql_cfg c;
+    iql_io io;
+    char err[200], s[300];
+    const char *role = sv("general.role", "auto");
+    int me = (int)sf_num("general.node_id"), peer = (int)sf_num("general.peer_id");
+    iq_stop();
+    iql_cfg_default(&c, aio_rate(), me, peer);
+    c.initiator = !strcmp(role, "initiator") ? 1 : !strcmp(role, "responder") ? 0 : me < peer;
+    c.hs_timeout_s = sf_num("ofdm.hs_timeout_s");
+    io.u = 0; io.play = iq_play; io.tx_pending = iq_pending; io.log = iq_log; io.deliver = iq_deliver; io.sent = iq_sent;
+    iqk = iql_new(&c, &io, err, (int)sizeof err);
+    if (!iqk) { sprintf(s, "complex link not started: %.200s", err); logf1(s); strcpy(status, "complex link failed"); return; }
+    sprintf(s, "complex link: node %d -> %d, %s, %d sps, band %+.0f..%+.0f Hz, n_fft %d, fec 2/3", me, peer,
+            c.initiator ? "initiator" : "responder", c.fs, c.band_lo, c.band_hi, c.n_fft);
+    logf1(s);
+    iql_start(iqk, mono_s());
+    iqk_last = IQL_NEG;
+    strcpy(status, "complex: negotiating");
+    event('H', "complex link negotiating");
+}
+static void iq_service(void)
+{
+    int st;
+    if (!iqk) return;
+    st = iql_poll(iqk, mono_s());
+    if (st != iqk_last) {
+        iql_status q;
+        char s[200];
+        iql_get(iqk, &q);
+        if (st == IQL_UP) { strcpy(status, "link up"); event('H', "complex link up");
+            sprintf(s, "complex link up: TX %d / RX %d bits per symbol", q.tx_bits, q.rx_bits); logf1(s); }
+        else if (st == IQL_FAILED) { strcpy(status, "complex: negotiate failed"); event('X', "complex negotiate failed"); }
+        else if (st == IQL_NEG) strcpy(status, "complex: negotiating");
+        iqk_last = st;
+    }
+}
+
+static void hs_stop(void) { hub_free(hbk); hbk = 0; msh_free(msk); msk = 0; hsl_free(hsk); hsk = 0; hsk_last = -1; dx_ec_free(hs_ec); hs_ec = 0; hs_full = 0; iq_stop(); }
+
+static bats_saved *bc_saved;                     /* ofdm_broadcast: the udp.bat_file tables the link comes up on */
+static int bc_have_saved;
+static int udp_bcast(void) { return !strcmp(sv("general.modem", "css"), "ofdm_broadcast"); }
 
 static void hs_begin(void)
 {
@@ -1323,7 +1721,9 @@ static void hs_begin(void)
     char err[200], s[260];
     const char *role = sv("general.role", "auto");
     hs_stop();
-    if (!live || !power || modsel != 1 || hs_disable) return;
+    if (live && power && !hs_disable && iq_mode()) { iq_begin(); return; }
+    if (live && power && modsel == 2) { logf1("complex (I/Q) PHY: needs an I/Q device on both sides (iq:HOST:PORT, or a stereo card with /iq)"); return; }
+    if (!live || !power || (modsel != 1 && pm_force < 0) || hs_disable) return;
     hsl_defaults(&c);
     c.probe.fs = eng.fs; c.probe.n_fft = (int)sf_num("ofdm.n_fft"); c.probe.cp_ratio = sf_num("ofdm.cp_ratio");
     c.probe.f_lo = sf_num("ofdm.freq_lo"); c.probe.f_hi = sf_num("ofdm.freq_hi");
@@ -1339,11 +1739,26 @@ static void hs_begin(void)
     c.carrier_margin_db = sf_num("ofdm.carrier_margin_db");
     c.ignore_busy = sf_bool("general.ignore_busy");
     c.keyup_tone = sf_bool("general.keyup_tone"); c.keyup_lead_s = sf_num("general.keyup_lead_s");
+    {   /* MainWindow._apply_sense: carrier sense by our symbols (cca.c) unless general.carrier_sense level; our steady
+           pitches are the key-up tone and, with a CW station ID, its tone */
+        double tones[2];
+        int nt = 0;
+        const char *idm = sv("ham.id_mode", "cw");
+        c.cs_symbol = strcmp(sv("general.carrier_sense", "symbol"), "level") != 0;
+        c.sense_signal = !strcmp(sv("general.carrier_detect", "level"), "signal");
+        if (c.keyup_tone) tones[nt++] = 1000.0;      /* ident.KEYUP_TONE_HZ */
+        if (sf_bool("ham.enabled") && !strcmp(sv("ham.ident_mode", "ham"), "ham") && (!strcmp(idm, "cw") || !strcmp(idm, "both")))
+            tones[nt++] = sf_num("ham.cw_tone_hz");
+        cca_spec_make(&c.sense, eng.fs, c.probe.n_fft, c.probe.cp_ratio, c.probe.f_lo, c.probe.f_hi, 1024, 0, 0, 0,
+                      tones, nt, sf_num("general.sense_ofdm_thr"), sf_num("general.sense_chirp_thr"));
+        if (c.sense_signal) { char d[200], o[260]; cca_spec_describe(&c.sense, d); sprintf(o, "carrier detect: signal (%.200s)", d); logf1(o); }
+    }
     if (strcmp(sv("ofdm.snr_estimator", "mean"), "mean")) logf1("hs: ofdm.snr_estimator percentile is not in the c89 build: probes graded with mean");
     {   /* the data plane (OfdmConfig link fields) */
         const char *lt = sv("general.link_type", "half"), *sd = sv("general.sender", "initiator");
         c.mode = !strcmp(lt, "half") ? HSL_MODE_HALF : !strcmp(lt, "oneway") ? HSL_MODE_ONEWAY
-               : !strcmp(lt, "full") ? HSL_MODE_FULL : HSL_MODE_OTHER;
+               : !strcmp(lt, "full") ? HSL_MODE_FULL : !strcmp(lt, "stream") ? HSL_MODE_STREAM
+               : !strcmp(lt, "arq") ? HSL_MODE_ARQ : HSL_MODE_OTHER;
         c.sender = !strcmp(sd, "responder") ? 1 : !strcmp(sd, "both") ? 2 : 0;
         c.node_id = (int)sf_num("general.node_id"); c.peer_id = (int)sf_num("general.peer_id");
         c.chunk_bytes = (int)sf_num("ofdm.chunk_bytes"); c.retries = (int)sf_num("ofdm.retries");
@@ -1357,6 +1772,11 @@ static void hs_begin(void)
         c.duplex_split = !strcmp(sv("ofdm.duplex_split", "bits"), "hz");
         c.duplex_guard_hz = sf_num("ofdm.duplex_guard_hz");
         c.ack_wait_s = sf_num("ofdm.ack_wait_s"); c.stream_poll_s = sf_num("ofdm.stream_poll_s");
+        c.tx_window_chunks = (int)sf_num("ofdm.tx_window_chunks");   /* arq: RSV1 / STA1 windows, 0 = stop-and-wait */
+        /* carrier schedule (mel.c): arq DATA frames and window slots play a score */
+        sprintf(c.schedule_tx, "%.255s", sv("ofdm.schedule_tx", "")); sprintf(c.schedule_rx, "%.255s", sv("ofdm.schedule_rx", ""));
+        c.schedule_step_carriers = (int)sf_num("ofdm.schedule_step_carriers");
+        c.schedule_boost_db = sf_num("ofdm.schedule_boost_db");
         c.reprobe_s = sf_num("ofdm.reprobe_s"); c.reprobe_off_s = sf_num("ofdm.reprobe_off_s");
         c.reprobe_bits = (int)sf_num("ofdm.reprobe_bits");
         {   /* OfdmConfig.responder_share: ratio "a/b" (or a:b) overrides dl_frac and is strict */
@@ -1371,26 +1791,134 @@ static void hs_begin(void)
                 } else c.share_strict = -1;
             }
         }
-        if (c.mode == HSL_MODE_OTHER) { sprintf(s, "hs: general.link_type %.20s has no data plane in the c89 build (half, oneway and full do): handshake only", lt); logf1(s); }
+        if (pm_force >= 0) {                              /* MeshNode._new_audio_link: arq, both ends send, ack_wait >= 15 s */
+            c.initiator = pm_force; c.mode = HSL_MODE_ARQ; c.sender = 2;
+            if (c.ack_wait_s < 15.0) c.ack_wait_s = 15.0;
+        } else if (c.mode == HSL_MODE_OTHER) { sprintf(s, "hs: general.link_type %.20s has no data plane in the c89 build (half, oneway, stream, full and arq do): handshake only", lt); logf1(s); }
     }
-    {   /* general.modem picks the PHY, general.topology mesh or not: ofdm_only is this point-to-point link (the Qt app's
-           p2p link, engine/p2p_link.py); the c89 build has no mesh or hub, so it says so rather than run p2p silently */
+    {   /* general.modem picks the PHY, general.topology the MAC: ofdm_only p2p is this point-to-point link (the Qt app's
+           p2p link, engine/p2p_link.py), mesh the mesh node (mesh.c), hub / hub_relay the hub MAC (hub.c) */
         const char *tp = sv("general.topology", "p2p");
-        if (strcmp(tp, "p2p")) { sprintf(s, "hs: general.topology %.20s has no mesh / hub in the c89 build: point-to-point link to node %d", tp, (int)sf_num("general.peer_id")); logf1(s); }
+        if (strcmp(tp, "p2p") && strcmp(tp, "mesh") && strcmp(tp, "hub") && strcmp(tp, "hub_relay") && pm_force < 0) {
+            sprintf(s, "hs: general.topology %.20s is not p2p, mesh, hub or hub_relay: point-to-point link to node %d", tp,
+                    (int)sf_num("general.peer_id")); logf1(s);
+        }
+    }
+    if (pm_force < 0 && !strcmp(sv("general.modem", "css"), "ofdm_broadcast")) {
+        /* udpbridge.link_config: the broadcast carrier of the UDP data port; the engine config from the saved BAT when
+           udp.bat_file names one (its node / peer ids and backend excepted), then mode bcast, udp.chunk_bytes, sender
+           initiator; the sender is the initiator addressed to every station, a receiver the responder of udp.sender_id */
+        const char *bf = sv("udp.bat_file", "");
+        int send = strcmp(sv("udp.role", "send"), "receive") != 0;
+        if (bf[0]) {
+            FILE *f = fopen(bf, "r");
+            char *txt = (char *)malloc(65536), why[160];
+            size_t got = 0;
+            if (!bc_saved) bc_saved = (bats_saved *)malloc(sizeof *bc_saved);
+            if (f && txt) { got = fread(txt, 1, 65535, f); txt[got] = 0; }
+            if (f) fclose(f);
+            bc_have_saved = 0;
+            if (!f) { sprintf(s, "udp: cannot read udp.bat_file %.200s: the link handshakes instead", bf); logf1(s); }
+            else if (!txt || !bc_saved || bats_load_saved(txt, bc_saved, why, (int)sizeof why) != 0) {
+                sprintf(s, "udp: udp.bat_file is not a saved BAT (%.100s): the link handshakes instead", txt && bc_saved ? why : "out of memory"); logf1(s);
+            } else {
+                const double *v;
+                bc_have_saved = 1;
+                if ((v = bats_saved_num(bc_saved, "n_fft")) != 0) c.probe.n_fft = (int)*v;
+                if ((v = bats_saved_num(bc_saved, "cp_ratio")) != 0) c.probe.cp_ratio = *v;
+                if ((v = bats_saved_num(bc_saved, "freq_lo")) != 0) c.probe.f_lo = *v;
+                if ((v = bats_saved_num(bc_saved, "freq_hi")) != 0) c.probe.f_hi = *v;
+                if ((v = bats_saved_num(bc_saved, "pilot_spacing")) != 0) c.probe.pilot_spacing = (int)*v;
+                if ((v = bats_saved_num(bc_saved, "max_bits_per_bin")) != 0) c.probe.max_bits = (int)*v;
+                if ((v = bats_saved_num(bc_saved, "amplitude")) != 0) c.amplitude = *v;
+            }
+            free(txt);
+        } else bc_have_saved = 0;
+        c.mode = HSL_MODE_BCAST; c.sender = 0;
+        c.chunk_bytes = (int)sf_num("udp.chunk_bytes");
+        if (c.chunk_bytes > 256) {
+            sprintf(s, "udp: udp.chunk_bytes %d is over the c89 chunk limit: 256 used (sender and receivers must agree)", c.chunk_bytes);
+            logf1(s); c.chunk_bytes = 256;
+        }
+        if (send) { c.initiator = 1; c.peer_id = 15; }
+        else { c.initiator = 0; c.peer_id = (int)sf_num("udp.sender_id"); }
+        sprintf(s, "udp: OFDM broadcast %s, %d B chunks, %s", send ? "sender" : "listener", c.chunk_bytes,
+                bc_have_saved ? "up from the saved BAT (no handshake)" : "no saved BAT: handshake first");
+        logf1(s);
     }
     hs_sending = 0;
     io.play = hs_play; io.tx_busy = hs_busy; io.log = hs_log; io.deliver = hs_deliver; io.sent = hs_sent; io.u = 0;
+    io.ident = hs_ident;
     io.stream = hs_stream; io.tx_pending = hs_pending;
     hs_full = c.mode == HSL_MODE_FULL;
     if (hs_full && c.duplex == 1) {                      /* OfdmLink.start: EchoCanceller(fs, taps=max(1, ec_taps)) */
         hs_ec = dx_ec_new(eng.fs, c.ec_taps > 0 ? c.ec_taps : 1);
         if (!hs_ec) logf1("hs: echo canceller: out of memory (duplex ec runs without it)");
     }
+    {   /* MeshNode with topology hub / hub_relay: HubMac (hub_mac.py) in place of the announce round, ofdm_only half duplex */
+        const char *tp = sv("general.topology", "p2p");
+        if (!strcmp(tp, "hub") || !strcmp(tp, "hub_relay")) {
+            if (pm_force >= 0 || c.mode == HSL_MODE_BCAST || hs_full) {
+                sprintf(s, "hub: topology %.20s needs general.modem ofdm_only, OFDM half duplex (not mode full / broadcast): not started", tp);
+                logf1(s); strcpy(status, "hub failed");
+                return;
+            } else {
+                hub_cfg hc;
+                hub_io hio;
+                hub_defaults(&hc);
+                hc.link = c;
+                hc.node_id = (int)sf_num("general.node_id"); hc.hub_id = (int)sf_num("general.hub_id");
+                hc.n_nodes = (int)sf_num("general.hub_nodes"); hc.relay = !strcmp(tp, "hub_relay");
+                hc.turn_s = sf_num("general.hub_turn_s"); hc.cycle_s = sf_num("general.hub_cycle_s");
+                hc.page_timeout_s = sf_num("general.hub_page_timeout_s");
+                hc.seed = (unsigned long)time(0) ^ (unsigned long)hc.node_id;
+                hio.link = io; hio.link.deliver = 0; hio.page = hub_page;
+                hbk = hub_new(&hc, &hio, err, (int)sizeof err);
+                if (!hbk) { sprintf(s, "hub: not started: %.200s", err); logf1(s); strcpy(status, "hub failed"); return; }
+                hsk_last = -1; hub_dst_next = -1;
+                hub_start(hbk, mono_s());
+                strcpy(status, hc.node_id == hc.hub_id ? "hub: running the channel" : "hub: listening for the hub");
+                event('H', "hub MAC started");
+                return;
+            }
+        }
+    }
+    if (pm_force < 0 && !strcmp(sv("general.topology", "p2p"), "mesh") && c.mode != HSL_MODE_BCAST && !hs_full) {
+        /* MainWindow._make_mesh: MeshConfig from the general page; the mesh node trains its own arq link */
+        msh_cfg mc;
+        msh_defaults(&mc);
+        mc.link = c;
+        mc.node_id = (int)sf_num("general.node_id"); mc.mesh_dst = (int)sf_num("general.mesh_dst");
+        mc.rx_host = (int)sf_num("serial.rx_host");
+        mc.role = !strcmp(role, "initiator") ? 1 : !strcmp(role, "responder") ? 0 : -1;
+        mc.beacon = sf_bool("general.beacon");
+        mc.auto_link = sf_bool("general.auto_link") && !strcmp(sv("general.blockout_role", "off"), "off");
+        mc.beacon_min_s = sf_num("general.beacon_min_s"); mc.beacon_max_s = sf_num("general.beacon_max_s");
+        mc.first_beacon_s = sf_num("general.first_beacon_s");
+        mc.seed = (unsigned long)time(0) ^ (unsigned long)mc.node_id;
+        msk = msh_new(&mc, &io, err, (int)sizeof err);
+        if (!msk) { sprintf(s, "mesh: node not started: %.200s", err); logf1(s); strcpy(status, "mesh failed"); return; }
+        hsk_last = -1;
+        msh_start(msk, mono_s());
+        strcpy(status, "mesh: listening");
+        event('H', "mesh node started");
+        return;
+    }
     hsk = hsl_new(&c, &io, err, (int)sizeof err);
     if (hsk && hs_ec) hsl_set_ec(hsk, hs_ec);
     if (!hsk) { sprintf(s, "hs: handshake not started: %.200s", err); logf1(s); strcpy(status, "handshake failed"); return; }
-    hsl_start(hsk, mono_s());
     hsk_last = HSL_RUNNING;
+    if (c.mode == HSL_MODE_BCAST && bc_have_saved) {     /* udpbridge: link.preset = (tx, rx) if send else (rx, tx) */
+        int send = c.initiator;
+        if (hsl_preset(hsk, send ? bc_saved->tx : bc_saved->rx, send ? bc_saved->txl : bc_saved->rxl,
+                       send ? bc_saved->rx : bc_saved->tx, send ? bc_saved->rxl : bc_saved->txl, mono_s()) != 0) {
+            strcpy(status, "link failed");
+            return;
+        }
+        strcpy(status, "link up");
+        return;
+    }
+    hsl_start(hsk, mono_s());
     strcpy(status, "handshake");
     event('H', "handshake started");
 }
@@ -1402,7 +1930,8 @@ static void hs_feed(const float *cf, long n2)
     static float m[4200];
     static unsigned char mu[4200];
     long k;
-    if (!hsk || hsk_last == HSL_FAILED || n2 > 4200) return;
+    if ((!hsk || hsk_last == HSL_FAILED) && !msk && !hbk) return;
+    if (n2 > 4200) return;
     for (k = 0; k < n2; k++) {
         long at = lv_cfed + k;
         /* Qt _collect: our own TX is muted, except in full duplex once the far end can talk over it (fdd: the own-band
@@ -1414,7 +1943,9 @@ static void hs_feed(const float *cf, long n2)
     for (k = 0; k < n2; ) {                      /* runs of the same muted state */
         long e = k;
         while (e < n2 && mu[e] == mu[k]) e++;
-        hsl_feed(hsk, m + k, e - k, mu[k]);
+        if (hbk) hub_feed(hbk, m + k, e - k, mu[k]);
+        else if (msk) msh_feed(msk, m + k, e - k, mu[k]);
+        else hsl_feed(hsk, m + k, e - k, mu[k]);
         k = e;
     }
 }
@@ -1422,6 +1953,35 @@ static void hs_feed(const float *cf, long n2)
 static void hs_service(void)
 {
     int st;
+    if (hbk) {                                   /* the hub MAC: registration / training drive the status line */
+        hub_status hs;
+        int lk;
+        hub_poll(hbk, mono_s());
+        hub_get(hbk, &hs);
+        lk = hs.is_hub ? (hs.n_clients ? HSL_UP : HSL_RUNNING) : hs.link_state;
+        if (lk != hsk_last) {
+            char s[160];
+            if (hs.is_hub) sprintf(status, hs.n_clients ? "hub: %d client(s)" : "hub: running the channel", hs.n_clients);
+            else if (lk == HSL_UP) { strcpy(status, "link up"); sprintf(s, "hub: link to the hub up (arq)"); event('H', s); }
+            else if (lk == HSL_RUNNING) strcpy(status, "hub: training");
+            else strcpy(status, hs.registered ? "hub: registered" : "hub: listening for the hub");
+            hsk_last = lk;
+        }
+        return;
+    }
+    if (msk) {                                   /* the mesh node: its link's state drives the status line */
+        msh_status ms;
+        msh_poll(msk, mono_s());
+        msh_get(msk, mono_s(), &ms);
+        if (ms.link_state != hsk_last) {
+            char s[160];
+            if (ms.link_state == HSL_UP) { sprintf(s, "mesh: link to %d up (arq)", ms.peer); strcpy(status, "link up"); event('H', s); logf1(s); }
+            else if (ms.link_state == HSL_RUNNING) sprintf(status, "mesh: handshake with %d", ms.peer);
+            else strcpy(status, "mesh: listening");
+            hsk_last = ms.link_state;
+        }
+        return;
+    }
     if (!hsk) return;
     st = hsl_poll(hsk, mono_s());
     if (st != hsk_last) {
@@ -1429,9 +1989,34 @@ static void hs_service(void)
         char s[160];
         hsl_get(hsk, &q);
         if (st == HSL_UP) { strcpy(status, "link up"); event('H', "link up (BAT exchanged)");
-            sprintf(s, "hs: link up: data on the negotiated tables (%s, capacity %d B)", sv("general.link_type", "half"), q.capacity); logf1(s); }
+            sprintf(s, "hs: link up: data on the negotiated tables (%s, capacity %d B)", pm ? "arq" : sv("general.link_type", "half"), q.capacity); logf1(s); }
         else if (st == HSL_FAILED) { sprintf(s, "link failed (%.60s): RESTART to retry", q.fail_reason); strcpy(status, "link failed"); event('X', s); logf1(s); }
         hsk_last = st;
+    }
+}
+
+/* UdpBridge._send_loop: every datagram, as it is, onto the broadcast carrier (link.feed); none is read before the link
+   is up, as the Qt bridge starts reading once wait_up returns.  A receiver reads nothing. */
+static int udp_bcast_feed(void)
+{
+    char d[65536], why[120];
+    long n;
+    int k = 0;
+    if (udp_fd < 0 || !hsk || hsk_last != HSL_UP || !strcmp(sv("udp.role", "send"), "receive")) return 0;
+    for (;;) {
+        fd_set r; struct timeval tv;
+        FD_ZERO(&r); FD_SET(udp_fd, &r); tv.tv_sec = 0; tv.tv_usec = 0;
+        if (select(udp_fd + 1, &r, 0, 0, &tv) <= 0) return k;
+        n = (long)recv(udp_fd, d, sizeof d, 0);
+        if (n <= 0) return k;
+        udp_in++; k++;
+        while (n > 0) {                                  /* hsl_send takes HSL_MAX_SEND at a time */
+            int m = n > HSL_MAX_SEND ? HSL_MAX_SEND : (int)n;
+            if (hsl_send(hsk, (const unsigned char *)d, m, why, (int)sizeof why) != 0) {
+                char s[200]; sprintf(s, "udp: %.150s", why); logf1(s); break;
+            }
+            memmove(d, d + m, (size_t)(n - m)); n -= m;
+        }
     }
 }
 
@@ -1444,27 +2029,49 @@ static float *hb, hb_pre[2400 * 2];
 static long hb_len, hb_cap;
 static double id_heard_t[4];
 static char id_heard_txt[4][48], id_heard_last[64];
+static int id_ofdm_heard(const float *x, long n, char *text);
+
+/* Identifier.note_heard: log another station's ID once.  The same text again within dedup_s is the same burst through
+   another listener: 5 s for the level-burst listener, the link's 60 s decode span for the link's copy, which it can
+   decode out of a capture that old.  kind "ascii", "cw" or "ofdm" */
+static void id_heard_note(const char *kind, const char *t, int own, double dedup_s)
+{
+    char m[140];
+    int i;
+    double now = mono_s();
+    for (i = 0; i < 4; i++) if (now - id_heard_t[i] < dedup_s && !strcmp(id_heard_txt[i], t)) return;
+    for (i = 3; i > 0; i--) { id_heard_t[i] = id_heard_t[i - 1]; strcpy(id_heard_txt[i], id_heard_txt[i - 1]); }
+    id_heard_t[0] = now; strncpy(id_heard_txt[0], t, 47); id_heard_txt[0][47] = 0;
+    sprintf(id_heard_last, "%s: %.40s%s", kind, t, own ? " (own)" : "");
+    sprintf(m, "ident heard (%s%s): %.40s", kind, own ? ", own" : "", t);
+    logf1(m);
+}
+
+static void hs_ident(void *u, const char *call)              /* hsl_io.ident: a MSG_IDENT the link decoded */
+{
+    char t[24];
+    (void)u;
+    sprintf(t, "DE %.12s", call);
+    id_heard_note("ofdm", t, 0, 60.0);                         /* hs_link MAX_DECODE_S */
+}
 
 static void hb_end(void)
 {
-    char t[64], m[140];
-    long keep, a = 0, k;
-    int kind, i, dup = 0;
-    double mx = 0.0, now = mono_s();
+    char t[64];
+    long keep, a = 0, k, ku;
+    int kind;
+    double mx = 0.0;
     keep = hb_len - (long)(hb_quiet * eng.fs) + eng.fs / 10;       /* the burst without the hang's silence (and 0.1 s of tail) */
     if (keep > hb_len) keep = hb_len;
     for (k = 0; k < keep && k < 2L * eng.fs / 20; k++) if (fabs(hb[k]) > mx) mx = fabs(hb[k]);
     for (k = 0; k < keep && fabs(hb[k]) < 0.3 * mx; k++) ;
     a = k - eng.fs / 100; if (a < 0) a = 0;                        /* the signal's start, less 10 ms: the ASCII leader check wants it */
-    if (!hb_over && keep - a > eng.fs / 4 && (kind = idn_heard(hb + a, keep - a, eng.fs, sf_bool("ham.enabled") ? sf_num("ham.cw_tone_hz") : 0.0, t, sizeof t)) != 0) {
-        for (i = 0; i < 4; i++) if (now - id_heard_t[i] < 5.0 && !strcmp(id_heard_txt[i], t)) dup = 1;
-        if (!dup) {
-            for (i = 3; i > 0; i--) { id_heard_t[i] = id_heard_t[i - 1]; strcpy(id_heard_txt[i], id_heard_txt[i - 1]); }
-            id_heard_t[0] = now; strncpy(id_heard_txt[0], t, 47); id_heard_txt[0][47] = 0;
-            sprintf(id_heard_last, "%s: %.40s%s", kind == 1 ? "ascii" : "cw", t, hb_own ? " (own)" : "");
-            sprintf(m, "ident heard (%s%s): %.40s", kind == 1 ? "ascii" : "cw", hb_own ? ", own" : "", t);
-            logf1(m);
-        }
+    ku = keep - a > eng.fs / 4 ? idn_after_keyup(hb + a, keep - a, eng.fs) : 0;   /* an ID behind a key-up lead */
+    if (ku && keep - a - ku < eng.fs / 4) ku = 0;
+    if (!hb_over && keep - a > eng.fs / 4 && (kind = idn_heard(hb + a + ku, keep - a - ku, eng.fs, sf_bool("ham.enabled") ? sf_num("ham.cw_tone_hz") : 0.0, t, sizeof t)) != 0) {
+        id_heard_note(kind == 1 ? "ascii" : "cw", t, hb_own, 5.0);
+    } else if (!hb_over && id_ofdm_heard(hb, keep, t)) {
+        id_heard_note("ofdm", t, hb_own, 5.0);
     }
     hb_on = 0; hb_len = 0; hb_over = 0; hb_own = 0; hb_quiet = 0.0;
 }
@@ -1510,9 +2117,16 @@ static void id_listen(const float *x, long n, long base)
     }
 }
 
+/* the last frame handed to the link has finished playing (SENDWAIT / the data port's TXDONE) */
+static int tx_all_done(void)
+{
+    if (!live || !power) return 1;
+    return (!tx_busy() || (hs_full && hsk_last == HSL_UP)) && !(hs_sending && (hsk || msk || hbk)) && !(iq_sending && iqk) && !(pm && pmc_busy(pm));
+}
+
 static void live_poll(void)
 {
-    static float fb_[4096], ff[4096], cf[4200];
+    static float fb_[4096], fq_[4096], ff[4096], cf[4200];
     static double cd[4200];
     ofdm_rxs_event ev;
     const char *e;
@@ -1523,7 +2137,9 @@ static void live_poll(void)
     if (e[0] && strcmp(e, live_err_seen)) { strcpy(live_err_seen, e); logf1(e); strcpy(status, "audio error"); }
     id_poll();
     if (power && rx_mode != modsel) live_rxs_reset();          /* modulation switched while running */
-    while ((n = aio_rx_read(fb_, 0, 4096)) > 0) {
+    while ((n = aio_rx_read(fb_, fq_, 4096)) > 0) {
+        if (!aio_rx_iq()) dgc_rx(fb_, n);                       /* diag.wav_rx: the raw input */
+        if (iqk && power) iql_feed(iqk, fb_, fq_, n, 0);        /* the complex link: raw I/Q, its own receiver */
         id_listen(fb_, n, lv_fed);
         for (k = 0; k < n; k++) {
             double x = fb_[k], y = biq_run(&bq_lp, biq_run(&bq_hp, x)), a = fabs(x);
@@ -1548,15 +2164,18 @@ static void live_poll(void)
             dx_ec_add_raw(hs_ec, lv_fed, ff, n);
             if (hsk_last == HSL_UP) dx_ec_cancel(hs_ec, lv_fed, ff, n);
         }
-        /* onto the peer's clock, then the receivers */
-        n2 = drift_run(&lv_drs, ff, (int)n, cf, 4200);
+        /* onto the peer's clock, then the receivers.  The CSS modem's receivers, and the OFDM link css_promote_ofdm brings up
+           beside them, hear the unfiltered stream as the Qt app's do: the band filter lifts the chirp tracker's noise score
+           from ~0.055 to ~0.09 on band-limited noise, near its 0.12 carrier threshold, and one spike then held carrier sense
+           busy for good (the CSS ACK of a promote REQ never went out) */
+        n2 = drift_run(&lv_drs, modsel == 0 ? fb_ : ff, (int)n, cf, 4200);
         for (k = 0; k < n2; k++) { cd[k] = cf[k]; if (cring) cring[(lv_cfed + k) % ccap] = cf[k]; }
-        if (power && modsel == 1) hs_feed(cf, n2);
-        if (power && modsel == 1 && rxs && !hsk) {
+        if (power && (modsel == 1 || pm)) hs_feed(cf, n2);
+        if (power && modsel == 1 && rxs && !hsk && !msk && !iqk) {
             ofl_feed(rxs, cd, n2);
             while (ofl_pop(rxs, &ev)) live_event(&ev, 0);
         }
-        if (power && modsel == 1 && grx && !hsk) {
+        if (power && modsel == 1 && grx && !hsk && !msk && !iqk) {
             ofdm_rxs_feed(grx, cd, n2);
             while (ofdm_rxs_pop(grx, &ev)) live_event(&ev, 0);
         }
@@ -1571,8 +2190,9 @@ static void live_poll(void)
         if (gate_due) { gate_due = 0; gate_update(); }      /* after the feed: the receiver has seen this chunk */
     }
     hs_service();
+    iq_service();
     tx_topup();
-    if (ctl_sendwait_pending() && (!tx_busy() || (hs_full && hsk_last == HSL_UP)) && !(hs_sending && hsk)) ctl_txdone();
+    if (ctl_sendwait_pending() && tx_all_done()) ctl_txdone();
     if (!headless && mono_s() - lv_spec_t > 0.25) {         /* spectrograph: the last 2 s heard, 4 times a second */
         static float hist[96000];
         long h = aio_history(hist, eng.fs * 2 > 96000 ? 96000 : eng.fs * 2);
@@ -1589,6 +2209,7 @@ static void live_close(void)
     if (!live) return;
     rng_cancel();
     aio_close();
+    if (dgc_active()) { dgc_close(); diag_want[0] = 0; sprintf(s, "diagnostics: captures closed in %.120s", dgc_dir()); logf1(s); }
     live = 0; audio_open = 0; power = 0;
     ofl_free(rxs); rxs = 0;
     free(grx_mem); grx_mem = 0; grx = 0;
@@ -1618,10 +2239,12 @@ static int live_open(const char *rx, const char *tx, char *err, int errlen)
     live_rxs_reset();
     plat_fds[FD_AIO] = aio_wake_fd();
     sprintf(s, "audio open: rx=%.250s tx=%.250s @ %d Hz%s", aio_rx_addr(), aio_tx_addr(), aio_rate(),
-            aio_rx_iq() || aio_tx_iq() ? " (I/Q: real modem on I, TX as analytic signal)" : "");
+            aio_rx_iq() && aio_tx_iq() ? " (I/Q: complex OFDM link; CSS / RL on I)"
+            : aio_rx_iq() || aio_tx_iq() ? " (I/Q: real modem on I, TX analytic)" : "");
     logf1(s);
     if (aio_error()[0]) logf1(aio_error());
     strcpy(status, "audio open");
+    diag_attach();
     return 0;
 }
 
@@ -1634,7 +2257,18 @@ static void live_power(int on)
         strcpy(status, "modem started");
         logf1(modsel == 0 ? "modem started: receiving CSS" : modsel == MOD_RL ? "modem started: receiving RobustLink" :
               "modem started: receiving OFDM");
+        if (modsel == 0 && !strcmp(sv("general.modem", "css"), "css_promote_ofdm")) pm_start();
+        if (udp_bcast()) { if (udp_fd < 0) udp_open(); }   /* the mode is the UDP streaming carrier (MainWindow._power_on) */
+        else if (sf_bool("cssbcast.autostart") && !pty_on && udp_fd < 0) bcast_open();   /* Settings > CSS broadcast: Start with audio */
+        else if (sf_bool("udp.autostart") && udp_fd < 0 && !pty_on && dat_fd < 0) udp_open();   /* Settings > Broadcast: Start with audio */
+        else if (sf_bool("serial.autostart") && !pty_on && dat_fd < 0) {   /* Settings > Serial port: Start with audio */
+            char why[300], m[400];
+            if (port_open(why, sizeof why) != 0) { sprintf(m, "serial port did not open: %.300s", why); logf1(m); }
+        }
     } else if (!on && power) {
+        bcast_close();
+        if (udp_bcast()) udp_close();                    /* MainWindow._power_off: _stop_udp */
+        pm_stop();
         power = 0; strcpy(status, live ? "audio open" : "idle"); logf1("modem stopped");
         csl_rx_free(crx); crx = 0;
         rll_free(rlrx); rlrx = 0;
@@ -1670,7 +2304,94 @@ static int id_active(void)
     return sf_bool("ham.enabled") && !strcmp(sv("ham.ident_mode", "ham"), "ham") && id_callsign();
 }
 
-/* kind 0: ASCII part + gap (before a frame); 1: gap + CW (after it); 2: on its own.  malloc'd, *n samples (0: nothing in this mode) */
+/* id_mode ofdm: MSG_IDENT on the handshake-message geometry -- the running link's, else one built from the OFDM page
+   the way hsl_new builds it, the band snapped to the probe grid */
+static hsm *id_ms;
+static double id_ms_key[5];
+
+static hsm *id_msgs(void)
+{
+    double sp, key[5];
+    int N = (int)sf_num("ofdm.n_fft"), blo, bhi;
+    hsm_cfg mc;
+    char e[200];
+    if (hsk && hsl_msgs(hsk)) return hsl_msgs(hsk);
+    if (N < 32) N = 1024;
+    sp = (double)eng.fs / N;
+    blo = (int)ceil(sf_num("ofdm.freq_lo") / sp); if (blo < 1) blo = 1;
+    bhi = (int)floor(sf_num("ofdm.freq_hi") / sp); if (bhi > N / 2 - 1) bhi = N / 2 - 1;
+    if (bhi < blo) return 0;
+    key[0] = eng.fs; key[1] = sf_num("ofdm.cp_ratio"); key[2] = blo * sp; key[3] = bhi * sp; key[4] = sf_num("ofdm.pilot_spacing");
+    if (id_ms && !memcmp(key, id_ms_key, sizeof key)) return id_ms;
+    if (id_ms) { hsm_free(id_ms); id_ms = 0; }
+    hsm_defaults(&mc);
+    mc.fs = eng.fs; mc.cp_ratio = key[1]; mc.f_lo = key[2]; mc.f_hi = key[3]; mc.pilot_spacing = (int)key[4];
+    id_ms = hsm_new(&mc, (long)(IDN_MAX_BURST_S * eng.fs) + 16, e, (int)sizeof e);
+    if (id_ms) memcpy(id_ms_key, key, sizeof key);
+    return id_ms;
+}
+
+static double id_keyup_s(void)                   /* ofdm_link.keyup_lead */
+{
+    return sf_bool("general.keyup_tone") && sf_num("general.keyup_lead_s") > 0.0 ? sf_num("general.keyup_lead_s") : 0.0;
+}
+
+/* the OFDM ID: key-up lead tone + MSG_IDENT at G = 1, scaled as a handshake message: scale_hs_tx at the link's level,
+   with no link peak = ofdm.amplitude.  malloc'd, *n samples; 0 when the callsign is not one an OFDM ID carries */
+static float *id_ofdm_make(long *n)
+{
+    hsm *ms = id_msgs();
+    unsigned char body[HSM_IDENT_MAX], msg[HSM_IDENT_MAX + 8];
+    int bl = hsm_ident_body(sv("ham.callsign", ""), body), ml;
+    long nf, nl, i;
+    double *d, pk = 0.0;
+    float *b;
+    *n = 0;
+    if (!ms || bl < 0 || (ml = hsm_pack(HSM_MSG_IDENT, 0, body, bl, msg, (int)sizeof msg)) < 0) return 0;
+    nf = hsm_tx_len(ms, ml, 1);
+    if (nf <= 0 || !(d = (double *)malloc(sizeof(double) * (size_t)nf))) return 0;
+    if (hsm_tx_build(ms, msg, ml, 1, d, nf) != nf) { free(d); return 0; }
+    if (hsk) hsl_msg_scale(hsk, d, nf);
+    else {
+        double amp = sf_num("ofdm.amplitude"), m = 0.0;
+        for (i = 0; i < nf; i++) if (fabs(d[i]) > m) m = fabs(d[i]);
+        if (m > 0.0) for (i = 0; i < nf; i++) d[i] *= (amp > 0.0 ? amp : 0.3) / m;
+    }
+    for (i = 0; i < nf; i++) if (fabs(d[i]) > pk) pk = fabs(d[i]);
+    nl = (long)(id_keyup_s() * eng.fs);
+    b = (float *)malloc(sizeof(float) * (size_t)(nl + nf));
+    if (!b) { free(d); return 0; }
+    for (i = 0; i < nl; i++) b[i] = (float)(pk * sin(2.0 * 3.14159265358979323846 * 1000.0 * i / eng.fs));
+    for (i = 0; i < nf; i++) b[nl + i] = (float)d[i];
+    free(d);
+    *n = nl + nf;
+    return b;
+}
+
+/* ofdm_link._is_ident's last check: a burst as long as an OFDM ID tried as MSG_IDENT; text = "DE <CALL>" */
+static int id_ofdm_heard(const float *x, long n, char *text)
+{
+    hsm *ms = id_msgs();
+    unsigned char msg[64];
+    char call[HSM_IDENT_MAX + 1];
+    hsm_rx_info inf;
+    double *d, lo, hi;
+    long i;
+    int ml;
+    if (!ms || n <= 0) return 0;
+    lo = (double)hsm_tx_len(ms, 6, 1) / eng.fs; hi = (double)hsm_tx_len(ms, 5 + HSM_IDENT_MAX, 1) / eng.fs;
+    if ((double)n / eng.fs < lo - 0.5 || (double)n / eng.fs > hi + id_keyup_s() + 1.5) return 0;
+    if (!(d = (double *)malloc(sizeof(double) * (size_t)n))) return 0;
+    for (i = 0; i < n; i++) d[i] = x[i];
+    ml = hsm_rx(ms, d, n, 0, msg, (int)sizeof msg, &inf);
+    free(d);
+    if (ml <= 0 || inf.mtype != HSM_MSG_IDENT || hsm_ident_call(msg + 5, ml - 5, call) != 0) return 0;
+    sprintf(text, "DE %s", call);
+    return 1;
+}
+
+/* kind 0: ASCII or OFDM part + gap (before a frame); 1: gap + CW (after it); 2: on its own.  malloc'd, *n samples
+   (0: nothing in this mode).  An OFDM ID whose callsign it cannot carry goes as binary ASCII, as in Qt. */
 static float *id_make(int kind, long *n)
 {
     const char *mode = sv("ham.id_mode", "cw"), *call = sv("ham.callsign", "");
@@ -1680,6 +2401,22 @@ static float *id_make(int kind, long *n)
     float *b;
     if (amp <= 0.0) amp = 0.3;
     *n = 0;
+    if (!strcmp(mode, "ofdm")) {
+        static int said;
+        float *o, *q;
+        long no, g;
+        if (kind == 1) return 0;
+        if ((o = id_ofdm_make(&no)) != 0) {
+            g = kind == 0 ? (long)(sf_num("ham.ascii_gap_s") * fs) : 0;
+            if (!g) { *n = no; return o; }
+            q = (float *)calloc((size_t)(no + g), sizeof(float));
+            if (q) { memcpy(q, o, sizeof(float) * (size_t)no); *n = no + g; }
+            free(o);
+            return q;
+        }
+        if (!said) { said = 1; logf1("ident: the callsign is not one an OFDM ID carries (1-12 of A-Z 0-9 / -): sent as binary ASCII"); }
+        asc = 1;
+    }
     if (asc && kind != 1) { na = idn_ascii(call, fs, sf_num("ham.ascii_baud"), amp, 0, 0); ga = (kind == 0 || cw) ? (long)(sf_num("ham.ascii_gap_s") * fs) : 0; }
     if (cw && kind != 0) { nc = idn_cw(call, fs, sf_num("ham.cw_wpm"), sf_num("ham.cw_tone_hz"), amp, 0, 0); gc = kind == 1 ? (long)(sf_num("ham.cw_gap_s") * fs) : 0; }
     tot = na + ga + gc + nc;
@@ -1720,11 +2457,12 @@ static long id_wrap(float **buf, long *nt, int inl)
 }
 
 /* OfdmLink._send_hs: when an ID is due (the start, or the burst would reach the interval mark) it goes on its own
-   before the burst: send_now, wait it out, the 0.3 s sink tail, then the burst.  Here: ID + 0.3 s silence in front of it
-   in one queue entry.  *buf may be replaced; returns the samples put in front. */
+   before the burst: send_now, wait it out, then the burst OWN_GAP_S after the ID's end (send_now marks the transmit
+   end), so receivers see the ID as a burst of its own.  Here: ID + 1.2 s silence in front of it in one queue entry.
+   *buf may be replaced; returns the samples put in front. */
 static long id_before(float **buf, long *nt)
 {
-    long ni = 0, ng = (long)(0.3 * eng.fs);
+    long ni = 0, ng = (long)(1.2 * eng.fs);            /* ofdm_link.OWN_GAP_S */
     float *id, *mg;
     char s[160];
     if (!id_active() || !id_due((double)*nt / eng.fs)) return 0;
@@ -1774,27 +2512,247 @@ static void id_poll(void)
 }
 
 
-static int live_send(const char *m)
+/* a levelled frame onto the TX queue (taken over): the station ID with it when one is due (ident), our own-TX window
+   for the receivers, the chirp schedule for the CSS tracker.  Returns its length on air. */
+static long tx_air(float *buf, long nt, long first, const unsigned char *dirs, int nd, int ident)
+{
+    long start;
+    if (ident) first += id_wrap(&buf, &nt, 1);            /* timer 1: this frame carries the ID when one is due */
+    start = tx_queue(buf, nt);
+    own_a = start - eng.fs / 4; own_b = start + nt + eng.fs / 2;        /* device latency is an estimate */
+    {   /* the same window on the corrected stream the receivers hear */
+        double cs = (double)lv_cfed + (double)(start - lv_fed) / lv_drs.step;
+        own_ca = (long)cs - eng.fs / 4; own_cb = (long)(cs + nt / lv_drs.step) + eng.fs / 2;
+        if (crx && nd) csl_rx_tx(crx, (long)(cs + first / lv_drs.step), nd, dirs);
+    }
+    return nt;
+}
+
+/* ---- the CSS broadcast port (cssbcast.c, the Qt app's CssBcastPort): opened at POWER ON by cssbcast.autostart on
+   the CSS modem; while it is open the port owns the CSS link (TEXT is refused, packets go to its tty). */
+static unsigned char bc_dirs[4096];
+static int bc_nd;
+static long bc_first;
+
+static long bc_build(void *u, int type, int seq, const unsigned char *pl, int n, float **pcm, double *chirp_end_s)
+{
+    csl_cfg c;
+    unsigned char raw[CSL_MAX_PKT];
+    long nt, i, last = -1;
+    float *buf;
+    double amp = sf_num("css.amplitude");
+    int nr;
+    (void)u;
+    *pcm = 0; *chirp_end_s = 0.0;
+    css_cfg_get(&c);
+    nr = csl_pack((int)sf_num("general.node_id"), CBC_BROADCAST, type, seq & 15, pl, n, raw);
+    nt = csl_tx_len(&c, nr);
+    buf = nt > 0 ? (float *)malloc(sizeof(float) * (size_t)nt) : 0;
+    if (!buf || csl_tx_build(&c, raw, nr, buf, nt, &bc_first, bc_dirs, (int)sizeof bc_dirs, &bc_nd) != nt) { free(buf); return -1; }
+    if (amp <= 0.0) amp = 0.3;
+    for (i = 0; i < nt; i++) { if (fabs(buf[i]) > 1e-3) last = i; buf[i] = (float)(buf[i] * amp); }    /* unit peak */
+    *chirp_end_s = (double)(last >= 0 ? last + 1 : nt) / c.fs;
+    *pcm = buf;
+    return nt;
+}
+
+static int bc_play(void *u, float *pcm, long n, int ident)
+{
+    char s[160];
+    (void)u;
+    if (!live || !power || (txq && txq_pos < txq_n)) { free(pcm); return -1; }
+    n = tx_air(pcm, n, bc_first, bc_dirs, bc_nd, ident);
+    eng.tx_msgs++; lv_tx_frames++;
+    eng.air_s = (double)n / eng.fs; clock_s += eng.air_s;
+    sprintf(s, "TX CSS broadcast packet: %.2f s on air", eng.air_s);
+    logf1(s); strcpy(status, "transmitting");
+    return 0;
+}
+
+static int bc_tx_idle(void *u) { (void)u; return !tx_busy(); }
+
+static int bc_pll(void *u)
+{
+    csl_stats st;
+    (void)u;
+    if (!crx) return 0;
+    csl_rx_stats(crx, &st);
+    return st.synced || st.in_burst;
+}
+
+static void bc_log(void *u, const char *s) { (void)u; logf1(s); }
+
+static void bcast_close(void)
+{
+    if (!bcast) return;
+    cbc_close(bcast); bcast = 0;
+}
+
+static void bcast_open(void)
+{
+    cbc_cfg c;
+    char why[300], m[700];
+    const char *lp = sv("cssbcast.link_path", ""), *home = getenv("HOME");
+    if (bcast) return;
+    if (modsel != 0) { logf1("CSS broadcast port: needs the CSS modem (general.modem css), not opened"); return; }
+    if (pty_on || udp_fd >= 0) { logf1("CSS broadcast port: the serial or UDP port is open (use one of them), not opened"); return; }
+    memset(&c, 0, sizeof c);
+    if (!home) home = ".";
+    if (!lp[0]) sprintf(c.link_path, "%.200s/bcast0", home);
+    else if (lp[0] == '~' && lp[1] == '/') sprintf(c.link_path, "%.120s%.120s", home, lp + 1);
+    else sprintf(c.link_path, "%.250s", lp);
+    c.send = !strcmp(sv("cssbcast.role", "receive"), "send");
+    c.node_id = (int)sf_num("general.node_id");
+    c.sender_id = (int)sf_num("cssbcast.sender_id");
+    c.text_bytes = (int)sf_num("cssbcast.text_bytes");
+    c.time_every = (int)sf_num("cssbcast.time_every");
+    c.gap_s = sf_num("cssbcast.gap_s");
+    c.tx_latency_s = sf_num("cssbcast.tx_latency_s");
+    c.chunk = (int)sf_num("css.chunk_size");
+    c.user = 0; c.build = bc_build; c.play = bc_play; c.tx_idle = bc_tx_idle; c.pll = bc_pll; c.log = bc_log;
+    bcast = cbc_open(&c, why, (int)sizeof why);
+    if (!bcast) { sprintf(m, "CSS broadcast port did not open: %.300s", why); logf1(m); return; }
+    sprintf(m, "CSS broadcast port open: %s (%.200s, TIME on %.200s.ctl)", c.send ? "tty -> CSS broadcast" : "CSS broadcast -> tty",
+            c.link_path, c.link_path);
+    logf1(m);
+}
+
+/* ---- css_promote_ofdm (promote.c): CSS control plane, the OFDM link (hs_begin with pm_force) on demand */
+static int pm_css_send(void *u, int type, int dst, int seq, const unsigned char *pl, int n)
+{
+    csl_cfg c;
+    unsigned char raw[CSL_MAX_PKT];
+    unsigned char dirs[4096];
+    long nt, first = 0, i;
+    float *buf;
+    double amp = sf_num("css.amplitude");
+    int nr, nd = 0;
+    char s[160];
+    (void)u;
+    if (!live || !power || (txq && txq_pos < txq_n)) return -1;
+    css_cfg_get(&c);
+    nr = csl_pack((int)sf_num("general.node_id"), dst, type, seq & 15, pl, n, raw);
+    nt = csl_tx_len(&c, nr);
+    buf = nt > 0 ? (float *)malloc(sizeof(float) * (size_t)nt) : 0;
+    if (!buf || csl_tx_build(&c, raw, nr, buf, nt, &first, dirs, (int)sizeof dirs, &nd) != nt) { free(buf); return -1; }
+    if (amp <= 0.0) amp = 0.3;
+    for (i = 0; i < nt; i++) buf[i] = (float)(buf[i] * amp);
+    nt = tx_air(buf, nt, first, dirs, nd, 1);
+    eng.tx_msgs++; lv_tx_frames++;
+    eng.air_s = (double)nt / eng.fs; clock_s += eng.air_s;
+    sprintf(s, "css tx to %d: %s seq=%d %d B, airtime %.1fs", dst, csl_type_name(type), seq & 15, n, eng.air_s);
+    logf1(s); strcpy(status, "transmitting");
+    return 0;
+}
+static int pm_tx_idle(void *u) { (void)u; return !tx_busy(); }
+static int pm_css_busy(void *u) { (void)u; return crx && csl_rx_busy(crx); }
+static int pm_link_new(void *u, int initiator)
+{
+    (void)u;
+    pm_force = initiator; hs_begin(); pm_force = -1;
+    return hsk ? 0 : -1;
+}
+static int pm_link_state(void *u)
+{
+    (void)u;
+    if (!hsk) return PMC_LINK_NONE;
+    switch (hsl_poll(hsk, mono_s())) { case HSL_UP: return PMC_LINK_UP; case HSL_FAILED: return PMC_LINK_FAILED; default: return PMC_LINK_RUNNING; }
+}
+static int pm_link_send(void *u, const unsigned char *d, int n)
+{
+    char why[160], s[200];
+    (void)u;
+    if (!hsk || hsl_send(hsk, d, n, why, (int)sizeof why) != 0) { if (hsk) { sprintf(s, "OFDM send refused: %.150s", why); logf1(s); } return -1; }
+    hs_sending = 1; lv_tx_frames++;
+    sprintf(s, "TX OFDM: %d B queued on the link (arq, css_promote_ofdm)", n); logf1(s);
+    return 0;
+}
+static void pm_link_drop(void *u) { (void)u; hs_stop(); }
+static void pm_deliver(void *u, int src, const unsigned char *d, int n, int ofdm)
+{
+    char s[160];
+    int m = n > RK_MAX_MSG ? RK_MAX_MSG : n;
+    (void)u;
+    memcpy(lasttext, d, (size_t)m); lasttext[m] = 0;
+    strcpy(last_phy, ofdm ? "ofdm" : "css");
+    sprintf(s, "RX %d B from node %d over %s (css_promote_ofdm)", n, src, ofdm ? "OFDM" : "CSS");
+    logf1(s); event('R', lasttext); strcpy(status, "link up");
+    udp_deliver((const char *)d, n);
+}
+static void pm_log(void *u, const char *s) { (void)u; logf1(s); }
+
+static void pm_stop(void) { if (pm) { pmc_free(pm); pm = 0; hs_stop(); } }
+
+static void pm_start(void)
+{
+    pmc_cfg c;
+    csl_cfg cc;
+    const char *role = sv("general.role", "auto"), *idm = sv("ham.id_mode", "cw");
+    pm_stop();
+    if (strcmp(sv("general.topology", "p2p"), "p2p"))
+        logf1("css_promote_ofdm: general.topology mesh / hub needs the mesh MAC, not in the c89 build: point to point with general.peer_id");
+    memset(&c, 0, sizeof c);
+    c.me = (int)sf_num("general.node_id"); c.peer = (int)sf_num("general.peer_id");
+    c.initiator = !strcmp(role, "initiator") ? 1 : !strcmp(role, "responder") ? 0 : c.me < c.peer;
+    c.auto_link = sf_bool("general.auto_link") && !strcmp(sv("general.blockout_role", "off"), "off");
+    c.req_retries = 2; c.data_retries = 2; c.ack_wait_s = 0.0; c.link_idle_s = 90.0;   /* MeshConfig defaults */
+    c.hs_timeout_s = sf_num("ofdm.hs_timeout_s"); c.hs_gate_s = 60.0;
+    c.slot_s = sf_num("general.slot_s"); c.cw_slots = (int)sf_num("general.cw_slots"); c.cw_max_slots = (int)sf_num("general.cw_max_slots");
+    c.ack_stagger_s = sf_num("general.ack_stagger_s"); c.id_slot_s = 0.1; c.tx_tail_s = 2.0;
+    c.settle_s = 0.4;                                    /* _settle_s: a ham CW ID is a burst of its own after the frame */
+    if (sf_bool("ham.enabled") && !strcmp(sv("ham.ident_mode", "ham"), "ham") && (!strcmp(idm, "cw") || !strcmp(idm, "both"))
+        && sf_num("ham.cw_gap_s") + 2.0 > c.settle_s) c.settle_s = sf_num("ham.cw_gap_s") + 2.0;
+    css_cfg_get(&cc);
+    c.ack_air_s = (double)csl_tx_len(&cc, 2) / cc.fs; c.hang_s = cc.hang_s;
+    c.seed = (unsigned long)time(0);
+    c.css_send = pm_css_send; c.tx_idle = pm_tx_idle; c.css_busy = pm_css_busy; c.link_new = pm_link_new;
+    c.link_state = pm_link_state; c.link_send = pm_link_send; c.link_drop = pm_link_drop; c.deliver = pm_deliver; c.log = pm_log;
+    pm = pmc_new(&c);
+}
+
+static int live_sendn(const char *m, int n)
 {
     char s[240];
-    long nt, i, start, first = 0;
+    long nt, i, first = 0;
     double pk = 0.0, amp, sc;
     float *buf;
     unsigned char dirs[4096];
-    int n, nd = 0;
+    int nd = 0;
     if (!live) return 0;
     if (!strcmp(aio_tx_addr(), "none")) { logf1("no TX device open (AUDIO OPEN <rx> <tx>)"); return 1; }
     if (!power) { logf1("modem is off: Start modem (POWER ON) first"); strcpy(status, "modem off"); return 1; }
-    if (modsel == 2) { logf1("complex (I/Q) PHY: not in the C89 build yet (the real modem rides on I)"); return 1; }
+    if (iqk) {                                           /* IqPeerLink.send: send_reliable on the complex link */
+        char why[160];
+        iql_status q;
+        iql_get(iqk, &q);
+        if (q.state != IQL_UP) { logf1(q.state == IQL_FAILED ? "complex link: negotiation failed, starting again shortly" : "complex link not up yet: negotiating"); return 1; }
+        if (iql_send(iqk, (const unsigned char *)m, n, why, (int)sizeof why) != 0) { sprintf(s, "complex send refused: %.150s", why); logf1(s); return 1; }
+        iq_sending = 1;
+        sprintf(s, "TX complex: %d B queued on the link (selective-repeat ARQ)", n);
+        logf1(s); event('T', m); strcpy(status, "transmitting");
+        return 1;
+    }
+    if (modsel == 2) { logf1("complex (I/Q) PHY: needs an I/Q device on both sides (iq:HOST:PORT, or a stereo card with /iq)"); return 1; }
     if (rng_busy()) { logf1("ranging in progress: TX refused"); return 1; }
+    if (cal_busy()) { logf1("calibration in progress: TX refused"); return 1; }
+    if (bcast) { logf1("the CSS broadcast port owns the CSS link: write to its tty"); return 1; }
+    if (pm) {                                            /* MeshNode.send: OFDM when it comes up, else CSS */
+        char why[120];
+        if (pmc_send(pm, (const unsigned char *)m, n, why, (int)sizeof why) != 0) { sprintf(s, "send refused: %.100s", why); logf1(s); return 1; }
+        sprintf(s, "TX %d B queued for node %d (css_promote_ofdm: OFDM once the link is up, else CSS)", n, (int)sf_num("general.peer_id"));
+        logf1(s); event('T', m); strcpy(status, "transmitting");
+        return 1;
+    }
     if (txq && txq_pos < txq_n) { logf1("TX busy: the previous transmission is still being queued"); return 1; }
-    n = (int)strlen(m);
     if (modsel == 0) {
         csl_cfg c;
         unsigned char raw[CSL_MAX_PKT];
         int nr;
         css_cfg_get(&c);
-        if (n > CSL_MAX_PKT - 3) n = CSL_MAX_PKT - 3;
+        {
+            int lim = CSL_SEQ_CHUNKS * c.chunk - 2 < CSL_MAX_PKT - 3 ? CSL_SEQ_CHUNKS * c.chunk - 2 : CSL_MAX_PKT - 3;
+            if (n > lim) { sprintf(s, "CSS TX: %d B cut to the %d B CSS packet", n, lim); logf1(s); n = lim; }
+        }
         nr = csl_pack((int)sf_num("general.node_id"), (int)sf_num("general.peer_id"), 1, css_seq++ & 15, (const unsigned char *)m, n, raw);
         nt = csl_tx_len(&c, nr);
         buf = nt > 0 ? (float *)malloc(sizeof(float) * (size_t)nt) : 0;
@@ -1810,6 +2768,27 @@ static int live_send(const char *m)
         amp = sf_num("rl.amplitude");
         pk = 1.0;
     } else {
+        if (hbk) {                                        /* MeshNode.send -> HubMac.send_page: one page, in this node's turn */
+            char why[160];
+            int me = (int)sf_num("general.node_id"), hid = (int)sf_num("general.hub_id");
+            int dst = hub_dst_next >= 0 ? hub_dst_next : (me == hid ? 15 : hid);   /* appconfig.mesh_dst */
+            hub_dst_next = -1;
+            if (hub_send(hbk, dst, (const unsigned char *)m, n, mono_s(), why, (int)sizeof why) != 0) {
+                sprintf(s, "send refused: %.150s", why); logf1(s); hs_last_ok = 0; return 1;
+            }
+            hs_sending = 1; lv_tx_frames++;
+            sprintf(s, "TX %d B page queued for node %d (hub: in this node's turn)", n, dst);
+            logf1(s); event('T', m); strcpy(status, "page queued");
+            return 1;
+        }
+        if (msk) {                                        /* MeshNode.send: on the link to the best neighbour, once it is up */
+            char why[160];
+            if (msh_send(msk, (const unsigned char *)m, n, mono_s(), why, (int)sizeof why) != 0) { sprintf(s, "send refused: %.150s", why); logf1(s); return 1; }
+            hs_sending = 1; lv_tx_frames++;
+            sprintf(s, "TX %d B queued for node %d (mesh: on the arq link once it is up)", n, msh_best_neighbor(msk, mono_s()));
+            logf1(s); event('T', m); strcpy(status, "transmitting");
+            return 1;
+        }
         if (hsk && !hs_up()) {
             hsl_status q;
             hsl_get(hsk, &q);
@@ -1825,7 +2804,7 @@ static int live_send(const char *m)
             logf1(s); event('T', m); strcpy(status, "transmitting");
             return 1;
         }
-        if (n > eng.cap_bytes) n = eng.cap_bytes;
+        if (n > eng.cap_bytes) { sprintf(s, "OFDM TX: %d B cut to the %d B fixed-table frame (no link)", n, eng.cap_bytes); logf1(s); n = eng.cap_bytes; }
         nt = n > 0 ? ofdm_dx_tx_frame(eng.dx, (int)(eng.seq & 255u), 0, (const unsigned char *)m, n, eng.tx, RK_MAX_SAMPLES) : -1;
         eng.seq++;
         if (nt <= 0) { logf1("TX: encode failed"); return 1; }
@@ -1837,14 +2816,7 @@ static int live_send(const char *m)
     if (amp <= 0.0) amp = 0.3;
     sc = pk > 1e-12 ? amp / pk : 0.0;
     for (i = 0; i < nt; i++) buf[i] = (float)(buf[i] * sc);
-    first += id_wrap(&buf, &nt, 1);                       /* timer 1: this frame carries the ID when one is due */
-    start = tx_queue(buf, nt);
-    own_a = start - eng.fs / 4; own_b = start + nt + eng.fs / 2;        /* device latency is an estimate */
-    {   /* the same window on the corrected stream the receivers hear */
-        double cs = (double)lv_cfed + (double)(start - lv_fed) / lv_drs.step;
-        own_ca = (long)cs - eng.fs / 4; own_cb = (long)(cs + nt / lv_drs.step) + eng.fs / 2;
-        if (crx && nd) csl_rx_tx(crx, (long)(cs + first / lv_drs.step), nd, dirs);
-    }
+    nt = tx_air(buf, nt, first, dirs, nd, 1);
     eng.tx_msgs++; lv_tx_frames++;
     eng.air_s = (double)nt / eng.fs; clock_s += eng.air_s;
     sprintf(s, "TX %s: %d B, %.2f s on air, peak %.3f FS", modsel == 0 ? "CSS packet" : modsel == MOD_RL ? "RobustLink" : "OFDM",
@@ -1938,7 +2910,7 @@ static void dev_refresh(void)
 
 /* ======================= TCP control port (the Qt app's --control-port, engine/control.py) ======================= */
 #define NCLI 4
-typedef struct { int fd, n, events, wait_tx; char in[8192], peer[64]; } tcpcli;
+typedef struct { int fd, n, events, wait_tx; char in[2 * SEND_MAX + 64], peer[64]; } tcpcli;
 static tcpcli cli[NCLI];
 static char tcp_bound[96];
 static unsigned long allow_net[16], allow_mask[16];
@@ -2082,7 +3054,7 @@ static void tcp_poll(void)
         if (got <= 0) { cli_close(i); continue; }
         cli[i].n += (int)got; cli[i].in[cli[i].n] = 0;
         while (cli[i].fd >= 0 && (nl = strchr(cli[i].in, '\n')) != 0) {
-            char line[8192];
+            char line[2 * SEND_MAX + 64];
             int l = (int)(nl - cli[i].in);
             memcpy(line, cli[i].in, (size_t)l); line[l] = 0;
             if (l && line[l - 1] == '\r') line[l - 1] = 0;
@@ -2245,6 +3217,7 @@ static int cmd_range(const char *rest, int who, void (*out)(const char *))
     if (power) { out("ERR modem is on (POWER OFF first: the link would transmit over the burst)"); return 0; }
     if (!strcmp(aio_tx_addr(), "none")) { out("ERR no TX device open"); return 0; }
     if (rng_busy()) { out("ERR ranging already running"); return 0; }
+    if (cal_busy()) { out("ERR calibration is running"); return 0; }
     memset(&q, 0, sizeof q);
     role = !strcmp(w[0], "RESPOND") ? RNG_RESPOND : RNG_INIT;
     q.role = role;
@@ -2275,6 +3248,212 @@ static int cmd_range(const char *rest, int who, void (*out)(const char *))
     rng_who = who;
     sprintf(o, "ranging: %s, %g-%g Hz, %.2f s symbols, burst %.2f s", role == RNG_RESPOND ? "responding" : "initiating",
             q.f_min, q.f_max, q.sym, rng_burst_s(aio_rate(), q.sym));
+    logf1(o);
+    return 1;
+}
+
+/* ---- CALIBRATE: the acoustic channel (calib.c, the Qt app's engine/calibrate.py), answered when it finishes ----
+   NOISE records the floor; SEND plays the probe; SELF records 1.5 s of floor, plays the probe into its own mic and keeps
+   1 s of ring-out; LISTEN records and finds a peer's probe.  Recording counts RX samples from the start, as the Qt
+   control host sleeps and then takes the pipe's history. */
+#define CAL_USAGE "CALIBRATE NOISE [secs] | SELF | LISTEN [secs] | SEND  [band=lo-hi] [css=lo-hi]  (modem off; two " \
+                  "hosts: LISTEN on the receiver, then SEND on the sender 1-5 s later, both with the same band= css=)"
+enum { CS_IDLE, CS_NOISE, CS_LISTEN, CS_SEND, CS_SELF_FLOOR, CS_SELF_PLAY, CS_SELF_RING };
+static int cal_st = CS_IDLE, cal_who = -3;
+static cal_probe cal_p;
+static long cal_from, cal_need;                  /* recording: RX index it starts at, samples it wants */
+static double cal_until;                         /* wall-clock deadline of the current stage */
+static float *cal_floor;
+static long cal_nfloor;
+
+static int cal_busy(void) { return cal_st != CS_IDLE; }
+
+static void cal_finish(const char *rows)
+{
+    char line[600];
+    const char *p = rows, *nl;
+    while (*p) {
+        int n;
+        nl = strchr(p, '\n');
+        n = nl ? (int)(nl - p) : (int)strlen(p);
+        sprintf(line, "%.*s", n > 590 ? 590 : n, p);
+        rng_line(cal_who, line);
+        if (!strncmp(line, "cal.verdict=", 12) || !strncmp(line, "cal.error=", 10) || !strncmp(line, "cal.sent_s=", 11)) {
+            char s[640]; sprintf(s, "calibrate: %.600s", line + 4); logf1(s);
+        }
+        p = nl ? nl + 1 : p + n;
+    }
+    if (cal_who != -2) rng_line(cal_who, "OK");
+    cal_free_probe(&cal_p);
+    free(cal_floor); cal_floor = 0; cal_nfloor = 0;
+    cal_st = CS_IDLE; cal_who = -3;
+}
+
+static void cal_fail(const char *why)
+{
+    char s[400];
+    sprintf(s, "ERR %.380s", why);
+    rng_line(cal_who, s);
+    logf1(s + 4);
+    cal_free_probe(&cal_p);
+    free(cal_floor); cal_floor = 0; cal_nfloor = 0;
+    cal_st = CS_IDLE; cal_who = -3;
+}
+
+static float *cal_take(long from, long n, long *got)
+{
+    float *x = (float *)malloc(sizeof(float) * (size_t)(n > 0 ? n : 1));
+    *got = x ? aio_history_at(from, n, x) : 0;
+    return x;
+}
+
+static void cal_record(long secs_n, double now)  /* start recording secs_n samples from now on */
+{
+    cal_from = aio_rx_total(); cal_need = secs_n;
+    cal_until = now + (double)secs_n / aio_rate() + 5.0;
+}
+
+static int cal_play(void)
+{
+    float *c = (float *)malloc(sizeof(float) * (size_t)cal_p.n);
+    if (!c) return -1;
+    memcpy(c, cal_p.sig, sizeof(float) * (size_t)cal_p.n);
+    tx_queue(c, cal_p.n);
+    cal_until = mono_s() + (double)cal_p.n / aio_rate() + 10.0;
+    return 0;
+}
+
+static void cal_service(void)
+{
+    static char rows[16384];
+    double now = mono_s();
+    long got, n;
+    float *x;
+    if (cal_st == CS_IDLE) return;
+    if (!live) { cal_fail("audio closed while calibrating"); return; }
+    switch (cal_st) {
+    case CS_NOISE: case CS_LISTEN: case CS_SELF_FLOOR:
+        if (aio_rx_total() - cal_from < cal_need) {
+            if (now > cal_until) cal_fail("the input delivered no audio (recording timed out)");
+            return;
+        }
+        x = cal_take(cal_from, cal_need, &got);
+        if (!x) { cal_fail("out of memory"); return; }
+        if (cal_st == CS_NOISE) cal_noise_rows(&cal_p, x, got, rows, sizeof rows);
+        else if (cal_st == CS_SELF_FLOOR) {
+            cal_floor = x; cal_nfloor = got;
+            if (cal_play() != 0) { cal_fail("out of memory"); return; }
+            cal_st = CS_SELF_PLAY;
+            return;
+        } else {
+            long a, b;
+            char why[300];
+            if (cal_split_floor(&cal_p, x, got, &a, &b, why, sizeof why) != 0) {
+                int nl = sprintf(rows, "cal.ok=no\ncal.error=%.290s", why);
+                if (strstr(why, "not found")) sprintf(rows + nl, "  (same band= / css= on both hosts?)");
+                strcat(rows, "\n");
+            } else
+                cal_analyse(&cal_p, x, got, x + a, b - a, (int)sf_num("ofdm.n_fft"), sf_num("ofdm.cp_ratio"), rows, sizeof rows);
+        }
+        free(x);
+        cal_finish(rows);
+        return;
+    case CS_SEND: case CS_SELF_PLAY:
+        if (tx_busy()) {
+            if (now <= cal_until) return;
+            if (cal_st == CS_SEND) { cal_fail("TX did not drain"); return; }
+        }
+        if (cal_st == CS_SEND) {
+            sprintf(rows, "cal.sent_s=%.2f\ncal.band_hz=%g-%g\ncal.css_band_hz=%g-%g\n", (double)cal_p.n / cal_p.fs,
+                    cal_p.band[0], cal_p.band[1], cal_p.css_band[0], cal_p.css_band[1]);
+            cal_finish(rows);
+            return;
+        }
+        cal_until = now + 1.0;                    /* the room's ring-out */
+        cal_st = CS_SELF_RING;
+        return;
+    case CS_SELF_RING:
+        if (now < cal_until) return;
+        n = (long)(((double)cal_p.n / cal_p.fs + 2.5) * cal_p.fs);
+        x = cal_take(aio_rx_total() - n, n, &got);
+        if (!x) { cal_fail("out of memory"); return; }
+        cal_analyse(&cal_p, x, got, cal_floor, cal_nfloor, (int)sf_num("ofdm.n_fft"), sf_num("ofdm.cp_ratio"), rows, sizeof rows);
+        free(x);
+        cal_finish(rows);
+        return;
+    }
+}
+
+static int cal_band_arg(const char *v, double *lo, double *hi, void (*out)(const char *))
+{
+    char o[200], t;
+    if (sscanf(v, "%lf-%lf%c", lo, hi, &t) != 2) { sprintf(o, "ERR bad band '%.60s' (lo-hi in Hz, e.g. 400-9000)", v); out(o); return -1; }
+    if (!(50.0 <= *lo && *lo < *hi && *hi <= 24000.0)) { sprintf(o, "ERR bad band '%.60s'", v); out(o); return -1; }
+    return 0;
+}
+
+/* who: as rng_who.  Returns 1 when the answer comes later (cal_service), 0 when given here. */
+static int cmd_calibrate(const char *rest, int who, void (*out)(const char *))
+{
+    char w[3][64], o[200];
+    double band[2], css[2], arg = 0.0;
+    int nw = 0, k, have_arg = 0;
+    const char *p = rest;
+    band[0] = sf_num("ofdm.freq_lo"); band[1] = sf_num("ofdm.freq_hi");
+    css[0] = sf_num("css.f_min"); css[1] = sf_num("css.f_max");
+    while (*p) {
+        char t[300];
+        int n = 0;
+        while (*p == ' ') p++;
+        if (!*p) break;
+        while (*p && *p != ' ' && n < 299) t[n++] = *p++;
+        t[n] = 0;
+        if (!strncmp(t, "band=", 5)) { if (cal_band_arg(t + 5, &band[0], &band[1], out) != 0) return 0; }
+        else if (!strncmp(t, "css=", 4)) { if (cal_band_arg(t + 4, &css[0], &css[1], out) != 0) return 0; }
+        else if (strchr(t, '=') || nw >= 3) { out("ERR " CAL_USAGE); return 0; }
+        else { sprintf(w[nw], "%.63s", t); nw++; }
+    }
+    for (k = 0; nw && w[0][k]; k++) if (w[0][k] >= 'a' && w[0][k] <= 'z') w[0][k] -= 32;
+    if (nw && !strcmp(w[0], "VOLUME")) { out("ERR CALIBRATE VOLUME is not in the c89 app (the OS output-volume sweep, engine/volcal.py)"); return 0; }
+    if (nw > 1) {
+        char *e;
+        arg = strtod(w[1], &e);
+        if (*e || e == w[1]) { out("ERR " CAL_USAGE); return 0; }
+        have_arg = arg != 0.0;
+    }
+    if (!nw || nw > 2 || (strcmp(w[0], "NOISE") && strcmp(w[0], "SELF") && strcmp(w[0], "LISTEN") && strcmp(w[0], "SEND"))) {
+        out("ERR " CAL_USAGE); return 0;
+    }
+    if (!live) { out("ERR audio is not open (AUDIO OPEN <rx> <tx>)"); return 0; }
+    if (power) { out("ERR modem is on (POWER OFF first: the link would transmit over the probe)"); return 0; }
+    if (cal_busy()) { out("ERR calibration already running"); return 0; }
+    if (rng_busy()) { out("ERR ranging is running"); return 0; }
+    if ((!strcmp(w[0], "SEND") || !strcmp(w[0], "SELF")) && !strcmp(aio_tx_addr(), "none")) { out("ERR no TX device open"); return 0; }
+    if (cal_make_probe(&cal_p, aio_rate(), band[0], band[1], css) != 0) { out("ERR cannot build the probe for that band"); return 0; }
+    cal_who = who;
+    {
+        double dur = (double)cal_p.n / cal_p.fs, now = mono_s();
+        if (!strcmp(w[0], "NOISE")) {
+            double secs = have_arg ? arg : 3.0;
+            if (secs < 0.5) secs = 0.5;
+            if (secs > 25.0) secs = 25.0;
+            cal_st = CS_NOISE; cal_record((long)(secs * cal_p.fs), now);
+            sprintf(o, "calibrate: recording %.1f s of noise floor", secs);
+        } else if (!strcmp(w[0], "LISTEN")) {
+            double secs = have_arg ? arg : dur + 6.0;
+            if (secs < dur + 1.0) secs = dur + 1.0;
+            if (secs > 29.0) secs = 29.0;
+            cal_st = CS_LISTEN; cal_record((long)(secs * cal_p.fs), now);
+            sprintf(o, "calibrate: listening %.1f s for the probe (%g-%g Hz)", secs, cal_p.band[0], cal_p.band[1]);
+        } else if (!strcmp(w[0], "SEND")) {
+            if (cal_play() != 0) { cal_free_probe(&cal_p); cal_who = -3; out("ERR out of memory"); return 0; }
+            cal_st = CS_SEND;
+            sprintf(o, "calibrate: playing the probe (%.1f s, %g-%g Hz)", dur, cal_p.band[0], cal_p.band[1]);
+        } else {
+            cal_st = CS_SELF_FLOOR; cal_record((long)(1.5 * cal_p.fs), now);
+            sprintf(o, "calibrate: self test, %.1f s probe into our own input", dur);
+        }
+    }
     logf1(o);
     return 1;
 }
@@ -2357,7 +3536,7 @@ static void cmd_describe(const char *key)
     char o[400];
     int i = sf_find(key);
     if (i < 0) { co("ERR unknown setting"); return; }
-    sprintf(o, "%.100s=%.150s", SETF[i].key, setv[i]); co(o);
+    sprintf(o, "%.100s=%.200s", SETF[i].key, setv[i]); co(o);
     sprintf(o, "default=%.150s", SETF[i].def); co(o);
     sprintf(o, "type=%s", SETF[i].kind == 'B' ? "bool" : SETF[i].kind == 'I' ? "int" : SETF[i].kind == 'F' ? "float" : "str"); co(o);
     sprintf(o, "apply=%s", !is_implemented(SETF[i].key) ? "none" : is_live(i) ? "live" : "restart"); co(o);
@@ -2370,7 +3549,7 @@ static void cmd_describe(const char *key)
 
 static void cmd_profile(char *rest)
 {
-    char o[300], path[160], *name;
+    char o[400], path[160], *name;
     char op[12];
     int i, k = 0;
     while (*rest == ' ') rest++;
@@ -2410,7 +3589,7 @@ static void cmd_profile(char *rest)
     }
     {
         FILE *f = fopen(path, "r");
-        char line[300], *eq;
+        char line[512], *eq;
         int nset = 0;
         if (!f) { sprintf(o, "ERR no profile '%.60s' (PROFILE LIST)", name); co(o); return; }
         if (!strcmp(op, "DELETE")) { fclose(f); remove(path); sprintf(o, "profile deleted %.60s", name); co(o); co("OK"); return; }
@@ -2419,7 +3598,7 @@ static void cmd_profile(char *rest)
             eq = strchr(line, '=');
             if (!eq) continue;
             *eq++ = 0;
-            if (!strcmp(op, "SHOW")) { sprintf(o, "profile.%.100s=%.150s", line, eq); co(o); continue; }
+            if (!strcmp(op, "SHOW")) { sprintf(o, "profile.%.100s=%.200s", line, eq); co(o); continue; }
             if (!strncmp(line, "mixer.", 6)) {
                 char buf[400], err[200];
                 if (aio_mixer("SET", line[6] == 'o' ? "out" : "in", eq, buf, sizeof buf, err, sizeof err) != 0) { sprintf(o, "profile.%.20s not applied (audio closed)", line); co(o); }
@@ -2439,6 +3618,173 @@ static void cmd_profile(char *rest)
         }
         co("OK");
     }
+}
+
+/* diag.out_dir, "" = ~/modemgui-diagnostics as Qt's default; a leading ~ is HOME */
+static void diag_root(char *out, size_t cap)
+{
+    const char *v = sv("diag.out_dir", ""), *home = getenv("HOME");
+    char b[600];
+    if (!home) home = ".";
+    if (!v[0]) sprintf(b, "%.400s/modemgui-diagnostics", home);
+    else if (v[0] == '~' && (v[1] == '/' || !v[1])) sprintf(b, "%.300s%.250s", home, v + 1);
+    else sprintf(b, "%.500s", v);
+    strncpy(out, b, cap - 1); out[cap - 1] = 0;
+}
+
+/* Diagnostics.attach: start the captures that are switched on (audio open); again after any diag.* change -- the
+   files already open carry on when the switches and the folder are unchanged */
+static void diag_attach(void)
+{
+    char root[512], want[600], msg[1000];
+    if (!live) return;
+    diag_root(root, sizeof root);
+    sprintf(want, "%d%d%d %.500s", sf_bool("diag.wav_rx"), sf_bool("diag.wav_tx"), sf_bool("diag.debug_log"), root);
+    if (!strcmp(want, diag_want) && dgc_active()) return;
+    strcpy(diag_want, want);
+    if (dgc_open(root, aio_rate(), sf_bool("diag.wav_rx") && !aio_rx_iq(), sf_bool("diag.wav_tx"), sf_bool("diag.debug_log"),
+                 msg, sizeof msg) != 0) { logf1(msg[0] ? msg : "diagnostics: a capture did not open"); return; }
+    if (msg[0]) { char o[1100]; sprintf(o, "diagnostics: %.1000s", msg); logf1(o); }
+}
+
+#define DIAG_CHUNK_MAX (8L << 20)
+
+/* DIAG LIST | GET <session>/<file> [offset] [nbytes]: the captures, base64 chunks of up to 8 MiB, only from inside
+   the diagnostics folder */
+static void cmd_diag(char *rest)
+{
+    char o[1200], op[12], root[512], rroot[4096];
+    int k = 0;
+    while (*rest == ' ') rest++;
+    while (*rest && *rest != ' ' && k < 11) { op[k] = (char)(*rest >= 'a' && *rest <= 'z' ? *rest - 32 : *rest); k++; rest++; }
+    op[k] = 0;
+    while (*rest == ' ') rest++;
+    diag_root(root, sizeof root);
+    if (!realpath(root, rroot)) strcpy(rroot, root);
+    if (!op[0] || !strcmp(op, "LIST")) {
+        DIR *d = opendir(rroot), *d2;
+        struct dirent *e, *e2;
+        char sub[4200], f[4500];
+        struct stat st;
+        sprintf(o, "diag.root=%.1000s", rroot); co(o);
+        sprintf(o, "diag.current=%.1000s", dgc_dir()[0] ? dgc_dir() : "none"); co(o);
+        if (d) {
+            while ((e = readdir(d)) != 0) {
+                if (e->d_name[0] == '.') continue;
+                sprintf(sub, "%.4000s/%.190s", rroot, e->d_name);
+                if (stat(sub, &st) != 0 || !S_ISDIR(st.st_mode) || !(d2 = opendir(sub))) continue;
+                while ((e2 = readdir(d2)) != 0) {
+                    sprintf(f, "%.4200s/%.250s", sub, e2->d_name);
+                    if (e2->d_name[0] == '.' || stat(f, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+                    sprintf(o, "diag.file=%.300s/%.300s %ld", e->d_name, e2->d_name, (long)st.st_size); co(o);
+                }
+                closedir(d2);
+            }
+            closedir(d);
+        }
+        co("OK");
+    } else if (!strcmp(op, "GET")) {
+        char rel[600] = "", full[5000], rfull[4096], *b, *b64;
+        long off = 0, n = DIAG_CHUNK_MAX, size, got;
+        size_t rl = strlen(rroot);
+        FILE *f;
+        struct stat st;
+        if (sscanf(rest, "%599s %ld %ld", rel, &off, &n) < 1 || off < 0 || n < 0) { co("ERR DIAG GET <session>/<file> [offset] [nbytes]"); return; }
+        if (n > DIAG_CHUNK_MAX) n = DIAG_CHUNK_MAX;
+        sprintf(full, "%.4000s/%.600s", rroot, rel);
+        if (!realpath(full, rfull) || strncmp(rfull, rroot, rl) || rfull[rl] != '/' || stat(rfull, &st) != 0 || !S_ISREG(st.st_mode)) {
+            sprintf(o, "ERR no such diagnostics file: %.300s", rel); co(o); return;
+        }
+        size = (long)st.st_size;
+        if (off > size) off = size;
+        if (n > size - off) n = size - off;
+        b = (char *)malloc((size_t)n + 1);
+        b64 = (char *)malloc((size_t)(4 * ((n + 2) / 3)) + 16);
+        f = fopen(rfull, "rb");
+        if (!b || !b64 || !f) { free(b); free(b64); if (f) fclose(f); co("ERR cannot read the file"); return; }
+        fseek(f, off, SEEK_SET);
+        got = (long)fread(b, 1, (size_t)n, f);
+        fclose(f);
+        sprintf(o, "diag.size=%ld", size); co(o);
+        sprintf(o, "diag.offset=%ld", off); co(o);
+        sprintf(o, "diag.n=%ld", got); co(o);
+        memcpy(b64, "diag.b64=", 9);
+        dgc_b64((unsigned char *)b, got, b64 + 9);
+        co(b64);
+        free(b); free(b64);
+        co("OK");
+    } else co("ERR DIAG LIST | DIAG GET <session>/<file> [offset] [nbytes]");
+}
+
+/* BAT LIST | GET [peer] | PUT [name=N] <json> | CLEAR: engine/batstore.py command.  PUT stores the saved BAT under
+   ne0k-bats/ beside the settings and points udp.bat_file at it. */
+static void cmd_bat(char *rest)
+{
+    char o[400], op[12], why[200];
+    int k = 0, i;
+    while (*rest == ' ') rest++;
+    while (*rest && *rest != ' ' && k < 11) { op[k] = (char)(*rest >= 'a' && *rest <= 'z' ? *rest - 32 : *rest); k++; rest++; }
+    op[k] = 0;
+    while (*rest == ' ') rest++;
+    if (!op[0] || !strcmp(op, "LIST")) {
+        double now = (double)time(0);
+        for (i = 0; i < bats_count(); i++) {
+            const bats_entry *e = bats_get(i);
+            char d[200];
+            bats_describe(e, d, sizeof d);
+            sprintf(o, "bat.measured peer=%d by=%d age_s=%.0f snr_median_db=%.1f %s", e->peer, e->by, now - e->t,
+                    e->snr_median_db, d);
+            co(o);
+        }
+        co("OK");
+    } else if (!strcmp(op, "GET")) {
+        char *end, *js;
+        long peer = *rest ? strtol(rest, &end, 10) : -1;
+        const bats_entry *e;
+        if (*rest && (*end || peer < 0)) { co("ERR BAT GET [peer]"); return; }
+        e = bats_latest((int)peer);
+        if (!e) {
+            if (peer >= 0) sprintf(o, "ERR no probe measured from node %ld yet: the peer must send a probe (a handshake) first", peer);
+            else strcpy(o, "ERR no probe measured yet: the peer must send a probe (a handshake) first");
+            co(o); return;
+        }
+        js = (char *)malloc(2 * 2 * HSW_MAX_BYTES + 1200);
+        if (!js) { co("ERR out of memory"); return; }
+        strcpy(js, "bat.json=");
+        if (bats_to_json(e, js + 9, 2 * 2 * HSW_MAX_BYTES + 1180) < 0) { free(js); co("ERR BAT too large"); return; }
+        co(js); free(js); co("OK");
+    } else if (!strcmp(op, "PUT")) {
+        char name[64] = "", path[400], dir[300];
+        FILE *f;
+        if (!strncmp(rest, "name=", 5)) {
+            for (k = 0, rest += 5; *rest && *rest != ' ' && k < 63; rest++)
+                name[k++] = (char)((*rest >= 'A' && *rest <= 'Z') || (*rest >= 'a' && *rest <= 'z') || (*rest >= '0' && *rest <= '9') || *rest == '.' || *rest == '-' ? *rest : '_');
+            name[k] = 0;
+            while (*rest && *rest != ' ') rest++;
+            while (*rest == ' ') rest++;
+        }
+        if (bats_parse_saved(rest, why, sizeof why) != 0) { sprintf(o, "ERR bad BAT: %.300s", why); co(o); return; }
+        if (!name[0]) { time_t t = time(0); strftime(name, sizeof name, "bat_%Y%m%d_%H%M%S", localtime(&t)); }
+        if (!getcwd(dir, sizeof dir - 12)) strcpy(dir, ".");
+        strcat(dir, "/ne0k-bats");
+        mkdir(dir, 0755);
+        sprintf(path, "%s/%.60s.json", dir, name);
+        if (strlen(path) >= SETLEN) { co("ERR the BAT path is longer than a setting holds"); return; }
+        f = fopen(path, "w");
+        if (!f) { sprintf(o, "ERR cannot write %.300s", path); co(o); return; }
+        fputs(rest, f); fputc('\n', f);
+        fclose(f);
+        sprintf(o, "bat.file=%s", path); co(o);
+        {   /* written here, not read: gen_keys_read.sh counts literal sf_find args as readers */
+            const char *bk = "udp.bat_file";
+            i = sf_find(bk);
+        }
+        if (i >= 0) { strcpy(setv[i], path); save_settings(); }
+        co(is_implemented("udp.bat_file") ? "udp.bat_file=applied" : "udp.bat_file=stored (not implemented in the c89 build: the UDP port does not load it)");
+        co("OK");
+    } else if (!strcmp(op, "CLEAR")) {
+        bats_clear(); co("OK measurements cleared");
+    } else co("ERR BAT LIST | GET [peer] | PUT [name=N] <json> | CLEAR");
 }
 
 static int ctl_more(char *line, char *rest)
@@ -2529,14 +3875,24 @@ static int ctl_more(char *line, char *rest)
         co("OK");
     } else if (!strcmp(line, "RANGE")) {
         cmd_range(rest, ctl_cur, co);
+    } else if (!strcmp(line, "CALIBRATE")) {
+        cmd_calibrate(rest, ctl_cur, co);
     } else if (!strcmp(line, "DRIFT")) {
         cmd_drift(rest);
     } else if (!strcmp(line, "DESCRIBE")) {
         cmd_describe(rest);
     } else if (!strcmp(line, "PROFILE")) {
         cmd_profile(rest);
+    } else if (!strcmp(line, "DIAG")) {
+        cmd_diag(rest);
+    } else if (!strcmp(line, "BAT")) {
+        cmd_bat(rest);
     } else if (!strcmp(line, "PORT")) {
-        co("ERR no virtual serial port in the C89 build: use the data port (NE0K_DATA) or UDP OPEN");
+        if (!strcmp(rest, "OPEN") || !strcmp(rest, "open")) {
+            if (port_open(err, sizeof err) != 0) { sprintf(o, "ERR serial port did not open: %.300s", err); co(o); return 1; }
+            sprintf(o, "OK %.180s ctl=%.190s", pty_link, pty_ctl); co(o);
+        } else if (!strcmp(rest, "CLOSE") || !strcmp(rest, "close")) { port_close(); co("OK serial port closed"); }
+        else co("ERR PORT OPEN or PORT CLOSE");
     } else return 0;
     return 1;
 }
@@ -2551,7 +3907,76 @@ static void info_more(void)
     { int k, nu = 0; for (k = 0; k < nsetf; k++) if (!is_implemented(SETF[k].key)) nu++;
       sprintf(o, "settings.not_implemented=%d of %d (SET stores them, nothing reads them; LIST shows apply=none)", nu, nsetf); co(o); }
     sprintf(o, "css.power_save=%s", pg_on ? "on" : "off"); co(o);
-    if (hsk) {
+    if (msk) {                                   /* ControlHost: the mesh node's rows */
+        msh_status ms;
+        int k;
+        char *p;
+        double now = mono_s();
+        msh_get(msk, now, &ms);
+        sprintf(o, "link=mesh node %d", (int)sf_num("general.node_id")); co(o);
+        if (ms.link_state >= 0) sprintf(o, "link.states=%d/%s %s", ms.peer, ms.initiator ? "tx" : "rx",
+                                        ms.link_state == HSL_UP ? "up" : ms.link_state == HSL_FAILED ? "failed" : "handshake");
+        else strcpy(o, "link.states=none");
+        co(o);
+        strcpy(o, "link.neighbors="); p = o + strlen(o);
+        for (k = 0; k < ms.n_nb && k < 16; k++) p += sprintf(p, "%s%d (0 dB)", k ? ", " : "", ms.nb_id[k]);
+        if (!ms.n_nb) strcpy(p, "none");
+        co(o);
+        sprintf(o, "mesh.beacons=tx %d rx %d, next in %.0fs  bursts=%d msgs=%d  links_made=%d  sent=%d delivered=%d",
+                ms.beacons_tx, ms.beacons_rx, ms.next_beacon_in, ms.bursts, ms.msgs, ms.links_made, ms.tx_count, ms.rx_count); co(o);
+    }
+    if (hbk) {                                   /* ControlHost: the mesh node's rows (MeshNode carries the hub), then the hub's */
+        hub_status hs;
+        int k, me = (int)sf_num("general.node_id");
+        char *p;
+        hub_get(hbk, &hs);
+        sprintf(o, "link=mesh node %d", me); co(o);
+        strcpy(o, "link.states="); p = o + strlen(o);
+        if (hs.is_hub) {
+            for (k = 0; k < hs.n_clients; k++) {
+                hsl *l = hub_link(hbk, hs.client[k]);
+                hsl_status q;
+                hsl_get(l, &q);
+                p += sprintf(p, "%s%d/both %s", k ? ", " : "", hs.client[k], !l ? "none" : q.state == HSL_UP ? "up" : q.state == HSL_FAILED ? "failed" : "handshake");
+            }
+            if (!hs.n_clients) strcpy(p, "none");
+        } else if (hs.link_state >= 0) sprintf(p, "%d/both %s", (int)sf_num("general.hub_id"),
+                                               hs.link_state == HSL_UP ? "up" : hs.link_state == HSL_FAILED ? "failed" : "handshake");
+        else strcpy(p, "none");
+        co(o);
+        sprintf(o, "hub.role=%s id=%d hub=%d nodes=%d relay=%s", hs.is_hub ? "hub" : "client", me, (int)sf_num("general.hub_id"),
+                (int)sf_num("general.hub_nodes"), !strcmp(sv("general.topology", "p2p"), "hub_relay") ? "on" : "off"); co(o);
+        if (hs.is_hub) {
+            strcpy(o, "hub.clients="); p = o + strlen(o);
+            for (k = 0; k < hs.n_clients; k++) p += sprintf(p, "%s%d%s", k ? ", " : "", hs.client[k], hs.trained[k] ? " trained" : "");
+            if (!hs.n_clients) strcpy(p, "none");
+            co(o);
+            sprintf(o, "hub.phase=%s cycle=%d broadcast_bits=%d", hs.phase, hs.cycle, hs.bcast_bits); co(o);
+        } else { sprintf(o, "hub.registered=%s", hs.registered ? "yes" : "no"); co(o); }
+        sprintf(o, "hub.pages=held %d waiting %d delivered %ld failed %ld received %ld relay in %ld ok %ld failed %ld broadcasts %ld",
+                hs.held, hs.waiting, hs.page_ok, hs.page_fail, hs.page_rx, hs.relay_in, hs.relay_ok, hs.relay_fail, hs.bcast_tx); co(o);
+        sprintf(o, "hub.msgs=tx %ld rx %ld overheard %ld  msg %.1fs slot %.1fs", hs.tx_msgs, hs.rx_msgs, hs.overheard, hs.msg_air_s,
+                hs.slot_s); co(o);
+        if (!hs.is_hub) {
+            hsl *l = hub_link(hbk, 0);
+            hsl_status q;
+            hsl_get(l, &q);
+            if (l) { sprintf(o, "ofdm.link=%s", q.state == HSL_UP ? "up" : q.state == HSL_FAILED ? "failed" : "handshake"); co(o); }
+            else co("ofdm.link=none");
+        }
+    }
+    if (msk && msh_link(msk)) {
+        hsl_status q;
+        hsl_get(msh_link(msk), &q);
+        sprintf(o, "ofdm.link=%s", q.state == HSL_UP ? "up" : q.state == HSL_FAILED ? "failed" : "handshake"); co(o);
+        sprintf(o, "ofdm.link.hs_state=%s", hsl_state_name(q.sm_state)); co(o);
+        if (q.state == HSL_FAILED) { sprintf(o, "ofdm.link.fail_reason=%.60s", q.fail_reason); co(o); }
+        if (q.state == HSL_UP) {
+            sprintf(o, "ofdm.link.data=arq capacity=%d tx_frames=%d rx_frames=%d rx_errors=%d retries=%d send_fails=%d foreign=%d sending=%d",
+                    q.capacity, q.tx_frames, q.rx_frames, q.rx_errors, q.retry_count, q.fail_count, q.foreign_frames, q.sending); co(o);
+        }
+    } else if (msk) co("ofdm.link=none");
+    else if (hsk) {
         hsl_status q;
         int k;
         char *p;
@@ -2562,13 +3987,19 @@ static void info_more(void)
         sprintf(o, "ofdm.link.band=%.1f-%.1f", q.f_lo, q.f_hi); co(o);
         sprintf(o, "ofdm.link.tx=%d rx_probe=%d rx_msg=%d decodes=%d decode_cpu_s=%.1f", q.n_tx, q.n_probe_rx, q.n_msg_rx,
                 q.n_decodes, q.decode_s); co(o);
+        sprintf(o, "ofdm.link.carrier=%.200s", q.carrier); co(o);
+        if (q.sense_stats[0]) { sprintf(o, "ofdm.link.sense=%.200s", q.sense_stats); co(o); }
         if (q.state == HSL_UP) {
             sprintf(o, "ofdm.link.data=%s capacity=%d tx_frames=%d rx_frames=%d rx_errors=%d lost=%d retries=%d send_fails=%d foreign=%d sending=%d",
                     sv("general.link_type", "half"), q.capacity, q.tx_frames, q.rx_frames, q.rx_errors, q.lost_frames, q.retry_count,
                     q.fail_count, q.foreign_frames, q.sending); co(o);
             sprintf(o, "ofdm.link.table=tx gen %d / rx gen %d (%d/%d changes)", q.tx_gen, q.rx_gen, q.table_changes_tx,
                     q.table_changes_rx); co(o);
-            sprintf(o, "ofdm.link.carrier=thr %.1f dBFS floor %.1f dBFS", q.carrier_thr_db, q.carrier_floor_db); co(o);
+            if (q.mel_tx_on || q.mel_rx_on) {
+                sprintf(o, "ofdm.link.schedule=tx %s step %ld, rx %s step %ld, frames on a score step %ld",
+                        q.mel_tx_on ? "on" : "off", q.mel_tx_len ? q.mel_tx_n % q.mel_tx_len : 0L,
+                        q.mel_rx_on ? "on" : "off", q.mel_rx_len ? q.mel_rx_n % q.mel_rx_len : 0L, q.mel_rx_frames); co(o);
+            }
             strcpy(o, "ofdm.link.my_tx_bat="); p = o + strlen(o);
             for (k = 0; k < q.my_tx_len && k < 180; k++, p += 2) sprintf(p, "%02x", q.my_tx_bat[k]);
             co(o);
@@ -2576,6 +4007,13 @@ static void info_more(void)
             for (k = 0; k < q.peer_tx_len && k < 180; k++, p += 2) sprintf(p, "%02x", q.peer_tx_bat[k]);
             co(o);
         }
+    } else if (iqk) {
+        iql_status q;
+        iql_get(iqk, &q);
+        sprintf(o, "ofdm.link=%s", q.state == IQL_UP ? "up" : q.state == IQL_FAILED ? "failed" : "handshake"); co(o);
+        sprintf(o, "ofdm.link.phy=complex tx_bits=%d rx_bits=%d rtd_s=%.2f", q.tx_bits, q.rx_bits, q.rtd_s); co(o);
+        sprintf(o, "ofdm.link.data=arq capacity=%d tx_frames=%ld frames_ok=%ld frames_bad=%ld arq_ok=%ld arq_fail=%ld delivered=%ld table_updates=%ld probes=%ld sending=%d",
+                q.capacity, q.tx_frames, q.frames_ok, q.frames_bad, q.arq_ok, q.arq_fail, q.delivered, q.table_updates, q.tx_probes, q.sending); co(o);
     } else if (modsel == 1) co("ofdm.link=none");
     sprintf(o, "ident.last_heard=%s", id_heard_last[0] ? id_heard_last : "none"); co(o);
     sprintf(o, "audio=%s", live ? "open" : "closed"); co(o);
@@ -2683,6 +4121,9 @@ static void bg_poll(void)
     t_dsp = mono_s(); live_poll(); dsp_acc += mono_s() - t_dsp;
     load_tick();
     rng_service();
+    cal_service();
+    cbc_poll(bcast);
+    if (pm) pmc_poll(pm, mono_s());
     sprintf(r, "%.8s %.40s %d", sv("remote.enabled", "False"), sv("remote.bind", "127.0.0.1"), (int)sf_num("remote.port"));
     if (strcmp(r, remote_seen)) {                /* Settings > Remote Control: enabled -> listen (closing needs a restart) */
         strcpy(remote_seen, r);
@@ -2691,6 +4132,7 @@ static void bg_poll(void)
     }
     plat_timeout_ms = live ? 100 : dat_timeout_ms;
     if (dat_timeout_ms && dat_timeout_ms < plat_timeout_ms) plat_timeout_ms = dat_timeout_ms;
+    if (bcast && (!plat_timeout_ms || cbc_timeout_ms(bcast) < plat_timeout_ms)) plat_timeout_ms = cbc_timeout_ms(bcast);
     if (headless && !plat_timeout_ms) plat_timeout_ms = 1000;
 }
 
@@ -2780,6 +4222,26 @@ static int live_selftest(void)
         while (mono_s() - t0 < 30.0 && lv_rx_own == before) { headless_wait(); bg_poll(); }
         printf("CSS packet (0.05 s symbols, far end +300 ppm, -60 dBFS AWGN): %s\n", lv_rx_own > before ? "decoded" : "LOST");
         if (lv_rx_own == before) fails++;
+        /* css.last_flag: a 4-chunk packet whose last frame carries the mark.  The receiver (strict now) hands it up on
+           that chunk, so within the airtime plus decode, not after the hang + one-frame end of the transmission */
+        {
+            static const char marked[] = "hi c89, last chunk marked";
+            csl_cfg cc;
+            double air;
+            strcpy(setv[sf_find("css.last_flag")], "True");
+            css_cfg_get(&cc);
+            air = (double)csl_tx_len(&cc, (int)sizeof marked - 1 + 2) / cc.fs;
+            t0 = mono_s();                       /* the whitener settles after the last packet's burst */
+            while (mono_s() - t0 < 8.0) { headless_wait(); bg_poll(); }
+            before = lv_rx_own;
+            live_send(marked);
+            t0 = mono_s();
+            while (mono_s() - t0 < air + 3.0 && lv_rx_own == before) { headless_wait(); bg_poll(); }
+            printf("CSS marked 4-chunk packet, handed up on its last chunk (%.1f s airtime): %s\n", air,
+                   lv_rx_own > before ? "decoded" : "LOST");
+            if (lv_rx_own == before) fails++;
+            sf_default(sf_find("css.last_flag"));
+        }
         live_close();
         modsel = m;
         for (i2 = 0; css_set[i2][0]; i2++) sf_default(sf_find(css_set[i2][0]));
@@ -2827,7 +4289,7 @@ static void save_settings(void)
 static void open_settings(void)
 {
     FILE *f = fopen(plat_cfg_path(), "r");
-    char line[240], *eq;
+    char line[512], *eq;
     int i;
     if (!f) { logf1("no saved settings yet"); return; }
     while (fgets(line, sizeof line, f)) {

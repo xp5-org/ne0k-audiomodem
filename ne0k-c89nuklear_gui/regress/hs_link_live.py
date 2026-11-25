@@ -2,10 +2,14 @@
     python3 regress/hs_link_live.py <ne0k-nuklear binary> <empty work dir> [timeout_s] [section.key=value ...]
 PASS = both INFO ofdm.link=up with crossed tables equal, and each sender's payload is the other end's INFO last_rx.
 With ham.enabled=True (and a callsign): also each node sends one start ID before its first handshake burst and no other ID
-(the 10-minute timer never runs out in this test).  Control ports 5611 / 5612 on 127.0.0.1."""
+(the 10-minute timer never runs out in this test).  With ham.id_mode=ofdm too, that ID is the OFDM ID frame, MSG_IDENT on
+RobustLink at G = 1, and each node must log the other's: "ident heard (ofdm): DE <the peer's callsign>".
+A.section.key=value / B.section.key=value set a key on one node only, such as A.ham.callsign=VK2ABC/P1234.
+Control ports 5611 / 5612 on 127.0.0.1."""
 import os, sys, time, socket, subprocess, re
 BIN, D = sys.argv[1], sys.argv[2]; TMO = float(sys.argv[3]) if len(sys.argv) > 3 else 200
-EXTRA = [a.split("=", 1) for a in sys.argv[4:]]
+EXTRA = [a.split("=", 1) for a in sys.argv[4:] if not a.startswith(("A.", "B."))]
+ONLY = {nm: [a[2:].split("=", 1) for a in sys.argv[4:] if a.startswith(nm + ".")] for nm in ("A", "B")}
 os.makedirs(D, exist_ok=True)
 for n in ("txA", "rxA", "txB", "rxB"):
     p = os.path.join(D, n)
@@ -37,7 +41,7 @@ def ctl(port, cmds):
     s.close(); return res
 for nm, (p, port, nid, peer) in procs.items():
     cmds = ["SET general.modem ofdm_only", f"SET general.node_id {nid}", f"SET general.peer_id {peer}"]
-    cmds += [f"SET {k} {v}" for k, v in EXTRA]
+    cmds += [f"SET {k} {v}" for k, v in EXTRA + ONLY[nm]]
     cmds += [f"AUDIO OPEN \"cmd:cat rx{nm}\" \"cmd:python3 air.py --copy tx{nm}\"", "POWER ON"]
     for c, l in ctl(port, cmds): print(nm, c, "->", l[-1])
 t0 = time.time(); state = {}
@@ -91,5 +95,15 @@ if dict(EXTRA).get("ham.enabled", "").lower() in ("true", "1"):
         print(f"ident {nm}: {len(sent)} ID(s) sent: " + "; ".join(lines[i].strip()[:90] for i in sent)
               + f" -> {'ok' if idok else 'WRONG'}")
         ok = ok and idok
+    keys = {nm: dict(EXTRA + ONLY[nm]) for nm in procs}
+    if dict(EXTRA).get("ham.id_mode") == "ofdm":
+        for nm in procs:
+            peer = "B" if nm == "A" else "A"
+            want = "DE " + keys[peer].get("ham.callsign", "").strip().upper()
+            heard = [l.strip() for l in open(os.path.join(D, f"node{nm}.log"))
+                     if "ident heard (ofdm" in l and ", own" not in l]
+            hok = any(l.endswith(want) for l in heard)
+            print(f"ident {nm} heard: {heard[:3]} -> {'ok' if hok else 'MISSING ' + want}")
+            ok = ok and hok
 print("PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)

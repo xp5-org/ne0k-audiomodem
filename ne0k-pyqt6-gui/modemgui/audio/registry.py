@@ -21,20 +21,21 @@ import sys
 from importlib import metadata
 from pathlib import Path
 
+from . import rfhint
 from .base import AudioError, Connector, DeviceInfo, Sink, Source, StreamSpec
 
 ENTRY_GROUP = "modemgui.connectors"
 PLUGIN_ENV = "MODEMGUI_PLUGIN_PATH"
 
 _BUILTIN_MODULES = ("file_backend", "pulse_backend", "sounddevice_backend", "iq_backend", "sdiq_backend",
-                    "gr_backend", "rtlsdr_backend")
+                    "gr_backend", "rtlsdr_backend", "pluto_backend")
 
 # import_module() with a computed name is invisible to PyInstaller, so a frozen build would ship
 # only the backends something else imports (file) and lose the system devices.  Naming them here
 # as real imports makes the freezer collect them; each module tolerates a missing PortAudio/pactl.
 from . import file_backend as _fb, pulse_backend as _pb, sounddevice_backend as _sb  # noqa: E402,F401
 from . import iq_backend as _iq, sdiq_backend as _sdiq  # noqa: E402,F401
-from . import gr_backend as _gr, rtlsdr_backend as _rtl  # noqa: E402,F401
+from . import gr_backend as _gr, rtlsdr_backend as _rtl, pluto_backend as _pluto  # noqa: E402,F401
 
 
 def _instances(obj) -> list[Connector]:
@@ -149,11 +150,24 @@ class Registry:
             raise AudioError(f"{address!r} is an {got} device; this session needs {want} device")
 
     def open_source(self, address: str, spec: StreamSpec) -> Source:
+        address, _ = rfhint.split(address)
         c, dev = self._resolve(address)
         self._kind_ok(c, address, spec)
         return c.open_source(dev, spec)
 
     def open_sink(self, address: str, spec: StreamSpec) -> Sink:
+        """The sink at ``address``.  An ``;rf:`` suffix describes the transmitter behind it for the TX rules,
+        audio/rfhint.py; it is checked before the device opens, so a bad suffix never keys a radio."""
+        address, rf = rfhint.split(address)
+        if rf:
+            rfhint.parse(rf, f"{address}: rf")
         c, dev = self._resolve(address)
         self._kind_ok(c, address, spec)
-        return c.open_sink(dev, spec)
+        sink = c.open_sink(dev, spec)
+        if rf:
+            try:
+                rfhint.apply(sink, rf, spec, f"{address}: rf")
+            except AudioError:
+                sink.stop()
+                raise
+        return sink

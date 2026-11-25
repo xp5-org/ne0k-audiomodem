@@ -6,7 +6,7 @@ The engine owns threads and publishes plain-data events (``events.py``) on a
 queue; whatever sits on top -- the Qt UI, a CLI, a future websocket server --
 drains that queue.
 """
-from .events import Decoded, Event, Levels, LinkEvent, OfdmData, ProbeReport, Spectrum, Status
+from .events import Decoded, Event, Levels, LinkEvent, OfdmData, ProbeReport, Spectrum, Status, TxRule
 from .session import Session
 
-__all__ = ["Decoded", "Event", "Levels", "LinkEvent", "OfdmData", "ProbeReport", "Session", "Spectrum", "Status"]
+__all__ = ["Decoded", "Event", "Levels", "LinkEvent", "OfdmData", "ProbeReport", "Session", "Spectrum", "Status", "TxRule"]

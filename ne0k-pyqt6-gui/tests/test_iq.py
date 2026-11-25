@@ -872,3 +872,38 @@ def test_complex_phy_refuses_the_link_modes_it_cannot_carry():
     ok = IqPhy(None).adapt(MeshConfig(beacon=False, announce_round=False, phy_mode="css_only"))
     assert ok.phy_mode == "ofdm_only"
     assert AudioPhy().has_css and not IqPhy(None).has_css
+
+
+def test_a_failed_data_frame_is_graded_at_its_own_table_after_control_frames():
+    """A data frame no table decodes is reported against the table its cells fit best (lowest EVM), not the first
+    table tried.  The receiver tries the table that last decoded first; after a clean ARQ exchange that is the
+    control demodulator (the last frame was a STAT), so a frame lost under a notch was booked against the base
+    table, the grader skips base-table frames, and no table update ever came: on the GNU Radio medium both ends
+    resent one frame 8 rounds into a notch and gave up.  Here: a control frame, a 64-QAM data frame in heavy noise,
+    a control frame; the failed frame must carry the data table's id."""
+    _cx_or_skip()
+    import dataclasses
+    from modemgui.engine.ofdm_cx import CxModem, CxReceiver, table_id
+    cfg = iq_profile()
+    base = CxModem(cfg)
+    ctl = CxModem(dataclasses.replace(cfg, chunk_bytes=cfg.ctl_chunk_bytes))
+    hi = [6] * base.x.c.n_data_carriers
+    m = CxModem(cfg, hi)
+    rng = np.random.default_rng(5)
+
+    def awgn(x, snr_db):
+        return x + 0.2 * 10 ** (-snr_db / 20) / np.sqrt(2) * (rng.standard_normal(len(x)) + 1j * rng.standard_normal(len(x)))
+    y = np.concatenate([awgn(ctl.encode(b"IQS1 a control frame", seq0=0) * 0.2, 35),
+                        awgn(m.encode(rng.bytes(1500), seq0=1) * 0.2, 9),
+                        awgn(ctl.encode(b"IQQ1 the next control frame", seq0=2) * 0.2, 35)])
+    r = CxReceiver(cfg, hi, tables=[base.bat])
+    r.set_ctl(ctl)
+    got = []
+    for i in range(0, len(y), 4000):
+        got += r.feed(y[i:i + 4000], i)
+    got += r.flush()
+    ok = [f for f in got if f.ok]
+    bad = [f for f in got if not f.ok]
+    assert [f.seq for f in ok] == [0, 2], [(f.ok, f.seq) for f in got]
+    assert len(bad) == 1, [(f.ok, f.seq, f.qtable) for f in got]
+    assert bad[0].qtable == table_id(hi), (hex(bad[0].qtable), hex(table_id(hi)), hex(table_id(base.bat)))

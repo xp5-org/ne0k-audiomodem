@@ -8,12 +8,13 @@
 3. Behaviour probes, one headless node on loop: (its TX comes back as its RX), per key: set a value, then look for the
    effect -- INFO (ofdm.grid, css.geometry, counters), the node's own log (TX airtime / peak, handshake lines and
    their timing), or the transmitted audio itself (CAPTURE: level, CW pitch, waveform).  Sections: grid, css, rl, ham,
-   hs, io.
+   hs, io, hub (the hub MAC alone: its cycle, a client's page timeout, the PORT's page address).
 4. remote.*: the GUI under Xvfb (headless mode always listens on --control-port, so remote.enabled cannot matter there).
 5. air (skip with --no-air, ~5 min): two headless nodes over hs_air2.py for the keys only a link shows (BAT margin,
-   half-duplex window / guard / chunk, retries, sender, frame gap, burst hang, UDP data port, end-of-transmission ID).
+   half-duplex window / guard / chunk, retries, sender, frame gap, burst hang, UDP data port, end-of-transmission ID,
+   the carrier schedule: score steps sent and decoded on them, carriers per step, the note boost in the received audio).
 Every read key must end up probed or be listed in NOT_PROBED with the reason.  PASS = all of it holds."""
-import os, re, shutil, socket, subprocess, sys, tempfile, threading, time
+import glob, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
 
 import numpy as np
 
@@ -36,6 +37,54 @@ NOT_PROBED = {
     "ofdm.isi_derate": "scales by the ISI the probe measures; the loop and hs_air2 channels have none to speak of, so the BAT is the same",
     "ofdm.table_adapt": "acts only when carriers drop out mid-link; hs_air2 has no notch: qt_interop_live.py jam=audio,notch=... checks it",
 }
+# keys a link data plane reads, from the 1e / 1f ports
+for _k in ("ofdm.duplex", "ofdm.ec_taps"):
+    NOT_PROBED[_k] = "hs_link_regress.py full-fdd-* / full-ec-c-c set it and check the full-duplex data plane"
+for _k in ("ofdm.ack_wait_s", "ofdm.stream_poll_s"):
+    NOT_PROBED[_k] = "hs_link_regress.py arq / stream scenarios run with it set on both ends; no scenario varies it"
+for _k in ("ofdm.duplex_split", "ofdm.duplex_guard_hz", "ofdm.dl_frac", "ofdm.ratio", "ofdm.ec_window", "ofdm.reprobe_s",
+           "ofdm.reprobe_off_s", "ofdm.reprobe_bits", "ofdm.table_fall_s", "ofdm.table_rise_s"):
+    NOT_PROBED[_k] = "NOT COVERED YET: main.c copies it into hsl_cfg, but no test changes it and looks for the effect"
+# the captures and the PORT pty: gaps_regress.py diag / port probe them on c89 and Qt side by side
+for _k in ("diag.debug_log", "diag.out_dir", "diag.wav_rx", "diag.wav_tx"):
+    NOT_PROBED[_k] = "gaps_regress.py diag: the WAVs land in diag.out_dir, DIAG LIST / GET fetch them, RX and TX on one timeline"
+for _k in ("serial.autostart", "serial.buffer", "serial.idle_s", "serial.link_path", "serial.mode"):
+    NOT_PROBED[_k] = "gaps_regress.py port: PORT OPEN at serial.link_path, BUF n/serial.buffer, the rts trigger on <link>.ctl"
+# carrier sense by signal detection (cca.c): its own regressions
+NOT_PROBED["general.carrier_detect"] = ("gaps_regress.py cs: the link's carrier state reads as Qt's; hs_link_regress.py "
+                                        "half-sig-c-c runs the handshake and data with bursts found by the detector")
+NOT_PROBED["general.sense_ofdm_thr"] = ("cca_regress.py runs the detector at Qt's thresholds block for block; gaps_regress.py cs "
+                                        "reads it back in the carrier state (the default only)")
+NOT_PROBED["general.sense_chirp_thr"] = ("acts only on a CSS chirp in the detector spec: the c89 ofdm_only link has none and CSS "
+                                         "signal sense is not ported; cca_regress.py checks the CAD at it")
+# the OFDM broadcast carrier and the arq TX windows: two-node probes against the Qt app, and the virtual-time link
+for _k in ("udp.role", "udp.chunk_bytes", "udp.sender_id", "udp.bat_file"):
+    NOT_PROBED[_k] = ("gaps_regress.py udpbcast: ofdm_broadcast send / receive from a BAT PUT, 128 B chunks, datagrams whole "
+                      "at udp.dest_port, both ways with Qt; hs_link_regress.py bcast-* the carrier and hsl_preset")
+NOT_PROBED["ofdm.tx_window_chunks"] = ("gaps_regress.py arqwin: 600 B in reserved windows, both ways with Qt; "
+                                       "hs_link_regress.py arqwin-c-c / arqwin-drop-c-c")
+NOT_PROBED["udp.autostart"] = "NOT COVERED YET: main.c opens the UDP port at POWER ON with it, no test sets it"
+# the CSS broadcast port and css_promote_ofdm: two-node probes against the Qt app on the GNU Radio medium
+for _k in ("cssbcast.autostart", "cssbcast.role", "cssbcast.link_path", "cssbcast.sender_id"):
+    NOT_PROBED[_k] = "gaps_regress.py cssbcast: autostart opens the pty at link_path, send -> receive of sender_id, TIME lock"
+for _k in ("cssbcast.text_bytes", "cssbcast.time_every", "cssbcast.gap_s", "cssbcast.tx_latency_s"):
+    NOT_PROBED[_k] = "gaps_regress.py cssbcast runs at the defaults (DATA / TIME packets on the air); no test varies it"
+NOT_PROBED["general.auto_link"] = "gaps_regress.py promote: on (the default), the initiator trains the link at POWER ON"
+for _k in ("general.slot_s", "general.cw_slots", "general.cw_max_slots", "general.ack_stagger_s", "general.blockout_role"):
+    NOT_PROBED[_k] = "gaps_regress.py promote runs the CSS outbox at the defaults; no test varies it"
+# the ofdm_only mesh node (mesh.c): two-node probes against the Qt app, and the virtual-time node
+NOT_PROBED["general.beacon"] = ("gaps_regress.py mesh: on (the default), 'heard OFDM beacon from N' both ways with Qt; "
+                                "mesh_regress.py beacon-*")
+NOT_PROBED["general.first_beacon_s"] = ("mesh_regress.py beacon-c-qt runs it at 0 (the beacon at the id stagger), the rest at "
+                                        "the default 20 s")
+for _k in ("general.beacon_min_s", "general.beacon_max_s"):
+    NOT_PROBED[_k] = "gaps_regress.py mesh runs at the defaults: one beacon per node inside the probe, no test varies it"
+NOT_PROBED["general.mesh_dst"] = ("gaps_regress.py mesh runs at 0 (the best neighbour: link.neighbors, then the link to it); "
+                                  "no test pins a peer")
+NOT_PROBED["serial.rx_host"] = "the mesh node listens for it before any beacon is heard; no test sets it"
+# the hub MAC (hub.c): what one node cannot show
+NOT_PROBED["general.hub_turn_s"] = ("only a POLL to a trained client carries it: hub_regress.py relay3 runs the hub at 20 s and "
+                                    "looks for 'tx POLL to=2 00c8'; hub_interop_live.py runs the default with Qt on the air")
 
 
 def fail(msg):
@@ -216,10 +265,28 @@ if want("grid"):
                "general.role responder -> hs: responder", ["general.role"])
     grid_probe({"general.role": "auto", "general.node_id": 2, "general.peer_id": 1}, lambda i, l: any(x.startswith("hs: responder") for x in l),
                "general.role auto, node 2 / peer 1 -> responder (hsl_role_auto)", ["general.node_id", "general.peer_id"])
-    grid_probe({"general.node_id": 1, "general.peer_id": 15, "general.link_type": "stream"},
-               lambda i, l: any("link_type stream has no data plane" in x for x in l), "general.link_type stream -> 'no data plane' line", ["general.link_type"])
+    grid_probe({"general.node_id": 1, "general.peer_id": 15, "general.link_type": "bcast"},
+               lambda i, l: any("link_type bcast has no data plane" in x for x in l), "general.link_type bcast -> 'no data plane' line", ["general.link_type"])
     grid_probe({"general.link_type": "half", "general.topology": "mesh"},
-               lambda i, l: any("general.topology mesh has no mesh" in x for x in l), "general.topology mesh -> 'no mesh' line", ["general.topology"])
+               lambda i, l: i.get("link") == "mesh node 1" and any(x.startswith("mesh node 1 started") for x in l),
+               "general.topology mesh -> the mesh node (INFO link, start line)", ["general.topology"])
+    grid_probe({"general.topology": "hub"},
+               lambda i, l: i.get("link") == "mesh node 1" and any(x.startswith("hub: HUB id=1 hub=1 nodes=3 relay=False") for x in l),
+               "general.topology hub -> the hub MAC as the hub (INFO link, start line)", ["general.topology"])
+    grid_probe({"general.topology": "hub_relay", "general.hub_nodes": 4},
+               lambda i, l: any(x.startswith("hub: HUB id=1 hub=1 nodes=4 relay=True") for x in l)
+               and i.get("hub.role", "").endswith("nodes=4 relay=on"),
+               "general.topology hub_relay + hub_nodes 4 -> relay on, 4 stations (start line, INFO hub.role)", ["general.hub_nodes"])
+    m_ = n.mark()
+    check(n.wait_log(r"hub: tx BEACON to=15 04\w\w03", 30, m_) is not None,
+          "general.hub_nodes 4 + hub_relay -> the beacon says 4 nodes, JOIN_OPEN | RELAY (args 04..03)", "", ["general.hub_nodes"])
+    grid_probe({"general.hub_id": 2},
+               lambda i, l: any(x.startswith("hub: client id=1 hub=2 nodes=4") for x in l) and i.get("hub.registered") == "no",
+               "general.hub_id 2 -> node 1 is a client of hub 2 (start line, INFO hub.registered)", ["general.hub_id"])
+    grid_probe({"general.topology": "hub", "general.hub_id": 1, "general.hub_nodes": 3, "general.link_type": "full"},
+               lambda i, l: any("needs general.modem ofdm_only, OFDM half duplex" in x for x in l),
+               "general.topology hub + link_type full -> refused (half duplex only, as MeshNode)", ["general.topology"])
+    sets(n, {"general.link_type": "half"})
     grid_probe({"general.topology": "p2p", "ofdm.snr_estimator": "percentile"}, lambda i, l: any("snr_estimator percentile" in x for x in l),
                "ofdm.snr_estimator percentile -> 'graded with mean' line", ["ofdm.snr_estimator"])
     grid_probe({"ofdm.snr_estimator": "mean", "ofdm.power_save": "True", "ofdm.carrier_db": -30},
@@ -472,12 +539,19 @@ if want("hs"):
     n.ok("AUDIO OPEN loop: loop:-20"); n.ok("POWER ON")
     time.sleep(2)
     # steady noise is the room once carrier sense follows the room floor (ofdm.carrier_margin_db, 2026-11-23): the
-    # busy channel of these probes is the old fixed threshold, margin 0
+    # busy channel of these probes is the old fixed threshold, margin 0.  They are level sense: with
+    # general.carrier_sense symbol, the default, noise is never one of our symbols and nothing here would hold
+    sets(n, {"general.carrier_sense": "level"})
     _, droom, _ = first_probe({})
     _, dbusy, _ = first_probe({"ofdm.carrier_margin_db": 0})
     _, dign, _ = first_probe({"general.ignore_busy": "True"})
     _, dthr, _ = first_probe({"general.ignore_busy": "False", "ofdm.carrier_db": -10})
     restart(n, {"ofdm.carrier_db": -55, "ofdm.carrier_margin_db": 10}, settle=0)
+    _, dsym, _ = first_probe({"general.carrier_sense": "symbol", "ofdm.carrier_margin_db": 0})
+    restart(n, {"ofdm.carrier_margin_db": 10}, settle=0)
+    check(None not in (dbusy, dsym) and dbusy > 10 and dsym < 5,
+          "general.carrier_sense symbol -> the -20 dBFS noise is not one of our symbols: the probe goes at once, margin 0 too (level: held)",
+          f"level {dbusy} s, symbol {dsym} s", ["general.carrier_sense"])
     check(None not in (dbusy, droom) and dbusy > 10 and droom < 5,
           "ofdm.carrier_margin_db 10 -> steady -20 dBFS noise is the room, the probe goes at once (0: held as busy)",
           f"margin 0 {dbusy} s, margin 10 {droom} s", ["ofdm.carrier_margin_db"])
@@ -546,6 +620,51 @@ if want("io"):
     s.sendto(b"via udp", ("127.0.0.2", 7411))
     hit = n.wait_log(r"TX CSS packet: 7 B", 10, m)
     check(hit is not None, "udp.listen_host 127.0.0.2 + listen_port 7411 -> a datagram there is transmitted", "", ["udp.listen_host", "udp.listen_port"])
+    n.stop()
+
+# 3x. the hub MAC alone on loop: (its own bursts are muted, so it never hears a client): the cycle, a page's timeout, the
+#     PORT's '@<id>:' page address
+if want("hub"):
+    n = node("hub")
+    n.ok("AUDIO OPEN loop: loop:")
+    sets(n, {"general.modem": "ofdm_only", "general.topology": "hub", "general.hub_id": 1, "general.hub_nodes": 2,
+             "ofdm.freq_lo": 200, "ofdm.freq_hi": 2700, "general.hub_cycle_s": 30})
+    m = n.mark()
+    n.ok("POWER ON")
+    b1 = n.wait_log(r"hub: tx BEACON", 20, m)
+    b2 = n.wait_log(r"hub: tx BEACON to=15 0202", 60, m)
+    gap = b2[0] - b1[0] if b1 and b2 else None
+    check(gap is not None and 29.0 < gap < 36.0, "general.hub_cycle_s 30 -> an idle hub beacons every 30 s (2 nodes: the join "
+          "window alone is ~13 s)", f"{gap and round(gap, 1)} s between beacons", ["general.hub_cycle_s"])
+    # a client with no hub on the air: its page waits for a poll that never comes, then times out
+    m = restart(n, {"general.hub_id": 2, "general.hub_page_timeout_s": 30})
+    t0 = time.time()
+    n.ok("TEXT never polled")
+    hit = n.wait_log(r"hub: page id=\d+ to=2 timed out after 30s", 45, m)
+    check(hit is not None and 25.0 < time.time() - t0 < 40.0, "general.hub_page_timeout_s 30 -> an unpolled client page fails after 30 s",
+          f"{hit[1][:60] if hit else 'no timeout line'} after {time.time() - t0:.0f} s", ["general.hub_page_timeout_s"])
+    # the PORT: '@3:' names the destination under page_addr ascii (hub_relay lets a client address a station); off: the hub
+    link = os.path.join(tempfile.mkdtemp(prefix="kp", dir="/tmp"), "m")
+    for pa, want_to in (("ascii", "3"), ("off", "2")):
+        m = restart(n, {"general.topology": "hub_relay", "serial.page_addr": pa, "serial.link_path": link, "serial.mode": "rts",
+                        "serial.autostart": "False"})
+        r = n.ctl("PORT OPEN")
+        mm = re.search(r"OK (\S+) ctl=(\S+)", r[-1])
+        if not mm:
+            fail(f"PORT OPEN: {r[-1]}")
+            break
+        sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); sk.connect(mm.group(2))
+        fd = os.open(mm.group(1), os.O_RDWR | os.O_NOCTTY)
+        os.write(fd, b"@3:hello")
+        time.sleep(0.5)
+        sk.sendall(b"RTS 1\n")
+        hit = n.wait_log(r"hub: page queued id=\d+ to=(\d+) (\d+)B", 10, m)
+        got = re.search(r"to=(\d+) (\d+)B", hit[1]).groups() if hit else None
+        check(got == (want_to, "5" if pa == "ascii" else "8"),
+              f"serial.page_addr {pa} -> '@3:hello' on the PORT is a page to {want_to}" + (" without the prefix" if pa == "ascii" else ""),
+              hit[1][:70] if hit else "no page queued", ["serial.page_addr"])
+        sk.close(); os.close(fd)
+        n.ctl("PORT CLOSE")
     n.stop()
 
 # -- 4. remote control: the GUI (no --control-port) under Xvfb, settings from its cfg file ----------------------------
@@ -677,7 +796,7 @@ if AIR and want("air"):
     # R1: half duplex with a window that holds no frame
     air, nodes, st = link("R1 half", {"general.link_type": "half", "ofdm.window_s": 2, "ofdm.guard_s": 1, "ofdm.chunk_bytes": 40})
     room = [l for nd in nodes.values() for _, l in nd.lines_since(0) if "leaves no room" in l]
-    check(any("window_s=2 guard_s=1 leaves no room for one 40-byte frame" in l for l in room),
+    check(any("window_s=2 guard_s=1 keyup_lead_s=2 leaves no room for one 40-byte frame" in l for l in room),
           "ofdm.window_s 2 + guard_s 1 + chunk_bytes 40 -> the half-duplex window is refused", (room or ["no such line"])[0][:100],
           ["ofdm.window_s", "ofdm.guard_s", "ofdm.chunk_bytes"])
     unlink(air, nodes)
@@ -738,9 +857,87 @@ if AIR and want("air"):
         fail("R2 link did not come up")
     unlink(air, nodes)
     rxs.close()
+
+    # R3: arq, both ends send, both hold one carrier score: frames play its steps at 3 carriers' bits per note and are
+    #     decoded on them; A's notes go out at 0 dB over the pilots, B's at the default 12 dB, judged on each node's own
+    #     TX capture (diag.wav_tx: over the air the room's colour and the leakage of the boosted carriers blur it)
+    import json as _json
+    score = os.path.join(AD, "score.json")
+    with open(score, "w") as f_:
+        _json.dump({"version": 1, "name": "keys", "steps": [{"notes": [n_]} for n_ in (60, 64, 67, 72, 76, 79)]}, f_)
+    air, nodes, st = link("R3 schedule", {"general.link_type": "arq", "general.sender": "both", "general.keyup_tone": "False",
+                                          "ofdm.schedule_tx": score, "ofdm.schedule_rx": score, "ofdm.schedule_step_carriers": 3},
+                          a_kv={"ofdm.schedule_boost_db": 0, "diag.wav_tx": "True", "diag.out_dir": os.path.join(AD, "diagA")},
+                          b_kv={"diag.wav_tx": "True", "diag.out_dir": os.path.join(AD, "diagB")})
+    A, Bn = nodes["A"], nodes["B"]
+
+    def spectra(x, fs):
+        # per-bin power of every burst in a capture (50 ms RMS over a tenth of the peak, 0.3 s gaps split)
+        w = fs // 20
+        e = np.sqrt(np.convolve(x * x, np.ones(w) / w, "same"))
+        on = e > 0.1 * e.max()
+        out, i = [], 0
+        while i < len(on):
+            if not on[i]:
+                i += 1
+                continue
+            j = i
+            while j < len(on) and (on[j] or (j + int(0.3 * fs) < len(on) and on[j:j + int(0.3 * fs)].any())):
+                j += 1
+            seg, k = x[i:j], (j - i) // 1024
+            if k >= 2:
+                out.append((j - i, np.mean(np.abs(np.fft.rfft(seg[:k * 1024].reshape(k, 1024) * np.hanning(1024), axis=1)) ** 2, axis=0)))
+            i = j
+        return out                                   # (length, spectrum) in time order
+
+    def note_over_pilot(x, fs):
+        # the scheduled frame (our last burst over 1 s): its 3 strongest data carriers over its pilots
+        # (occupied index % 8 == 0), dB
+        sp = [p for n, p in spectra(x, fs) if n > fs]
+        if not sp:
+            return None
+        r = sp[-1]
+        lo, hi = int(np.ceil(400 / (fs / 1024))), int(np.floor(4000 / (fs / 1024)))   # the air links run the default band
+        occ = np.arange(lo, hi + 1)
+        pil, dat = occ[(occ - lo) % 8 == 0], occ[(occ - lo) % 8 != 0]
+        return float(10 * np.log10(np.sort(r[dat])[-3:].mean() / r[pil].mean()))
+
+    if st["A"].get("ofdm.link") == st["B"].get("ofdm.link") == "up":
+        ratios = {}
+        for tx, rx, txt in ((A, Bn, "r3 from a on the score"), (Bn, A, "r3 from b on the score")):
+            m = tx.mark()
+            tx.ok(f"SEND {txt}")
+            t = time.time()
+            while time.time() - t < 90 and rx.info().get("last_rx") != txt:
+                time.sleep(1)
+            line = next((l for _, l in tx.lines_since(m) if "schedule steps" in l), "")
+            cars = [int(c) for c in re.findall(r"\] ([0-9/]+) carriers", line)[0].split("/")] if re.search(r"\] ([0-9/]+) carriers", line) else []
+            sched = rx.info().get("ofdm.link.schedule", "")
+            nf = int(re.search(r"frames on a score step (\d+)", sched).group(1)) if "frames on a score step" in sched else 0
+            check(rx.info().get("last_rx") == txt and nf >= 1, f"ofdm.schedule_tx / schedule_rx -> {tx.name}'s frame plays score steps, "
+                  f"{rx.name} decodes it on them", f"{line[:110]!r}; {rx.name} {sched}", ["ofdm.schedule_tx", "ofdm.schedule_rx"])
+            check(bool(cars) and max(cars) <= 3, "ofdm.schedule_step_carriers 3 -> each chunk on at most 3 carriers (2-bit table: "
+                  "3 carriers' bits; the default 4)", f"{cars}", ["ofdm.schedule_step_carriers"])
+        r3_up = True
+    else:
+        fail("R3 link did not come up: no schedule probes")
+        r3_up = False
+    for nd in nodes.values():                        # AUDIO CLOSE closes the TX captures (a stopped node leaves them unflushed)
+        nd.ctl("AUDIO CLOSE")
+    unlink(air, nodes)
+    if r3_up:
+        ratios = {}
+        for nm in ("A", "B"):                       # tx_<session>.wav: s16 mono after the 44-byte header
+            wavs = sorted(glob.glob(os.path.join(AD, f"diag{nm}", "**", "tx_*.wav"), recursive=True), key=os.path.getmtime)
+            x = np.frombuffer(open(wavs[-1], "rb").read()[44:], dtype="<i2").astype(np.float64) / 32768.0 if wavs else np.zeros(0)
+            ratios[nm] = note_over_pilot(x, 48000) if len(x) > 48000 else None
+        d = None if None in ratios.values() else ratios["B"] - ratios["A"]
+        check(d is not None and d > 5.0, "ofdm.schedule_boost_db 0 (A) vs 12 (B) -> the note carriers stand that much over the pilots",
+              f"notes over pilots in each TX capture: A {ratios.get('A')} dB, B {ratios.get('B')} dB", ["ofdm.schedule_boost_db"])
 elif not AIR:
     for k in ("ham.id_end_delay_s", "ofdm.retries", "ofdm.snr_margin_db", "ofdm.window_s", "ofdm.guard_s", "ofdm.chunk_bytes", "general.sender",
-              "udp.dest_host", "udp.dest_port", "ofdm.gap_s", "ofdm.hang_s"):
+              "udp.dest_host", "udp.dest_port", "ofdm.gap_s", "ofdm.hang_s", "ofdm.schedule_tx", "ofdm.schedule_rx",
+              "ofdm.schedule_step_carriers", "ofdm.schedule_boost_db"):
         NOT_PROBED.setdefault(k, "air section skipped (--no-air)")
 
 # -- coverage --------------------------------------------------------------------------------------------------------

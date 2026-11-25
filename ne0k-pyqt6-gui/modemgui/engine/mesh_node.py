@@ -81,6 +81,9 @@ BROADCAST = 0xF
 # the ACK's 2 s keyup + frame, the same again on the sender = 11-13 s.  The point-to-point 8 s default resent every
 # frame once while its ACK was still being decoded.
 MESH_ACK_WAIT_S = 15.0
+ANSWER_BEACON_S = 1.0      # a new neighbour's beacon is answered this long after (plus the id stagger)
+ANSWER_HOLD_S = 7.0        # an initiator starts no handshake this soon after its own beacon: the peer's answer (1 s,
+                           # up to 15 id steps of 0.25 s, ~2 s to decode ours) has begun by then, and carrier sense holds
 
 # BLOCKOUT_REQ/END wire bodies -- OFDM broadcast frames (MSG_BLOCKOUT_REQ/END in
 # ofdm_handshake.py), same scale as the old CSS encoding (css_modem.pack_blockout_req_payload)
@@ -179,6 +182,8 @@ class MeshNode:
         self._hold_until = 0.0
         self.neighbors: dict[int, tuple[float, float]] = {}    # node -> (snr_db, last heard)
         self.beacons_tx = 0
+        self.beacon_owed = False                  # ofdm_only: a new neighbour was heard, our answering beacon is not out yet
+        self._beacon_end = -1e9                   # when our last beacon left the radio
         self._csslock = threading.Lock()
         self._tx_carried_id: dict[str, bool] = {}
         c = self.css_cfg
@@ -299,6 +304,8 @@ class MeshNode:
                 continue
             try:
                 if self._is_initiator(dst):
+                    if self._hs_hold():           # the peer may not have heard us, or is answering our beacon
+                        continue
                     self._open_tx_link(dst)
                 elif self.mesh.phy_mode == "ofdm_only":
                     self._ensure_rx_link(dst)
@@ -734,8 +741,11 @@ class MeshNode:
             with self._lock:
                 self.csma.tx_done(time.monotonic(), max(self.mesh.tx_tail_s, self._settle_s()))
             self.beacons_tx += 1
+            self.beacon_owed = False
+            self._beacon_end = time.monotonic()
         except Exception as e:
             self.log(f"OFDM beacon tx failed: {e}")
+            self.beacon_owed = False              # never hold the handshake on a beacon that cannot go out
 
     def _ofdm_band(self) -> tuple[float, float]:
         return (self.ofdm_cfg.freq_lo, self.ofdm_cfg.freq_hi)
@@ -756,8 +766,29 @@ class MeshNode:
             if announcer != self.me:
                 self._apply_blockout_end(announcer)
         elif mtype == H.MSG_BEACON and len(body) >= 1 and body[0] != self.me:
+            new = body[0] not in self.neighbors
             self.neighbors[body[0]] = (0.0, time.monotonic())
             self.log(f"heard OFDM beacon from {body[0]}")
+            if new:
+                self._answer_beacon()
+
+    def _hs_hold(self) -> bool:
+        """An initiator's handshake waits: our answer to a new neighbour is not out (the peer may never have heard us,
+        and opens no responder), or our beacon left so recently that the peer's answer to it may still come and land on
+        our probe."""
+        return self.beacon_owed or time.monotonic() < self._beacon_end + ANSWER_HOLD_S
+
+    def _answer_beacon(self) -> None:
+        """A neighbour heard for the first time may not have heard us: our beacon may have gone out before it was
+        listening, and the next is up to beacon_max_s away.  Answer it now (after an id stagger), once per neighbour so
+        two nodes cannot ping-pong; until it is out the keeper holds our handshake, since a handshake keeps the channel
+        busy (no beacon) and a peer that never heard us opens no responder."""
+        if not (self.mesh.beacon and self.phy.has_beacon and self.mesh.phy_mode == "ofdm_only" and self.announce is None):
+            return
+        at = time.monotonic() + ANSWER_BEACON_S + (self.me % STAGGER_MOD) * self.mesh.id_slot_s * 2.5
+        with self._lock:
+            self.beacon_owed = True
+            self.rechirp.next_at = min(self.rechirp.next_at, at)
 
     def _peer_on_css(self, src: int) -> None:
         """Any CSS data/ACK from an OFDM-linked peer is proof it is back on CSS: drop our end of
@@ -832,7 +863,7 @@ class MeshNode:
                 return True
             slot_ok = (self.announce.initiator_may_start() if initiator else True) if self.announce else \
                 (self.air is None or self.air.hs_open(self.me, peer, initiator))
-            if slot_ok and (not initiator or not self._channel_busy()):
+            if slot_ok and (not initiator or (not self._channel_busy() and not self._hs_hold())):
                 return True
             if time.monotonic() >= end:
                 self.log(f"no handshake slot with {peer} within {wait:.0f}s")

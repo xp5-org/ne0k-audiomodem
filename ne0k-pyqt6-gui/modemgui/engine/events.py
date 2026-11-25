@@ -121,3 +121,11 @@ class OfdmData(Event):
     nbytes: int
     text: str
     payload: bytes = b""
+
+
+@dataclasses.dataclass(frozen=True)
+class TxRule(Event):
+    """The TX gate, engine/txrules.py: ``kind`` plan = the rules this session transmits under, at open; wait /
+    refuse = a burst held or dropped, with the reason.  Only changes are sent, never one per block."""
+    kind: str
+    message: str

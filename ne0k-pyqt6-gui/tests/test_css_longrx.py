@@ -154,6 +154,78 @@ def test_two_bursts_both_decode_and_the_second_is_seeded():
     assert h.rx.bursts == 2 and h.rx.session is not None     # two transmissions, one scanner throughout
 
 
+def test_packets_back_to_back_come_out_while_the_stream_runs():
+    """A CSS broadcast stream (css_bcast): one-frame packets 1.5 s apart.  Noise symbols in the gap read strong now and
+    then, so hang_s of weak symbols never shows and the transmission would stay open until the stream stops.  Chunk 0
+    starts a packet: each one must be handed up while the next is on the air, once, with no tier 4 re-scan."""
+    c = CssConfig(symbol_dur=0.05, node_id=2, peer_id=15)
+    tx = dataclasses.replace(c, node_id=1)
+    _, cm, _ = cl._imports()
+    import css_decoder
+    parts = [np.zeros(FS)]
+    for k in range(4):
+        parts += [cl.encode_type(tx, 15, cm.TYPE_TIME, k, cm.pack_time_payload(1000 + k)), np.zeros(int(1.5 * FS))]
+    x = np.concatenate(parts).astype(np.float32) * 0.5
+    x += np.random.default_rng(0).standard_normal(len(x)).astype(np.float32) * 0.003
+    out, lines = [], []
+    rx = CssLongRx(c, cl._info(c), cl._info(c, short=True), node_id=2, hear_own=False, log=lines.append,
+                   emit=out.append, emit_link=lambda *a: None, decoded_cls=Decoded, unpack=cm.unpack_packet,
+                   decoder_mod=lambda: css_decoder, work=cl._work, stop_event=threading.Event())
+    for i in range(0, len(x), BLOCK):
+        rx.feed(x[i:i + BLOCK], False)
+        for s in rx.scanners:
+            t = time.monotonic()
+            time.sleep(0.001)
+            while not s.q.waiting and s.is_alive() and time.monotonic() - t < 30:
+                time.sleep(0.001)
+    t = time.monotonic()
+    while len(out) < 3 and time.monotonic() - t < 10:
+        time.sleep(0.05)
+    live = [d.seq for d in out]
+    rx.stop(drain=True)
+    assert live[:3] == [0, 1, 2], (live, [l for l in lines if "css rx" in l or "tier4" in l])
+    assert sorted(d.seq for d in out) == [0, 1, 2, 3]
+    assert not any("tier4" in l for l in lines), [l for l in lines if "tier4" in l]
+
+
+@pytest.mark.parametrize("frac", [-0.2, 0.1, 0.2])
+def test_a_stream_packet_off_the_last_lattice_is_read_live(frac):
+    """Packets 1.5 s apart, each starting a fraction of a symbol off the previous one's grid, as a broadcast
+    sender's do.  After a strong burst the whitener reads most gap symbols strong, so three weak in a row may never
+    come and the cadence anchor survives the gap; the next preamble then sits off its lattice.  Its training run-in
+    vouches for it: every packet comes out live, with no tier 4 re-scan."""
+    c = CssConfig(symbol_dur=0.05, node_id=2, peer_id=15)
+    tx = dataclasses.replace(c, node_id=1)
+    _, cm, _ = cl._imports()
+    import css_decoder
+    eff = int(round(FS * c.symbol_dur * (1.0 + c.symbol_gap_frac)))
+    parts = [np.zeros(FS)]
+    for k in range(4):
+        parts += [cl.encode_type(tx, 15, cm.TYPE_TIME, k, cm.pack_time_payload(1000 + k)),
+                  np.zeros(int(1.5 * FS) + int(round(frac * eff)))]
+    x = np.concatenate(parts).astype(np.float32) * 0.5
+    x += np.random.default_rng(0).standard_normal(len(x)).astype(np.float32) * 0.003
+    out, lines = [], []
+    rx = CssLongRx(c, cl._info(c), cl._info(c, short=True), node_id=2, hear_own=False, log=lines.append,
+                   emit=out.append, emit_link=lambda *a: None, decoded_cls=Decoded, unpack=cm.unpack_packet,
+                   decoder_mod=lambda: css_decoder, work=cl._work, stop_event=threading.Event())
+    for i in range(0, len(x), BLOCK):
+        rx.feed(x[i:i + BLOCK], False)
+        for s in rx.scanners:
+            t = time.monotonic()
+            time.sleep(0.001)
+            while not s.q.waiting and s.is_alive() and time.monotonic() - t < 30:
+                time.sleep(0.001)
+    t = time.monotonic()
+    while len(out) < 3 and time.monotonic() - t < 10:
+        time.sleep(0.05)
+    live = [d.seq for d in out]
+    rx.stop(drain=True)
+    assert live[:3] == [0, 1, 2], (live, [l for l in lines if "css rx" in l or "tier4" in l])
+    assert sorted(d.seq for d in out) == [0, 1, 2, 3]
+    assert not any("tier4" in l for l in lines), [l for l in lines if "tier4" in l]
+
+
 def test_noise_only_burst_delivers_nothing():
     x = (0.02 * np.random.default_rng(5).standard_normal(20 * FS)).astype(np.float32)
     h = _Harness()
@@ -290,3 +362,78 @@ def test_a_chirp_under_loud_low_band_room_noise_decodes_once_whitened(whiten):
     rx.stop(drain=True)
     got = [(d.text, d.ok) for d in out if d.src == 1]
     assert got == ([("a", True)] if whiten else [])
+
+
+def test_flip_rescue_does_not_redeliver_a_short_beacon_through_the_main_geometry():
+    """A BEACON in the short geometry, then symbols the main scanner reads as the rest of its longer frame:
+    hdr|crc|5a|00.. with one weak symbol, so its CRC fails live and the least-confidence chase passes it.  The
+    short frame's own CRC sits inside that read; the rescue must hand up the beacon once, never a second
+    BEACON with a 3-byte payload.  The energy-ranked chase is off so the least-confidence chase reaches the
+    weak symbol."""
+    import binascii
+    c = CssConfig(symbol_dur=0.05, node_id=1, peer_id=2)
+    tx = dataclasses.replace(c, node_id=2, peer_id=1)
+    _, cm, _ = cl._imports()
+    import css_decoder
+    hdr = cm.pack_packet(2, cm.BROADCAST_ID, cm.TYPE_BEACON, 0)
+    crc = binascii.crc_hqx(b"\x00" + hdr, 0xFFFF).to_bytes(2, "big")
+    pcm = cl.encode_packet(tx, hdr + crc + b"\x5a", "flip_beacon", short=False).astype(np.float64)
+    info = json.loads(Path(cl._info(c)).read_text())
+    sps = int(FS * c.symbol_dur)
+    eff = sps + int(round(sps * c.symbol_gap_frac))
+    s0, _dirs = chirp_dirs(pcm, FS, c.f_min, c.f_max, c.symbol_dur, sps, eff)
+    k = int(info.get("training_symbols", 0)) + len(info["preamble"]) + 44     # inside the 0x5a byte
+    i = s0 + k * eff
+    seg = pcm[i:i + sps].copy()
+    pcm[i:i + sps] = 0.42 * seg - 0.58 * seg[::-1]
+    x = np.concatenate([np.zeros(2 * FS), 0.5 * pcm, np.zeros(6 * FS)]).astype(np.float32)
+    x += np.random.default_rng(0).standard_normal(len(x)).astype(np.float32) * 0.003
+    out, lines = [], []
+    rx = CssLongRx(c, cl._info(c), cl._info(c, short=True), node_id=1, hear_own=False, log=lines.append,
+                   emit=out.append, emit_link=lambda *a: None, decoded_cls=Decoded, unpack=cm.unpack_packet,
+                   decoder_mod=lambda: css_decoder, work=cl._work, dec={"mf_rescan_chase_hot": 0},
+                   stop_event=threading.Event())
+    for j in range(0, len(x), BLOCK):
+        rx.feed(x[j:j + BLOCK], False)
+    rx.stop(drain=True)
+    assert any("[main] via mf_live_flip" in l for l in lines), [l for l in lines if "css " in l]
+    got = [(d.src, d.dst, d.seq, d.type_name, bytes(d.payload)) for d in out]
+    assert got == [(2, 15, 0, "BEACON", b"")], (got, [l for l in lines if "css rx" in l])
+
+
+def test_a_flip_rescued_chunk_off_the_packets_timing_does_not_cost_the_packet():
+    """A one-chunk DATA, then 0.5 s later a main-geometry frame numbered chunk 46 with one weak symbol, so the
+    least-confidence chase passes its CRC.  Frames of one packet go out back to back, so chunk 46 of this
+    DATA would arrive 46 frame periods after chunk 0, not one: it does not belong to the packet.  The DATA
+    must come out once and whole, not be lost as a packet missing chunks 1-45."""
+    c = CssConfig(symbol_dur=0.05, node_id=1, peer_id=2)
+    tx = dataclasses.replace(c, node_id=2, peer_id=1)
+    _, cm, _ = cl._imports()
+    import css_decoder
+    sps = int(FS * c.symbol_dur)
+    eff = sps + int(round(sps * c.symbol_gap_frac))
+    data = cl.encode_bytes(tx, b"abc", 3).astype(np.float64)
+    nz = np.flatnonzero(np.abs(data) > 1e-4)
+    data = data[nz[0]:nz[-1] + 1]
+    n = 47
+    big = cl.encode_bytes(tx, bytes((7 * i + 1) & 0xFF for i in range(8 * n - 2)), 4).astype(np.float64)
+    s0, dirs = chirp_dirs(big, FS, c.f_min, c.f_max, c.symbol_dur, sps, eff)
+    per = len(dirs) // n
+    f0 = s0 + (n - 1) * per * eff
+    stray = big[f0 - (eff - sps):f0 + per * eff].copy()
+    i = (eff - sps) + (per - 88 + 44) * eff                  # a payload symbol of the last frame
+    seg = stray[i:i + sps].copy()
+    stray[i:i + sps] = 0.42 * seg - 0.58 * seg[::-1]
+    x = np.concatenate([np.zeros(2 * FS), data, np.zeros(FS // 2), stray, np.zeros(6 * FS)]).astype(np.float32) * 0.5
+    x += np.random.default_rng(0).standard_normal(len(x)).astype(np.float32) * 0.003
+    out, lines = [], []
+    rx = CssLongRx(c, cl._info(c), cl._info(c, short=True), node_id=1, hear_own=False, log=lines.append,
+                   emit=out.append, emit_link=lambda *a: None, decoded_cls=Decoded, unpack=cm.unpack_packet,
+                   decoder_mod=lambda: css_decoder, work=cl._work, dec={"mf_rescan_chase_hot": 0},
+                   stop_event=threading.Event())
+    for j in range(0, len(x), BLOCK):
+        rx.feed(x[j:j + BLOCK], False)
+    rx.stop(drain=True)
+    assert any(l.startswith("css rx chunk 46 [main] via mf_live_flip") for l in lines), [l for l in lines if "css " in l]
+    got = [(d.src, d.dst, d.seq, d.type_name, bytes(d.payload), d.ok) for d in out]
+    assert got == [(2, 1, 3, "DATA", b"abc", True)], (got, [l for l in lines if "css rx" in l or "tier" in l])

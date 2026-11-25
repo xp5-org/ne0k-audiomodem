@@ -57,7 +57,7 @@ struct cmf {
     cmf_cb  cb;
     size_t  bytes;
     int     sps, gap, sps_eff, P, fsy, train, fperiod, track, decide, seg_M, seg_trim, hist_len, refit_every;
-    int     acq_guard, confirm_slots, confirm_min, lv_syms, cad_tol, cad_max_miss, cad_reset_weak;
+    int     acq_guard, confirm_slots, confirm_min, lv_syms, cad_tol, cad_max_miss, cad_reset_weak, runin;
     int     chase_max, chase_hot, lost_syms, fold_syms, off_pos, off_neg, noffs, maxwin, chunk, crcb;
     int    *offs;
     long    rh_keep, retro_cap;
@@ -105,7 +105,7 @@ struct cmf {
     double  lv_pend;
     int     post_gap, barker_seen, last_pre_on, last_fr_on, tx_frames;
     long    last_pre_sym, fold_ok, last_fr_end;
-    unsigned char *sbits; float *sconf; int sn;           /* stream_bits / stream_confs (last P) */
+    unsigned char *sbits; float *sconf; int sn;           /* stream_bits / stream_confs (last runin + P) */
     float  *snr; int snr_n;                                /* snr_log (last fsy + P + 8) */
     unsigned char *pb; float *pc; int pn;                  /* payload_b / payload_c */
     /* the symbol in progress (phases 1..3 resume it) */
@@ -1228,9 +1228,9 @@ static double snr_back(const cmf *d, int i)      /* snr_log[-1 - i] */
 
 static void push_bit(cmf *d, int bit, double c)
 {
-    if (d->sn == d->P) {
-        memmove(d->sbits, d->sbits + 1, (size_t)(d->P - 1));
-        memmove(d->sconf, d->sconf + 1, sizeof(float) * (size_t)(d->P - 1));
+    if (d->sn == d->P + d->runin) {
+        memmove(d->sbits, d->sbits + 1, (size_t)(d->P + d->runin - 1));
+        memmove(d->sconf, d->sconf + 1, sizeof(float) * (size_t)(d->P + d->runin - 1));
         d->sn--;
     }
     d->sbits[d->sn] = (unsigned char)bit; d->sconf[d->sn] = (float)c; d->sn++;
@@ -1365,11 +1365,11 @@ ph2:
     push_bit(d, bit, c);
     if (d->state == CMF_SEARCH) {
         if (d->sn >= d->P) {
-            int i, match = 0, nstrong = 0, pre_ok, cad_ok = 1, post_ok, stale = 0;
+            int i, match = 0, nstrong = 0, pre_ok, cad_ok = 1, post_ok, stale = 0, o = d->sn - d->P;
             double m, cstr = 0.0, gate, frac;
             char why[64];
             why[0] = 0;
-            for (i = 0; i < d->P; i++) { if (d->sbits[i] == d->c.pre[i]) match++; cstr += fabs(d->sconf[i]); }
+            for (i = 0; i < d->P; i++) { if (d->sbits[o + i] == d->c.pre[i]) match++; cstr += fabs(d->sconf[o + i]); }
             m = (double)match / d->P;
             cstr /= d->P;
             gate = d->cstr_k * d->conf_bg; if (gate > 0.40) gate = 0.40; if (gate < d->cstr_floor) gate = d->cstr_floor;
@@ -1389,6 +1389,22 @@ ph2:
                 else if (labs(coff) <= d->cad_tol) cad_ok = 1;
                 else if (ck > d->cad_max_miss) { cad_ok = 1; stale = 1; }
                 else { cad_ok = 0; sprintf(why, "off_cadence k=%ld off=%+ld", ck, coff); }
+            }
+            /* mf_preamble_runin_syms: an off-lattice preamble still starts a frame when the run-in right before it is
+             * the training train, alternating at preamble confidence, and the match is the post-gap one */
+            if (!cad_ok && d->runin >= 4 && o >= d->runin && m >= d->post_gap_thr) {
+                int nalt = 0;
+                double rcs = 0.0, ralt;
+                for (i = o - d->runin; i < o; i++) {
+                    rcs += fabs(d->sconf[i]);
+                    if (i > o - d->runin && (d->sconf[i] >= 0) != (d->sconf[i - 1] >= 0)) nalt++;
+                }
+                ralt = (double)nalt / (d->runin - 1);
+                rcs /= d->runin;
+                if (ralt >= 0.9 && rcs >= gate) {
+                    dlog(d, 1, "MF_PRE_CADENCE_RUNIN sym=%ld %s runin alt=%.2f cstr=%.2f -- re-anchoring", d->sym, why, ralt, rcs);
+                    cad_ok = 1;
+                }
             }
             post_ok = !d->post_gap || m >= d->post_gap_thr;
             if (m >= d->bark_thr && cstr >= gate && cad_ok && pre_ok && !post_ok)
@@ -1420,6 +1436,42 @@ ph3:
     d->sym++;
     d->ph = 0;
     return R_CONT;
+}
+
+/* Index of the last symbol of the earliest preamble inside a lost frame's window pb/pc, or -1.  Held to the
+ * post-gap bar, since nothing vouches for its cadence: a post_gap_thr match, the confidence gate, strong symbols,
+ * and the training run-in in front of it alternating, which a sidelobe in payload chirps does not do.  A preamble
+ * whose run-in is not in the window needs a full match. */
+static int lost_window_preamble(const cmf *d)
+{
+    int j, i, n = d->pn, rn = d->runin, P = d->P, have_snr = d->snr_n >= d->pn;
+    double gate = d->cstr_k * d->conf_bg;
+    if (gate > 0.40) gate = 0.40;
+    if (gate < d->cstr_floor) gate = d->cstr_floor;
+    for (j = P - 1; j < n; j++) {
+        int o = j - P + 1, match = 0, nstrong = 0, r0, nri;
+        double m, cstr = 0.0;
+        for (i = 0; i < P; i++) { if (d->pb[o + i] == d->c.pre[i]) match++; cstr += fabs(d->pc[o + i]); }
+        m = (double)match / P;
+        if (m < d->post_gap_thr || cstr / P < gate) continue;
+        if (have_snr) {
+            for (i = 0; i < P; i++) if (snr_back(d, n - 1 - (o + i)) >= d->acq_min_snr) nstrong++;
+            if ((double)nstrong / P < d->pre_strong_frac) continue;
+        }
+        r0 = o - rn < 0 ? 0 : o - rn;
+        nri = o - r0;
+        if (rn >= 4 && nri >= 4) {
+            int nalt = 0;
+            double rcs = 0.0;
+            for (i = r0; i < o; i++) {
+                rcs += fabs(d->pc[i]);
+                if (i > r0 && (d->pc[i] >= 0) != (d->pc[i - 1] >= 0)) nalt++;
+            }
+            if ((double)nalt / (nri - 1) < 0.9 || rcs / nri < gate) continue;
+        } else if (match < P) continue;
+        return j;
+    }
+    return -1;
 }
 
 static int frame_end(cmf *d)
@@ -1504,6 +1556,22 @@ static int frame_end(cmf *d)
     d->tx_frames++;
     d->last_fr_on = 1; d->last_fr_end = d->sym + d->fe_end_d;
     d->state = CMF_SEARCH;
+    if (!d->fe_ok && d->c.lost_research) {
+        /* A lost frame's window can hold the next frame's preamble: a false lock in the payload before it (a
+         * DATA's last chirps spelling Barker) collected over it, and those symbols are never searched again.
+         * Resume COLLECT after it. */
+        int j = lost_window_preamble(d);
+        if (j >= 0) {
+            int rest = d->pn - (j + 1);
+            d->last_pre_on = 1; d->last_pre_sym = d->sym - rest; d->post_gap = 0;
+            memmove(d->pb, d->pb + j + 1, (size_t)rest);
+            memmove(d->pc, d->pc + j + 1, sizeof(float) * (size_t)rest);
+            d->pn = rest; d->frame_doubt = 0;
+            d->state = CMF_COLLECT;
+            dlog(d, 1, "MF_PREAMBLE sym=%ld in the lost frame's window (%d payload symbols already read)", d->last_pre_sym, rest);
+            ev_emit(d, CMF_EV_PREAMBLE, d->last_pre_sym, d->last_pre_sym, d->total, 0, 1, 0.0, "lost_window", 0, 0);
+        }
+    }
     return R_CONT;
 }
 
@@ -1567,7 +1635,7 @@ size_t cmf_bytes(const cmf *d) { return d ? d->bytes : 0; }
 void cmf_defaults(cmf_cfg *c)
 {
     memset(c, 0, sizeof *c);
-    c->fs = 48000; c->seg_trim = 2; c->whiten = 1; c->rescan = 1; c->prev_frame = 1; c->max_ppm = 500.0;
+    c->fs = 48000; c->seg_trim = 2; c->whiten = 1; c->rescan = 1; c->prev_frame = 1; c->lost_research = 1; c->max_ppm = 500.0;
 }
 
 /* measure_mf_noise_floor: p99 of the MF "snr" on white-noise windows.  Python draws 128 (numpy seed 0, whose
@@ -1627,6 +1695,7 @@ cmf *cmf_new(const cmf_cfg *c, const cmf_cb *cb, char *err, int errlen)
     d->gap = c->gap;
     d->sps_eff = d->sps + d->gap;
     d->P = c->npre; d->fsy = c->g.frame_symbols; d->train = c->train;
+    d->runin = d->train < 8 ? d->train : 8;
     d->fperiod = d->train + d->P + d->fsy;
     d->chunk = c->g.chunk_size; d->crcb = c->g.crc_bytes ? c->g.crc_bytes : 4;
     if (d->sps < 64) { bad(err, errlen, "css mf: symbol too short"); cmf_free(d); return 0; }
@@ -1712,8 +1781,8 @@ cmf *cmf_new(const cmf_cfg *c, const cmf_cb *cb, char *err, int errlen)
         if (!d->rsmem || rs255_init(&d->rs, d->rsmem, w, d->g.rs_parity) != 0) { bad(err, errlen, "css mf: RS init failed"); cmf_free(d); return 0; }
     }
     /* per-symbol state */
-    d->sbits = (unsigned char *)xal(d, (size_t)d->P + 4);
-    d->sconf = (float *)xal(d, sizeof(float) * (size_t)(d->P + 4));
+    d->sbits = (unsigned char *)xal(d, (size_t)(d->P + d->runin) + 4);
+    d->sconf = (float *)xal(d, sizeof(float) * (size_t)(d->P + d->runin + 4));
     d->snr = (float *)xal(d, sizeof(float) * (size_t)(d->fsy + d->P + 8));
     d->pb = (unsigned char *)xal(d, (size_t)d->fsy + 4);
     d->pc = (float *)xal(d, sizeof(float) * (size_t)(d->fsy + 4));

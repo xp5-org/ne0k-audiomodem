@@ -177,6 +177,10 @@ MSG_BEACON = 11         # mesh beacon: body = [id u8]; an ofdm_only mesh node an
 MSG_BAT_TABLES = 10     # mesh broadcast BAT round: measured tables, a report or the coordinator's confirm (see
                         # modemgui ofdm_announce.pack_tables) -- bootstrap ladder step, like BAT_REPORT
 MSG_HUB = 12            # hub & spoke MAC: body = [kind u8][from u8][to u8] + args
+MSG_IDENT = 13          # ham station ID: body = the callsign, ASCII A-Z 0-9 / -, 1..IDENT_MAX_CALL bytes, as modemgui
+                        # ident.py id_mode ofdm sends it; always the most robust step, G = 1, so the weakest receiver copies it
+IDENT_MAX_CALL = 12
+IDENT_CHARS = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/-")
 
 # Band renegotiation.  Only the RECEIVER of a probe can judge which part of the
 # spectrum actually survives a path, so each direction's band is chosen by the
@@ -409,7 +413,7 @@ def bat_rle_unpack(blob: bytes) -> bytes:
 
 _MSG_NAMES = {1: "BAT_REPORT", 2: "BAT_ACK", 3: "GO", 4: "RETRY", 5: "FIN",
               6: "BAND", 7: "ANNOUNCE", 8: "BLOCKOUT_REQ", 9: "BLOCKOUT_END",
-              10: "BAT_TABLES", 11: "BEACON", 12: "HUB"}
+              10: "BAT_TABLES", 11: "BEACON", 12: "HUB", 13: "IDENT"}
 
 
 def pack_band(lo_hz: float, hi_hz: float,
@@ -431,6 +435,22 @@ def unpack_band(body: bytes):
     if hi <= lo or hi - lo < 100:        # a band that narrow carries nothing
         return None
     return direction, float(lo), float(hi)
+
+
+def ident_body(call: str) -> bytes:
+    """MSG_IDENT body for ``call``: upper-cased, stripped.  Raises ValueError for an empty or too long callsign
+    or a character outside IDENT_CHARS."""
+    b = call.strip().upper().encode("ascii", "replace")
+    if not 1 <= len(b) <= IDENT_MAX_CALL or not set(b) <= IDENT_CHARS:
+        raise ValueError(f"callsign {call!r}: 1-{IDENT_MAX_CALL} of A-Z 0-9 / - for an OFDM ID")
+    return b
+
+
+def ident_call(body: bytes) -> str | None:
+    """The callsign in a MSG_IDENT body, None when the body is not one."""
+    if not 1 <= len(body) <= IDENT_MAX_CALL or not set(body) <= IDENT_CHARS:
+        return None
+    return body.decode("ascii")
 
 
 def crc16(data: bytes) -> int:
@@ -986,8 +1006,8 @@ HS_RL_BOOTSTRAP_STEP = 2
 #   two ends decoding on DIFFERENT carrier grids permanently, with no path back
 #   -- the one message in the protocol whose loss is unrecoverable.
 #   MSG_RETRY is the recovery path itself; if it needs recovering, nothing does.
-HS_RL_ALWAYS_ROBUST = frozenset({6, 4, 7, 8, 9})     # MSG_BAND, MSG_RETRY, MSG_ANNOUNCE, MSG_BLOCKOUT_REQ,
-                                                      # MSG_BLOCKOUT_END (all sent before any BAT exists)
+HS_RL_ALWAYS_ROBUST = frozenset({6, 4, 7, 8, 9, 13})  # MSG_BAND, MSG_RETRY, MSG_ANNOUNCE, MSG_BLOCKOUT_REQ,
+                                                      # MSG_BLOCKOUT_END (all sent before any BAT exists), MSG_IDENT
 
 
 def geometry_step_cap(msg_cfg: dict) -> int:

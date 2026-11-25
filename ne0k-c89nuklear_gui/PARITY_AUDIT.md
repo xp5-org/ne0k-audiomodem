@@ -66,9 +66,8 @@ still pointed at GIT_SRC_DIR/ne0k-audiomodem/ne0k-gui, renamed ne0k-pyqt6-gui on
 testlist failed to load, mesh_group_template._modemcfg.  Paths fixed.
 Seen on the way: a Qt initiator with serial.rx_host = its peer used to keep an rx link as well, mesh path, two
 handshakes against one peer; the test sets rx_host only on a Qt responder.  /opt/venv lacked pyqtgraph,
-requirements.txt, so the Qt app could not start: installed 0.14.0.  Not yet interop-tested: link_type oneway /
-stream / arq -- c89 has half, oneway and, since 2026-11-23, full data planes; stream / arq are handshake only there.
-full: interop-tested 2026-11-23, see 1e.
+requirements.txt, so the Qt app could not start: installed 0.14.0.  Not yet interop-tested: link_type oneway.
+full: interop-tested 2026-11-23, see 1e; stream and arq: ported and interop-tested 2026-11-23, see 1f.
 
 ## 1c. Table change during the link -- half, Qt + c89, 2026-11-22
 
@@ -154,6 +153,434 @@ Ported from Qt ofdm_link.py mode full -- the python data plane; backend cdx, the
   so there was nothing to climb back; c89's re-probe did bring 2 carriers back, gen 2, and Qt took it.  The step 5
   check was written for half.  ec with jam= not run.
 
+### 1f. Stream and arq data planes in c89 -- 2026-11-23, uncommitted
+
+Ported from Qt ofdm_link.py, logic in hs_link.c, link types picked by main.c from general.link_type:
+- stream, HSL_MODE_STREAM: _send_oneway's stream branch -- one burst per send, [len u32 BE][data][crc16 u16 BE] over
+  chunks numbered from 0, played "STREAM nB" with ident=True, so _defer_for_air first; sender initiator / responder /
+  both with the same turn-taking as oneway.  Listener: _listen(stream=True) / _stream_step / _stream_end -- bursts merged
+  over max(hang_s, 3 s), a decode every stream_poll_s from 0.2 s before the last delivered chunk, contiguous bytes handed
+  on once per poll, length and CRC at the end, the next scan from the end of the burst.  The CRC runs as bytes arrive, so
+  c89 receives any length Qt sends; one c89 send is at most HSL_MAX_SEND, 4096 B, and INFO capacity says so; Qt's is
+  MAX_CHUNKS * chunk_bytes - 6.
+- arq, HSL_MODE_ARQ: _send_arq -- stop-and-wait, pieces of 249 B, DATA after _defer_for_air, the frame then gap_s, an
+  ACK awaited ack_wait_s, resent up to `retries` times, "no ACK after N retries" fails the send; sender both: carrier
+  sense up to 30 s before each try and a resend backed off by uniform(0, 2 * gap_s + 1).  Both ends listen --
+  _listen_full / _full_rx / deliver / _on_frame: the ACK of the frame in flight, an ACK owed for every DATA frame,
+  duplicates included, sent at once without a defer, as seq = last sent, ack = next expected.
+- c89 differences: one send at a time; Qt lets several callers queue.  Log lines "rx stream start", "rx DATA seq=..",
+  "rx ACK ack=..", "retry seq=N attempt K" are c89 only; Qt keeps them as events.  Not read, so `OK stored (not
+  implemented)`: ofdm.tx_window_chunks -- the RSV1 / STA1 TX window reservation, Qt default 0, c89 always plain
+  stop-and-wait -- and the carrier schedule steps.  bcast stays handshake only.
+- Checked: build.sh strict build + LIVE SELFTEST PASS.  hs_link_regress.py: QtNode grew the Qt stream and arq planes,
+  transcribed; 18 new scenarios PASS -- stream and arq each c-qt, qt-c, c-c, qt-qt; stream-both and arq-both, sender
+  both, c-qt, qt-c, qt-qt; arq-drop c-qt, qt-c, qt-qt, the first DATA lost: 2 resends, delivered in 57-58 s on all three
+  pairs, the Qt-Qt reference to the second.  The existing 35 still pass, see the harness note below.
+- Live c89 <-> Qt, qt_interop_live.py general.link_type=stream / arq with general.sender=both: PASS both ways, c89
+  initiating and Qt initiating -- handshake up in 36 s, the message delivered each way, all four runs.
+- Found in Qt, FIXED in both the same day: with level carrier sense a stream longer than 12 s got talked over at its
+  end when sender is both.  LevelFloor hold_s, 12 s, reads a burst over the threshold that long as the room getting
+  louder, so the floor jumped to the stream's level and the peer keyed up: a 1500 B stream of 13.4 s lost its last
+  ~100 B in c-qt, qt-c and qt-qt alike.  Fix: the receiver knows better, it is decoding the peer's stream.  Once a
+  stream chunk has decoded, the capture's rx_until, Qt _Capture.rx_until and c89 hsl rxf_until, runs to the next poll
+  plus STREAM_STALL_S and is cleared at the stream's end; until then carrier sense reports busy, and the room floor gets
+  the window as a frame: LevelFloor.update(.., frame=True), no hold jump, the in-burst rise only.  Symbol carrier sense
+  had the busy answer already; the floor part matters to it too, as the fallback.
+  Tests, each failing before the fix: Qt tests/test_stream_long_carrier_sense.py -- a real Qt-Qt stream link on loop
+  buses, carrier_sense level, a 2500 B stream longer than LEVEL_HOLD_S + 2 s, the other end sending mid-stream: before
+  1276 of 2500 B arrived, after the stream whole and the reply after it; hs_link_regress.py stream-both-long-{c-qt,
+  qt-c,c-c,qt-qt}, 1500 B: before 1404 / 1436 / 1276 / 1276 of 1500 B, after all 1500.  stream-both-* keep a 900 B
+  stream for the turn-taking alone.
+- Harness, hs_link_regress.py: half-c-c failed about 1 run in 2 on HEAD as well -- the data delivered, but a table
+  switch was still unconfirmed when the tables were compared, and half confirms only on the next frame, which may never
+  come once the data is done.  Now the tables are compared only when the generations agree; otherwise the run says
+  "tables not compared: a switch still unconfirmed at the end".  8/8 PASS after, 3/6 before on both builds.
+
+### 1g. Complex-baseband OFDM link in c89 -- iq_link.c, 2026-11-23, uncommitted
+
+Ported from Qt engine/iq_link.py IqLink, ofdm_cx.py CxReceiver / CxProber and iq_phy.IqPeerLink; the DSP is libofdm's
+ofdm_cx* cores, now in both build scripts' CORES:
+- iq_link.c / .h, non-blocking: CxReceiver -- several tables + the control demodulator on one sync, held hits --
+  probe -> BAT negotiate with the PING ranging echo, selective-repeat ARQ sender -- POLL / STAT, resend runs, table from
+  the STAT, re-probe flag -- and responder -- chunk store by seq, CRC-32 delivery, _grade_table, _probe_table,
+  _adopt_rx, late BAT -> READY.  Wire format sample for sample the Qt app's.  A failed negotiation starts again 2 s
+  later, as the Qt keeper does.  Defaults = Qt iq_device_cfg(48000): band +-20160 Hz, n_fft 256, fec 2/3, 187 carriers.
+- main.c: an I/Q device on both sides -- iq:HOST:PORT or a stereo card /iq -- with ofdm_only, or the complex
+  modulation picked, runs this link instead of hs_link: raw I/Q in, complex TX queue cq_i / cq_q after the real one,
+  SEND -> iql_send, INFO ofdm.link.phy=complex ...  CSS and RobustLink on I/Q keep the analytic-signal path; the Qt
+  app runs the complex PHY on any I/Q session.  Reads general.role, ofdm.hs_timeout_s.
+- Not built: ToneExciser (IqConfig.excise, on in Qt: Qt's own RX only), LBT, PAPR clip, CW ID in the I/Q stream,
+  send_window, the mesh / hub MAC.
+- Qt fix on the way: the control port's AUDIO OPEN never switched the session to complex -- only the Open button
+  called use_iq -- so a control-port test could not reach Qt's complex PHY.  ui/control_host.py now does what the
+  button does.
+- regress/iq_link_regress.py: two C nodes, virtual time, CFO + AWGN: neg, data both ways, 12 dB SNR, a notch with
+  table update, notch-after-ctl: 5/5 PASS.  regress/qt_interop_live.py phy=iq: c89 <-> the real Qt app on the GNU
+  Radio medium, iq: cf32 48 kS/s: handshake 10-13 s at 1122 bits/sym, a message each way, PASS c89 initiating and Qt
+  initiating.  phy=iq jam=notch=-5000@20000@30,snr=26 -- every 64-QAM frame fails under the notch, QPSK control
+  survives: PASS c89 initiating and Qt initiating, a message each way through it, each end graded the other's TX down
+  (~1122 -> 867-881 bits/sym) and the sender took it, 3 rounds, no second negotiation.
+- Bug found, in Qt and copied by the port, FIXED in both: a frame no table decoded was booked against the first table
+  tried -- the one that last decoded, after a clean ARQ exchange the control demodulator -- and the grader skips
+  base-table frames, so once every data frame failed no table update ever came: live, both ends resent one frame 8
+  rounds into a notch and gave up.  Now the failure goes to the attempt with the lowest EVM, the table the cells fit.
+  Qt tests/test_iq.py test_a_failed_data_frame_is_graded_at_its_own_table_after_control_frames fails before, passes
+  after; iq_link_regress notch-after-ctl failed 8 rounds before, table update both ways after.
+- Stale native library, the TEST GAP: Qt's build/libofdm.so / libofdm32.so were from 2026-11-15, older than
+  ofdm_cxmod.c / ofdm_cxdem.c of 2026-11-18.  The old cores refused graded tables the current ones take --
+  "ofdm_cxmod_workspace rejected the geometry or bit table" on every POLL and on the table c89 sent -- and that alone
+  failed test_arq_table_update_routes_around_pinned_dead_carriers (80 frames resent, no table) and the live table
+  update.  Rebuilt the two with make: test_iq.py 29/29.  Nothing checks that a native library is newer than its
+  sources; native.load only checks that symbols exist.  To fill: a load-time or pytest check of each build/*.so
+  against its Makefile sources, failing with "stale build: make -C ne0k-pyqt6-gui".  libcssmf.so / libcssenc.so are
+  from 2026-11-15 too and were left as they are.
+- Flaky, not fixed: the live selftest's CSS packet, 0.05 s symbols at +300 ppm, was LOST 3 runs in 4 on a build from
+  the pre-port main.c as well, 1 in 4 on this one; a loss stops build.sh before it stages the bundle.
+
+### 1o. Hub & spoke (topology hub / hub_relay) and the OFDM carrier schedule -- 2026-11-25, uncommitted
+
+hub.c is HubMac (hub_mac.py) with MeshNode's HUB & SPOKE wiring; mel.c is carrier_schedule.py; main.c starts the hub MAC
+for general.topology hub / hub_relay with general.modem ofdm_only, half duplex (mode full / broadcast refused, as
+MeshNode).  A c89 node now runs as hub, relay hub or station beside Qt nodes.
+
+- Hub MAC, both roles, as Qt: BEACON / JOIN in rank slots, TRAIN then the handshake (hub initiator), BTAB (per carrier
+  the least bits of any client's hub -> client table), the hub's turn (its own pages, relayed ones, broadcasts once on
+  the broadcast table with BACK per slot, resends, BTAB before the last, unicast fallback, held while short of
+  stations), POLL / DONE turns, 3 silent polls drop a client, DLVR to the source, the client's "dropped us" and silent-hub
+  checks.  MSG_HUB 12 bodies, the [route][pid][frag] page header, msg air and slot sizes are Qt's, and so are the log
+  lines the probes read ("hub: trained with the hub", "stored for relay", "relay id=N 2->3 DELIVERED").
+- One difference on the air, none in the frames: Qt keeps a tx link and a preset rx link per peer; c89 keeps one arq link
+  (sender both) per peer, which carries both directions with its own seq / ack.  Frames to 0xF are left to a second,
+  listen-only link preset on the BTAB table (hsl_cfg.bcast_rx 2, io.bcast, never ACKed); the client's unicast link
+  ignores them (bcast_rx 1).  The hub keys a broadcast frame with hsl_send_once on a send-only link (bcast_rx 3).
+- Host side: TEXT goes to the hub (from the hub: 0xF), appconfig.mesh_dst.  The PORT pty: one buffer is one page;
+  serial.page_addr ascii parses '@<hex>:' / '@*:' (parse_page_addr) and prefixes received pages '@<origin>:'; TXDONE /
+  TXFAIL follow the page's outcome.  INFO: link = "mesh node N", link.states "<peer>/both up", hub.role / clients /
+  phase / pages / msgs.
+- Carrier schedule in the arq data plane (hs_link.c): each new DATA frame takes the next steps, one per chunk (resends
+  repeat theirs), on mel_bat's table with CE / SYNC / data on the note carriers schedule_boost_db up (mel_chunk builds
+  the boosted frame from the cores' ofdm_sym / RS / interleave, sample for sample Qt's _Boosted); window slots play
+  step first + k; ACKs and RSV1 / STA1 keep the full table.  The receiver decodes a phrase (_PhraseDem) from the step
+  after the last new frame, then the step that frame began on, then the full table; an armed window slot by slot on
+  its steps (rx_window's scheduled branch).  arq links only, mesh and hub links included; scores load at link up.
+- Fixed in Qt: the p2p arq listener (engine/ofdm_link.py _full_rx) decoded on the full table only, so a Qt p2p
+  receiver read scheduled windows (rx_window) but not scheduled DATA frames.  _full_rx now tries the step demodulators
+  first (_scheduled_rx: rx_demods_for, as the mesh shared receiver does), logs "rx frame on score steps a-b/n", and
+  falls back to the full table.  tests/test_carrier_schedule.py
+  test_p2p_arq_listener_decodes_a_scheduled_data_frame_on_its_score_steps (score at step 0 and 5) PASS; gaps_regress
+  arqsched (arq, sender both, one score, 70 B each way) PASS in qt->qt, c89->qt and qt->c89.
+- Checked:
+  - regress/mel_regress.py (new): mel_bat = CarrierScore.bat for every step over 4 geometries x 3 score kinds x 3 step
+    carrier counts x 4 tables (4264 tables), mel_chunk = CarrierScore.audio sample for sample at 0 and 12 dB (576), the
+    boosted chunk decodes on the plain demodulator (150), load_score's refusals: PASS.
+  - hs_link_regress: mel-c-c, mel-both-c-c, mel-drop-c-c (a 3 s fade), melwin-c-c PASS; arq-c-c, arqwin-c-c still PASS.
+  - regress/hub_regress.py (new, virtual time, C nodes): hub2 (join, training, client page, hub broadcast with BACK),
+    relay3 (2 -> 3 stored, forwarded, DLVR -> delivered; a hub broadcast reaches both; POLL carries hub_turn_s),
+    norelay3 (a station page refused under topology hub), sched2 (pages on score steps both ways over hub links) PASS.
+  - keys_regress: keys_read.h regenerated (163 of 189 keys read); honest / grid / hub PASS -- topology hub and
+    hub_relay start lines, hub_nodes in the beacon, hub_id makes a client, mode full refused, hub_cycle_s 30 s between
+    idle beacons, hub_page_timeout_s 30 s on an unpolled page, serial.page_addr ascii / off on the PORT.
+    Air (hs_air2, two c89 nodes, arq, both send) R3: each end's frame plays score steps and the other decodes it on them
+    (INFO ofdm.link.schedule), schedule_step_carriers 3 puts every chunk on 3 carriers, and in the TX captures
+    (diag.wav_tx) the notes stand 0.5 dB over the pilots at schedule_boost_db 0 and 9.9 dB at 12: PASS.
+  - regress/hub_interop_live.py (new): three apps on a 3-node GNU Radio medium, hub_relay, a station 2 -> station 3
+    page through the PORT ptys, then a hub broadcast to both stations.
+    PASS in every role (2026-11-25, ham band, defaults otherwise; stations trained in ~101 s each run):
+    | hub | station 2 (source) | station 3 (dest) | 2 -> 3 relayed, DLVR -> TXDONE | hub broadcast to both | total |
+    |---|---|---|---|---|---|
+    | c89 | qt | qt | 165 s | 28 s | 300 s |
+    | qt | c89 | qt | 101 s | 30 s | 237 s |
+    | qt | qt | c89 | 125 s | 28 s | 259 s |
+    The first c89-hub run relayed the page too, but Qt's serial.buffer 32 cut the 90 B page to 29 B, so the script now
+    sets serial.buffer 128 on every node.
+  - gaps_regress hub (topology hub, 2 nodes): qt->qt, c89->qt (c89 hub), qt->c89 (c89 client) PASS -- the probe 1m left
+    failing on c89.
+  - mesh_regress beacon-c-c, text-c-c still PASS; build.sh strict build, SELFTEST and LIVE SELFTEST PASS, zip staged.
+- Not ported: more than 32 pages held by one hub; a c89 client host queues one page at a time (Qt's threads queue
+  several).
+
+### 1n. Mesh MAC, ofdm_only (topology mesh) -- 2026-11-24, uncommitted
+
+mesh.c is MeshNode as the GUI runs it with general.modem ofdm_only and topology mesh: beacons on, auto_link on, no
+announce round.  main.c starts it in hs_begin in place of the point-to-point link; INFO shows Qt's rows (link = "mesh
+node N", link.states, link.neighbors "N (0 dB)") plus mesh.beacons.
+
+- Beacon: an OFDM BEACON message (hs_msg type 11, body [id]), bootstrap ladder step, levelled like a handshake message,
+  key-up lead, ident 0.  Rechirp timing: the first (id % 16) s + uniform(0, first_beacon_s) after start, then
+  beacon_max_s * uniform(0.7, 1.0); OFDM beacons carry no symbol grid, so the drift-driven interval stays at its
+  maximum, as in Qt.  Held while the channel is busy: a loud 50 ms block within 0.6 s, our TX, or a handshake of ours
+  past its listening start.
+- Receiver: mesh_rx's message path on its own capture -- level bursts over max(carrier_db, floor + margin) closed by
+  0.8 s quiet, hs_msg decode from 1.5 s before to 0.3 s after; "heard OFDM beacon from N" fills the neighbour table.
+- Keeper every 2 s: general.mesh_dst, else the best neighbour (first heard among those heard within 3 * beacon_max_s),
+  else serial.rx_host to listen for; lower id initiates (general.role overrides) once the channel is quiet, the other
+  end opens a responder.  The link is arq, sender both, ack_wait_s >= 15 s (MESH_ACK_WAIT_S); a failed link is dropped
+  and remade at the next tick.  TEXT before the link is up waits for it, up to ofdm.hs_timeout_s.
+- Answer and hold (new in Qt and c89 alike): a neighbour heard for the first time gets our beacon 1 s + (id % 16) *
+  0.25 s later, once per neighbour; an initiator starts no handshake while that answer is owed, nor within 7 s after any
+  beacon of ours (the keeper and the send path's handshake gate both).  Without it the mesh stalled two ways, both seen
+  in gaps mesh: a node that heard its peer before its own first beacon handshook at once, and since its handshake keeps
+  the channel busy it never beaconed, so the peer never opened a responder (qt->c89, and qt->qt by the same timing); and
+  a node whose only beacon aired before the peer listened was not heard again for beacon_max_s.  The hold stops the
+  peer's answer landing on our first probe (qt->qt lost a probe that way once the answer was in).
+- Not ported: more than one OFDM link per node (Qt keeps one per peer: a third node gets no link of its own), the
+  announce round, blockout, the CSMA outbox (nothing goes on it under ofdm_only), airtime windows, link idle reaping.
+- Qt, three fixes:
+  - mesh_node.py: the answer and hold above; tests/test_mesh.py
+    test_ofdm_only_answers_a_new_neighbour_before_handshaking.
+  - tests/test_mesh.py test_ofdm_only_never_beacons asserted beacons_tx == 0, from before MeshConfig.beacon sent an
+    OFDM beacon under ofdm_only.  Now test_ofdm_only_never_beacons_over_css: no CSS beacon queued, every beacon an
+    OFDM one, the control node on its own medium.
+  - ofdm_acq_c.available() cached a failed probe for good.  In gaps mesh qt->c89 the Qt node's first decode logged
+    "mesh rx: BackendUnavailable: None" (the tree is on NFS; the re-probe for the message succeeded, hence None) and
+    the c89 beacon was lost.  Only a successful load is kept now, a failure is probed again after 5 s, and require()
+    reports the failed probe's reason.  tests/test_acq_backend_retry.py.
+- Checked:
+  - regress/mesh_regress.py (new, virtual time): beacon-c-c, beacon-qt-c (Qt's beacon audio into the C node),
+    beacon-c-qt (the C beacon through try_decode_msg), beacon-busy-c-c (a carrier holds the beacon until it ends),
+    text-c-c (auto link, TEXT both ways), late-start-c-c and deaf-start-c-c (the two stalls above; both FAIL with the
+    answer switched off) PASS.
+  - gaps_regress mesh: qt->qt, c89->qt, qt->c89 PASS (beacons heard both ways, the TEXT delivered over OFDM).
+  - keys_regress --no-air PASS: general.topology mesh starts the mesh node, hub logs 'no hub'.
+  - build.sh strict build + LIVE SELFTEST PASS.
+
+### 1m. OFDM broadcast + UDP data port, arq TX windows; probes for mesh, mesh promote, hub -- 2026-11-24, uncommitted
+
+The five features left in section 7 each have a two-app probe in regress/gaps_regress.py now, with Qt as the reference:
+udpbcast, arqwin, mesh, meshpromote, hub.  Every Qt reference cell passes; the probes are the contract the c89 port
+must meet, in the same INFO keys and log lines as Qt.
+
+- Qt first, three reference bugs:
+  - udpbridge.py named an undefined `iq_link`: ofdm_broadcast with udp.bat_file set never opened (NameError).  Now
+    `not self.via_node`.  tests/test_udpbridge_bat_file.py.
+  - p2p arq with ofdm.tx_window_chunks never delivered: only the mesh shared receiver called rx_window, so the plain
+    link's _full_rx read the window's chunks (numbered 0..n-1, window bytes) as one frame, CRC fail, and the sender
+    looped on "4 chunk(s) to send again".  _full_rx hands an armed window's burst to rx_window first.
+  - rx_window searched slot 0 only in the first air + 2 s of the burst; on the air the 2 s key-up lead plus the 0.2 s
+    pre-roll put slot 0 past that, and no slot ever anchored.  The search now runs past keyup_lead_s.  The unit tests
+    built bursts with no key-up tone.  tests/test_carrier_schedule.py
+    test_p2p_listener_reads_an_armed_window_slot_by_slot carries a real key-up lead.
+- Item 1, OFDM broadcast + UDP data port, ported: hs_link.c HSL_MODE_BCAST (_bcast_tx / _listen_bcast / feed) and
+  hsl_preset (_preset_up: up on saved tables, no handshake); batstore.c bats_load_saved (udpbridge.load_bat: the two
+  tables and the config numbers); main.c: general.modem ofdm_broadcast is the broadcast carrier of the UDP port --
+  udp.role send / receive, udp.chunk_bytes, udp.sender_id, the engine config and tables from udp.bat_file (receiver:
+  the two tables swapped), the port opened at POWER ON as Qt does; udp.autostart opens it at POWER ON in the other
+  modes.  Datagrams go onto the carrier as they are, binary safe.  Differences: udp.chunk_bytes over 256 is cut to 256
+  with a log line (the c89 chunk buffers; Qt goes to 1024); chunks after the first of a keying are queued back to
+  back, so a due station ID is owed there rather than sent inline.
+- Item 2, arq TX window reservation, ported: hs_link.c rsv_step / on_rsv_ctrl / rsv_rx_window, RSV1 / STA1 as Qt's.
+  Each window chunk is led by its frame gap as encode_bytes makes it; run together with no gap, one slot per window
+  failed to sync and was streamed again.  No carrier schedule in c89: one table for every slot.
+- c89 prints `mesh rx: '...' NB` for every OFDM piece it delivers, as Qt's ModemFeed does: a long text arrives as one
+  line per frame or window, and the probes join them on both apps.
+- Checked:
+  - gaps_regress: udpbcast PASS qt->qt, c89->qt, qt->c89, 16/16 datagrams whole each; arqwin PASS all three, 600 B in
+    four 128 B windows and a 88 B one; mesh, meshpromote, hub PASS qt->qt.
+  - hs_link_regress: bcast-c-c, bcast-preset-c-c, bcast-drop-c-c (a 3 s fade: 12 chunks lost, the rest in order),
+    arqwin-c-c (six windows, nothing streamed again), arqwin-drop-c-c PASS; the existing full, half-noise, arq and
+    half scenarios still PASS after the gap-refill helper was shared with the broadcast listener.
+  - build.sh strict build + LIVE SELFTEST PASS.
+- Still c89 gaps, each failing its probe: mesh (the c89 node logs "no mesh / hub in the c89 build" and runs p2p),
+  meshpromote, hub.  The probes demand INFO link = "mesh node N" and link.neighbors naming the peer, so a p2p link
+  standing in for a mesh fails; before this, meshpromote c89->qt passed on the p2p fallback.
+
+### 1l. CSS broadcast port and css_promote_ofdm in c89 -- 2026-11-24, uncommitted
+
+- Qt first: the cssbcast reference failure of 1j was the receiver, not the probe.  A broadcast sends packets about
+  1.5 s apart, too close for the burst to end on its weak-symbol hang, so every packet joined one burst that never
+  closed.  css_longrx.py _Scanner._on_frame now splits the burst at a chunk-0 frame: it closes the old one where that
+  frame begins and opens a new one there.  The frame's strong symbols move with it; counted in the old burst they had
+  sent clean packets to the tier-4 rescan.  css_live.c sc_frame does the same.  New Qt test
+  test_packets_back_to_back_come_out_while_the_stream_runs: four TIME packets 1.5 s apart, three out live, all four by
+  drain, no tier 4.  tests/test_css_longrx.py: 13 passed.
+- cssbcast.c, the port of engine/css_bcast.py: the cssbcast.* keys, a pty like PORT, default link ~/bcast0, and
+  <link>.ctl with PLL / TIMELOCK / RX lines.  The sender sends text in packets of text_bytes and a TIME packet every
+  time_every; TIME carries the UTC second its last chirp ends on and is keyed so it ends on that second.  The receiver
+  joins at the first whole packet, counts seq gaps, takes the time lock from TIME and sends the text to the pty.  BCAST
+  OPEN / CLOSE, or cssbcast.autostart at POWER ON.  It runs on the CSS modem only, with the data ports closed, as in
+  Qt.  Not ported: TX path latency correction, which Qt does not have either.
+- promote.c, the p2p paths of mesh_node.py phy_mode css_then_ofdm: OFDM_HS_REQ over CSS, the CSS ACK, then an arq
+  OFDM link with sender both, via hs_link.  Fallback to CSS DATA with data_retries when the REQ goes unanswered, the
+  handshake fails or the OFDM data goes unACKed.  auto_link trains the link at POWER ON and again after a drop; a CSS
+  DATA or ACK from the peer while linked drops it.  Every CSS packet goes through a port of mesh_mac.py Csma: DIFS,
+  backoff frozen while busy, ACKs after the id stagger.  Keys: general.auto_link, slot_s, cw_slots, cw_max_slots,
+  ack_stagger_s.  Not ported: beacons, the neighbour table, the passive OFDM detector, airtime windows, blockout,
+  topologies other than p2p.  INFO gains last_rx.phy and promote=.
+- c89 fix found on the way: c89 heard Qt's REQ but never released its ACK.  Its CSS carrier sense read busy the whole
+  time: the receivers ran behind the band filter, which lifted the chirp tracker's quiet score on the medium's noise
+  from 0.055 to 0.09.  One spike at start latched it over 0.12, and 0.09 never fell below the off threshold.  In CSS
+  mode the receivers and the promote OFDM link now hear the unfiltered stream, as Qt's do; the level meter keeps the
+  filter.  Found with a capture from the GR medium and the tracker run offline.
+- gaps_regress cssbcast and promote: qt->qt, c89->qt, qt->c89 all PASS.  The full run on the final binary failed
+  three cells with a Qt sender or receiver: in cssbcast qt->qt and qt->c89 both receivers lost the same DATA packet
+  from the Qt sender, and in promote qt->qt the Qt receiver logged the OFDM data and then logged nothing more, with
+  its audio still streaming.  The rerun of both sections passed all six cells.
+- The lost cssbcast DATA packet was a receiver bug shared by both apps, not the Qt sender.  The MF frame-cadence
+  guard keeps the last preamble's lattice until 3 weak symbols in a row, but after a strong burst the whitener reads
+  most noise symbols as strong, so a 1-2 s gap between broadcast packets often never resets it.  The next packet's
+  preamble lands at an arbitrary sub-symbol offset and is rejected as MF_PRE_CADENCE_REJECT.  Fix in css_decoder.py
+  and css_mfrx.c: an off-cadence or early preamble with match >= post_gap_thr is accepted and re-anchors the lattice
+  when the last min(train, 8) stream symbols before it alternate in sign >= 0.9 with mean |conf| >= the strong gate,
+  logged MF_PRE_CADENCE_RUNIN; key mf_preamble_runin_syms, 0 turns it off.  Phase sweep, 4 TIME packets with
+  1.0/1.5/2.0/3.0 s gaps at 10 sub-symbol offsets: Qt 13 of 40 cells lost a packet before, 0 after; c89 10 of 40
+  before, 0 after.  Corpus replay, 282 units: identical with the rule off and on.  Qt test_css_longrx 16 passed,
+  with test_a_stream_packet_off_the_last_lattice_is_read_live new.  gaps cssbcast: 3 of 3 PASS.
+- The promote "Qt receiver: the text never arrived" failures, about 1 in 5 cells with a Qt receiver, were a lost log
+  line, not lost data.  The Qt engine silenced the reference DSP modules with contextlib.redirect_stdout, which swaps
+  sys.stdout for the whole process.  The receiver delivers the text, then encodes its ACK under that redirect; when the
+  UI thread's 33 ms poll printed "mesh rx: '...'" inside that window, the line went into the StringIO and the harness,
+  which greps the log, never saw it.  Overlapping redirects on two threads, CSS encode and carrier_schedule ran
+  without the OFDM DSP lock, could also leave sys.stdout on a dead buffer for the rest of the run.  Fix in the Qt app:
+  engine/quietio.py capture() diverts only the calling thread's writes; ofdm_link, css_link and carrier_schedule use
+  it, tests/test_quietio.py fails under redirect_stdout semantics.  Found with SIGUSR1 stack dumps, now registered by
+  cli.main, and per-hop trace prints: the window queued the event and the bridge's own print vanished too.  The
+  session also logs "session: event queue full, dropped <type>" now, instead of dropping silently.
+- build.sh: strict, no warnings, SELFTEST and LIVE SELFTEST PASS; the CSS packet at -301 ppm decoded, after it was
+  LOST 4 of 4 in 1k.  One run, so not counted as fixed.  keys_regress: c89 reads 141 of 189 keys; cssbcast.* and the
+  promote keys are listed with gaps_regress as their probe.
+
+### 1k. CALIBRATE and signal carrier sense in c89 -- 2026-11-24, uncommitted
+
+- CALIBRATE NOISE [secs] | SELF | LISTEN [secs] | SEND  [band=lo-hi] [css=lo-hi] -- calib.c, the port of
+  engine/calibrate.py: the same probe (sync chirp, seven multitone level steps, the AGC jump, three log sweeps, the
+  closing chirp) and the same analysis and rows, cal.ok / cal.step-42 .. / cal.band.* / cal.ceiling.* / cal.rec_* /
+  cal.verdict.  It runs in the background as RANGE does: recording counts RX samples, the reply comes when it ends.
+  VOLUME, the OS volume sweep of volcal.py, is not ported and says so; the mixer rows Qt appends are not either.
+- The probe's tone slots and phases come from numpy's default_rng(5) / (7) / (11).  nprng.c is that generator in C89:
+  SeedSequence, PCG64 on 32-bit limbs, random(), and Generator.choice(replace=False), which numpy 2.x does with Floyd's
+  algorithm on Lemire draws up to 10000 items.  Checked bit for bit against numpy 2.5.3, on 64- and 32-bit builds.  A
+  Qt host on an older numpy that picks differently would build a different probe; that is a Qt-side hazard too.
+- regress/calib_regress.py: the C probe equals make_probe() at 48 / 44.1 / 96 kHz, slots, marks and samples to 2e-9;
+  the six synthetic rooms of tests/test_calibrate.py -- clean 40 ppm, long echo, noisy, speaker drive, woofer, AGC --
+  give every row the same, numbers within one unit of the last digit; the too-short, noise-only, NOISE and LISTEN
+  split_floor paths match.  PASS.
+- gaps_regress calibrate: c89 and Qt PASS.  New pair section calair: LISTEN on one app, SEND on the other 2 s later,
+  over the GR medium -- qt->qt, c89->qt and qt->c89 all PASS, sync 73-77 dB, verdict ok.
+- Signal carrier sense -- cca.c, the port of cca.py Presence: band-pass + whitening FIR from the median noise spectrum,
+  CP autocorrelation with the narrowband reject, CAD dechirp for CSS, Goertzel tones, flags per 50 ms block.
+  fftc.c holds the FFTs: radix 2, mixed radix 2/3/5/7 for the 2400 / 2205-sample blocks and the CSS symbols, Bluestein
+  for any other length; calib.c uses its radix 2.  regress/cca_regress.py: the Qt test scenes -- the real handshake message and probe at 20 / 6 /
+  0 dB in pink noise, pink, a tone on a carrier bin, listed and unlisted lead tones, clicks, silence, CSS at 0.05 and
+  0.15 s symbols below the noise, both recorded laptop rooms with and without a message, two geometries with
+  777-sample pushes -- 7747 blocks, 0 differ from Python, same counts.  PASS.
+- hs_link uses it as Qt's _Capture does.  general.carrier_sense symbol, the default in both apps: carrier sense before
+  keying up -- DATA defer, the handshake turn, oneway turn-taking, arq -- asks the detector; level keeps the RMS over
+  carrier_db and the room floor.  general.carrier_detect signal also finds received bursts by the detector.  The room
+  floor is fed only when there is no detector, as in Qt.  hs_link feeds the detector in pushes of >= 4096 samples,
+  Qt's session CS_BATCH, so its flags trail the capture by up to 85 ms as Qt's do.  Spec as MainWindow._apply_sense: the link geometry plus
+  1024 for the messages, the key-up tone, the CW ID tone when a CW ham ID is on, sense_ofdm_thr.  INFO
+  ofdm.link.carrier now reads as Qt's carrier_state(), shown whenever there is a link, and ofdm.link.sense gives the
+  detector's stats.  So c89's default changes from level + room floor to symbol, matching Qt.
+- hs_link_regress: half-noise-sym-c-c and half-noise-sym-fixed-c-c, room noise stepping up to -45 dBFS over a -55 dBFS
+  carrier_db, PASS with symbol sense, also with carrier_margin_db 0; the same scene with level sense and margin 0
+  FAILS, as its comment says.  half-sig-c-c PASS; half-noise-c-c, half-noise-c-qt / qt-c, half-fill-c-qt, oneway-c-qt,
+  stream-c-qt, arq-c-c, full-fdd-c-c still PASS.  The Qt peer needs reedsolo: run it with the system python3.
+- gaps_regress cs now checks behaviour: after POWER ON, ofdm_only p2p on loop:, the carrier state for symbol / signal /
+  level reads exactly as Qt's -- "symbol: ofdm 1024+256 thr 0.12 tones 1000" -- and the c89 detector counts blocks.
+  c89 and Qt PASS.  batair, the live half link over the GR medium, PASS in all three pairs with symbol sense.
+- Not ported: CSS signal sense.  Qt uses cca on the CSS link only with carrier_detect signal, as its burst finder;
+  symbol carrier sense is OFDM-only there too.  general.sense_chirp_thr is read but nothing in the ofdm_only link uses it.
+- gaps_regress diag: the probe now keys an ofdm_only p2p initiator's probe instead of a CSS TEXT.  Qt routes a CSS
+  TEXT through its mesh MAC even with topology p2p, and the MAC held it past the 12 s wait: Qt's cell failed twice in a
+  row.  It also judges the longest TX WAV, since Qt may start a new one when the modem restarts, and turns the captures
+  off for the sections after it.
+- Cost: 110 s of OFDM-heavy audio through the hs_link spec -- two geometries, the key-up tone -- in 4096-sample
+  pushes takes 0.97 s of one core here, 0.9 %; with a CSS chirp in the spec 1.5 s.  The first version took 3.5 s:
+  overlap-save per small push, and Bluestein's three 8192-point FFTs for every candidate block's 2400-point spectrum.
+  The P54C build is not measured.
+- keys_regress: c89 reads general.carrier_sense / carrier_detect / sense_ofdm_thr / sense_chirp_thr now.  Its hs
+  probes for ofdm.carrier_margin_db, general.ignore_busy and ofdm.carrier_db used steady -20 dBFS noise as the busy
+  channel and FAILED once symbol became the default: noise is not our symbol, so nothing held.  They run with
+  carrier_sense level now, and a new probe covers carrier_sense itself: the same noise at margin 0 holds the probe 18 s
+  with level, not at all with symbol, 3 s from the start.  carrier_detect, sense_ofdm_thr and sense_chirp_thr are
+  listed with the regressions that cover them.  hs section PASS; the full --no-air run before the probe fix failed
+  only on those two probes, coverage passed.
+- build.sh: strict, no warnings, SELFTEST PASS.  LIVE SELFTEST: the known CSS packet at +300 ppm, section 1g, was
+  LOST in 4 of 4 runs of the final binary and 3 of 4 of an earlier binary from this change that had passed once; the
+  CSS receive path does not touch the detector.  build_i586fb.sh compiles and links the new files, then stops at its
+  ISA gate: this host has no i586 musl, MUSL_PREFIX.
+
+### 1j. The parity gaps get a test, and BAT, DIAG, the diag captures and PORT in c89 -- 2026-11-24, uncommitted
+
+- regress/gaps_regress.py runs one control-port probe per missing feature on the c89 node and on the real Qt app, Qt
+  as the reference.  One node per app on loop:: defaults, bat, diag, port, calibrate, cs.  Two nodes on the GNU Radio
+  medium, pairs qt->qt, c89->qt, qt->c89: cssbcast, promote, batair.  Before this change every c89 cell failed.
+- Fixed in c89:
+  - settings_tab.h carried a build host's scratchpad path as the diag.out_dir default; gen_settings.sh now blanks it
+    as it does the link paths, and "" means ~/modemgui-diagnostics, Qt's default.
+  - SETLEN was 48: a path in diag.out_dir, serial.link_path or udp.bat_file was cut at 47 characters.  It is 200 now;
+    the settings file, profile and reply buffers that carry a value were widened with it.
+  - loop:x, the Qt address of a loop bus, read as AWGN at atof("x") = 0 dBFS: the loop was full-scale noise.  A
+    loop: spec that does not start with a number is a bus name now, with no noise.
+  - BAT LIST / GET [peer] / PUT [name=N] <json> / CLEAR -- batstore.c, the port of engine/batstore.py.  hs_link.c records
+    each probe it measures; GET answers Qt's saved-BAT JSON, PUT checks one the way parse_saved does, writes it to
+    ne0k-bats/ and points udp.bat_file at it.  The c89 UDP port still does not load udp.bat_file, and PUT says so.
+  - diag.wav_rx / wav_tx / debug_log -- diagcap.c: session_<date>/ under diag.out_dir, rx_*.wav and tx_*.wav on one
+    timeline, the TX file padded to the RX index of each push, and debug.log.  DIAG LIST / GET, base64 chunks of up to
+    8 MiB, only from inside the folder.  diag.event_db stays not implemented: there is no SQLite in c89.
+  - PORT OPEN / CLOSE -- the NE0K_DATA data port on a pty: serial.link_path, default ~/modem0, links to the pty, and
+    <link>.ctl speaks the SerialBridge lines: RTS / STATUS in, CTS / CD / BUF / RX / TXDONE out.  serial.buffer, mode
+    rts | auto | fifo, idle_s, autostart.  serial.ack / retries are not in c89, which has no CSS ACK, so TXDONE means
+    on the air.
+- Results, c89 cells: defaults, bat, diag, port PASS; calibrate and cs FAIL, as they should until the ports below.
+  Qt: all six one-node sections PASS.  The port probe judges "on the air", CTS drop plus CAPTURE, not TXDONE: Qt's mesh
+  path waits for a mesh ACK even with serial.ack off, and on loop: nobody answers.  The diag RX and TX WAVs from loop:
+  have their burst at the same sample, 178567.
+- batair PASS in all three pairs: after a half handshake, BAT GET on either app returns the table measured from the
+  other's probe, 18 B, Qt and c89 alike.
+- promote: qt->qt PASS, over OFDM.  c89->qt: the text reaches Qt over CSS -- c89 CSS packets interoperate with Qt's
+  mesh -- but nothing promotes.  qt->c89: nothing reaches c89.  This is the css_promote_ofdm gap; it needs Qt's CSS
+  control plane, the REQ and upgrade turns in mesh_node.py, on top of hs_link.
+- cssbcast: the Qt reference fails, qt->qt on the GR medium: the sender airs HELLO and its TIME packets on schedule,
+  the receiver locks its PLL on each packet, decodes chunk 0 of the first and delivers nothing in 120 s.  That has to
+  be understood on the Qt side before a c89 port can be judged against it.  c89 has no broadcast port yet.
+- Not done, each its own piece of work:
+  - CALIBRATE, a port of calibrate.py, about 675 lines of numpy.  SEND / LISTEN between the apps need the same probe.
+    Check it against Qt on the synthetic rooms of tests/test_calibrate.py.
+  - signal carrier sense, a port of cca.py Presence: whitening FIR, CP autocorrelation, CAD dechirp, Goertzel tones.
+    The CAD FFT is one symbol, 2400 samples at 0.05 s, not a power of two.  Check it with a per-block flags regress
+    against Python.
+  - CSS broadcast port and css_promote_ofdm, above.
+- keys_regress: c89 reads diag.* and serial.* now, so they are listed with gaps_regress as their probe.  Its stream
+  probe wanted the "no data plane" line from before 1f; it checks bcast, the one link type still without a data plane.
+  Keys read since 1e / 1f had no probe and no reason.  duplex and ec_taps point to hs_link_regress full-*.  The ten
+  that no test changes are listed NOT COVERED YET: duplex_split, duplex_guard_hz, dl_frac, ratio, ec_window, the
+  reprobe_* keys and table_fall_s / rise_s.
+
+### 1i. Half-duplex capacity leaves room for the key-up lead -- both apps, 2026-11-24, uncommitted
+
+- _capacity sized a frame to window_s - 2 * guard_s, but keyup() puts the lead tone, keyup_lead_s 2 s, in front of it
+  inside the same window.  At window_s 5 / guard_s 1 both apps advertised 255 B against the ~1 s left, and any frame
+  over ~150 B ran past the peer's receive window: Qt-Qt and c89-c89 lost every full one.  Now usable = window_s -
+  2 * guard_s - lead, lead 0 with keyup_tone off -- Qt ofdm_link.keyup_lead(), shared with keyup(); c89 half_capacity,
+  which data_up now calls instead of its own copy.  The "leaves no room" lines name keyup_lead_s.
+- At the defaults, a clean loop's table gives 90-122 B per window, 255 B before.  A send over that is refused, as before.
+- Tests: hs_link_regress half-fill-{c-qt,qt-c,c-c,qt-qt}: each end sends two payloads of its own advertised capacity.
+  PASS on all four; the build before the change, half-fill-c-c: 0 of 510 B.  MSG_A is now 40 / 70 / 1 B, the 100 B one
+  is over a window now.  The QtNode model and keys_regress R1's expected line follow.  Qt tests/test_ofdm.py
+  test_payload_both_ways_binary_safe sends b.capacity bytes: it fails on the old ofdm_link.py, passes now.  All
+  half-* scenarios PASS; half-noise-c-c failed once on noise decodes, inside the window, then passed 3 of 3 runs, as did
+  the old build.  keys_regress --only air PASS.  Live qt_interop_live link_type=half sender=both, Qt initiating: PASS,
+  capacity 90 B on both ends.  build.sh: SELFTEST PASS; LIVE SELFTEST failed only on the known CSS +300 ppm flake.
+
+### 1h. One send takes 4096 B, not 200 -- main.c, 2026-11-24, uncommitted
+
+- The links took more than SEND could give them: hs_link 4096 B (HSL_MAX_SEND), iq_link 64 KB, but SEND / SENDWAIT / TEXT,
+  WRITE + RTS, a UDP datagram and the data port all stopped at RK_MAX_MSG, 200 B, the old offline demo's buffer.  Now
+  SEND_MAX = HSL_MAX_SEND for all of them -- ctl_tx, ser_line and the TCP client line hold a WRITEHEX of SEND_MAX bytes --
+  and do_sendn / live_sendn carry a length, so a WRITEHEX payload with 0x00 bytes reaches the OFDM and complex links
+  whole.  Over the limit: "ERR text too long: N B, one send takes 4096".  The 64 KB of the complex link is not reachable
+  from the control port: one command line is the limit.
+- What still caps a send, each with a log line now instead of a silent cut: CSS 509 B, CSL_MAX_PKT; the fixed-table OFDM
+  frame with no link; RobustLink refuses past its frame limit, as before; half takes one window's capacity per send,
+  hsl_send refuses more, as Qt.  The offline demo, no device, keeps cap_bytes.
+- regress/qt_interop_live.py long=N: c89 SENDs N bytes, the Qt delivery lines must add up to N -- arq and oneway hand
+  each piece on as it lands, in both apps -- and a SEND of 4097 B must get ERR.  phy=iq's jam step now sends 1800 B from
+  c89 too.  Live: phy=iq long=4000 jam=notch=-5000@20000@30,snr=26, Qt initiating: PASS -- 4000 B in one ARQ message,
+  then 1800 B each way through the notch, a table taken each way, no second negotiation.  link_type=arq sender=both
+  long=4000, c89 initiating: all 4000 B arrived, 16 x 249 + 16, but the first version of the check wanted one 4000 B
+  delivery line and failed it; with the check adding up the pieces, Qt initiating: PASS, 4000 of 4000 B.  build.sh strict build, SELFTEST and LIVE SELFTEST PASS.
+
 ### 1d. Carrier sense follows the room floor (2026-11-23, both apps)
 
 - Level carrier sense before keying up -- DATA _defer_for_air, the handshake turn, sender=both turn-taking -- uses
@@ -188,7 +615,7 @@ Ported from Qt ofdm_link.py mode full -- the python data plane; backend cdx, the
   own detector for both.  Burst gates are unchanged: with carrier_detect level, mesh receive under room noise over
   carrier_db still reads one endless burst and decodes nothing -- test_cca documents it; carrier_detect signal decodes.
 - c89 has no cca: general.carrier_sense is stored "not implemented" there and c89 stays level + room floor, the
-  fallback.  Live c89 (level + floor) <-> Qt, symbol: PASS both ways, 0 frames held.
+  fallback.  Since 1k it has: cca.c, symbol by default as in Qt.  Live c89 (level + floor) <-> Qt, symbol: PASS both ways, 0 frames held.
 - CSS LevelFloor has no hold_s, so with carrier_sense level a step up in room noise still reads busy there for
   minutes, CSS carrier sense also asks the chirp tracker.
 - Two Qt tests regressed with symbol carrier sense, HEAD passes them: test_hub::test_three_nodes_hub_relay and
@@ -224,11 +651,11 @@ Ported from Qt ofdm_link.py mode full -- the python data plane; backend cdx, the
 
 | key / feature | Qt | c89 |
 |---|---|---|
-| `general.modem` = css_promote_ofdm | CSS link that promotes to OFDM after a handshake | plain CSS, no promotion |
-| `general.modem` = ofdm_broadcast | OFDM broadcast, UDP data port | plain one-way OFDM |
+| `general.modem` = css_promote_ofdm | CSS link that promotes to OFDM after a handshake | same for p2p since 1l: REQ / ACK over CSS, arq OFDM link, CSS fallback, CSMA; no mesh topologies, beacons or OFDM detector |
+| `general.modem` = ofdm_broadcast | OFDM broadcast, UDP data port | same since 1m: broadcast carrier, roles, chunking, udp.bat_file preset; chunks capped at 256 B |
 | OFDM receive gate threshold | `ofdm.carrier_db` (-55 dBFS fixed), RMS gate always on | room floor + 8 dB, GATE command; `ofdm.carrier_db` ignored |
 | CSS power save | `css.power_save` opt-in gate, default off, threshold `css.carrier_db` + `carrier_margin_db` | opt-in gate now implemented, section 7; default stays gate-free |
-| IDENT | station ID by `ham.id_mode` (CW / binary ASCII) | same now, section 7: IDENT sends the CW / ASCII ID audio; hearing another station's ID works, section 7 |
+| IDENT | station ID by `ham.id_mode` (CW / binary ASCII / OFDM) | same now, section 7: IDENT sends the CW / ASCII / OFDM ID audio; hearing another station's ID works, section 7 and the OFDM station ID entry |
 | `css.decoder` / `css.backend` / `ofdm.backend` | select decoders / python vs C | ignored -- C only, MF receiver always |
 
 ## 4. Keys never read (120): features missing in c89
@@ -237,21 +664,21 @@ Ported from Qt ofdm_link.py mode full -- the python data plane; backend cdx, the
 |---|---|---|
 | Audio | output.sample_rate (9), output.tx_channels (11) | fixed 48000 Hz -- main.c:3067; no left/right TX choice, the Mac mono/left-only case |
 | Mode | general.channel (7), topology (19), link_type (3), role (59), sender (29), keyup_tone (10), keyup_lead_s (14), mesh_dst (1) | only p2p one-way send/receive; no key-up tone, no roles, no link types |
-| Carrier sense | general.ignore_busy (10), carrier_detect (3), sense_ofdm_thr (1), sense_chirp_thr (1) | TX never waits for a clear channel; no level/signal carrier detect selection |
+| Carrier sense | general.ignore_busy (10), carrier_detect (3), sense_ofdm_thr (1), sense_chirp_thr (1) | READ since 1k: carrier_sense symbol / level and carrier_detect signal on the OFDM link (cca.c); no CSS signal sense, so sense_chirp_thr has no effect |
 | CSS power save | css.power_save (2), carrier_db (5), carrier_margin_db (1) | see 3 |
 | OFDM handshake / probe | ofdm.wait_probe_s, wait_msg_s, hs_retries, hs_timeout_s (13), poll_s, probe_duration_s, probe_meas_syms, snr_margin_db, snr_estimator, isi_derate | no probe, no BAT, no handshake: OFDM is flat-BAT one-way only. This is why plain OFDM fails in the colored room noise -- memory: probe masks bad carriers |
-| OFDM windows / ARQ | window_s (14), guard_s (18), retries (31), gap_s (9), hang_s (18), stream_poll_s (7), ack_wait_s (12), tx_window_chunks (5) | no half-duplex windows, no ARQ, no stream mode |
+| OFDM windows / ARQ | window_s (14), guard_s (18), retries (31), gap_s (9), hang_s (18), stream_poll_s (7), ack_wait_s (12), tx_window_chunks (5) | READ since 2026-11-22/23: half windows, stream, arq -- 1f; tx_window_chunks since 1m |
 | OFDM full duplex | duplex (27), ec_taps, duplex_guard_hz, dl_frac, ratio, ec_window, duplex_split | READ since 2026-11-23 (1e): link type full, fdd and ec |
 | OFDM receive | ofdm.carrier_db (5), hear_own (20) | see 3; own-TX frames always logged as own |
-| OFDM carrier schedule | schedule_tx, schedule_rx, schedule_step_carriers, schedule_boost_db | missing |
-| Mesh | beacon, beacon_min_s, beacon_max_s, first_beacon_s, slot_s, cw_slots, cw_max_slots, ack_stagger_s, ofdm_detect, airtime_windows, auto_link, announce_* (4), hs_window_s, hs_slots, hs_guard_s | no MAC at all -- beacons, CSMA, ACK |
+| OFDM carrier schedule | schedule_tx, schedule_rx, schedule_step_carriers, schedule_boost_db | READ since 1o: arq frames and window slots on score steps, phrase receive (mel.c) |
+| Mesh | beacon, beacon_min_s, beacon_max_s, first_beacon_s, slot_s, cw_slots, cw_max_slots, ack_stagger_s, ofdm_detect, airtime_windows, auto_link, announce_* (4), hs_window_s, hs_slots, hs_guard_s | auto_link, slot_s, cw_slots, cw_max_slots, ack_stagger_s READ since 1l for css_promote_ofdm p2p, CSMA + CSS ACK; beacon, beacon_min_s, beacon_max_s, first_beacon_s, mesh_dst READ since 1n (ofdm_only mesh node); no OFDM detector, announce round or airtime windows |
 | Blockout | blockout_* (6) | missing |
-| Hub & spoke | hub_id (34), hub_nodes, hub_turn_s, hub_cycle_s, hub_page_timeout_s | missing |
-| UDP port | udp.autostart, role, bat_file, chunk_bytes (67), sender_id | only open/close + host/port; no autostart, roles, BAT file, chunking |
-| CSS broadcast | cssbcast.* (8) | missing |
+| Hub & spoke | hub_id (34), hub_nodes, hub_turn_s, hub_cycle_s, hub_page_timeout_s | READ since 1o: topology hub / hub_relay, hub or station (hub.c) |
+| UDP port | udp.autostart, role, bat_file, chunk_bytes (67), sender_id | READ since 1m: the ofdm_broadcast carrier's roles, chunking, saved-BAT preset; autostart |
+| CSS broadcast | cssbcast.* (8) | READ since 1l: cssbcast.c, pty port with TIME lock; CSS modem only |
 | Ham ID | all 12 `ham.*` keys are read now, section 7 | TX and heard-ID decoding -- no tone-keyup / OFDM tail_from check, see 7 |
-| Serial port | serial.* (9) | no virtual serial port, PORT replies ERR |
-| Diagnostics | diag.debug_log, wav_rx, wav_tx, event_db, out_dir, detail, log_serial | no diag captures; CAPTURE only |
+| Serial port | serial.* (9) | PORT pty since 1j: link_path, buffer, mode, idle_s, autostart; page_addr since 1o (hub topologies); no ack / retries, rx_host |
+| Diagnostics | diag.debug_log, wav_rx, wav_tx, event_db, out_dir, detail, log_serial | wav_rx / wav_tx / debug_log / out_dir since 1j; no event_db, detail, log_serial |
 
 ## 5. Control commands
 
@@ -261,11 +688,11 @@ Ported from Qt ofdm_link.py mode full -- the python data plane; backend cdx, the
 | POWER RESTART AUDIO DEVICES CAPTURE RANGE UDP IDENT TEXT SAVE | yes | yes -- IDENT differs, see 3 |
 | MIXER | GET / SET / MUTE / SNAPSHOT / RESTORE | all five -- SNAPSHOT / RESTORE added, section 7; not exercised on a real sound card |
 | DESCRIBE | yes | yes, added, section 7; `tip=` is empty, the Qt help texts are not in this build |
-| CALIBRATE, NOISE / SELF / LISTEN / SEND | yes | missing |
-| DIAG LIST / GET | yes | missing |
-| BAT LIST / GET / PUT / CLEAR | yes | missing |
+| CALIBRATE, NOISE / SELF / LISTEN / SEND | yes | yes since 1k, calib.c, the same probe both ways; VOLUME not ported |
+| DIAG LIST / GET | yes | yes since 1j |
+| BAT LIST / GET / PUT / CLEAR | yes | yes since 1j; udp.bat_file loaded by the broadcast carrier since 1m |
 | PROFILE LIST / SAVE / LOAD / SHOW / DELETE | yes | yes, added, section 7: `ne0k-profiles/<name>.prof`, settings + mixer volumes |
-| PORT OPEN / CLOSE | yes | replies ERR, no serial port |
+| PORT OPEN / CLOSE | yes | yes since 1j, pty + <link>.ctl |
 | BENCH, CSSBENCH, GATE, DRIFT | no | c89 only |
 
 ## 6. What this means for today's air tests
@@ -325,8 +752,7 @@ Ported from Qt ofdm_link.py mode full -- the python data plane; backend cdx, the
   general.sender, ofdm.chunk_bytes, window_s, guard_s, retries, gap_s, hang_s.  The old fixed-table OFDM receivers are
   not fed in ofdm_only any more.  Not ported: link types stream / full / arq / bcast, handshake only, the half-duplex
   station-ID window slot and _is_ident, c89 sends / hears IDs in main.c, the carrier schedule.
-  Found in Qt -- not changed, c89 does the same: _capacity ignores the 2 s key-up lead, so at window_s 5 / guard_s 1 the
-  advertised 255 B capacity overruns the peer's receive window for frames over ~150 B, Qt-Qt loses every 255 B frame.
+  Found in Qt, c89 did the same: _capacity ignored the 2 s key-up lead -- fixed in both, see 1i.
   Fixed in c89 on the way: AUDIO OPEN copied a 219-char address into the 200-byte dev_rx / dev_tx, buffer overflow abort.
 - 2026-11-22 station ID on link traffic -- Qt _play -> session.play(audio, ident) -> Identifier.wrap(inline): the hs_link
   play callback carries the ident flag, 1 for a oneway frame, 0 for handshake bursts, half window frames and a resent GO;
@@ -350,7 +776,108 @@ Ported from Qt ofdm_link.py mode full -- the python data plane; backend cdx, the
   tests/test_ofdm.py test_ham_id_on_from_the_start_does_not_break_the_handshake[oneway|half] -- link up, data delivered,
   each node sent exactly one "start" ID.  c89 regress/hs_link_live.py with ham.enabled=True: one start ID per node, with
   its first handshake burst, no other ID; live id_mode both, defaults: oneway and half PASS -- up in 54 s, data delivered.
-  Qt test_ofdm.py test_ham_id_takes_a_window_slot_and_the_peer_hears_it fails on the unpatched tree too, peer never logs
-  the ASCII ID: pre-existing, not from this change.
-- Still missing -- each is a feature, not a patch: CALIBRATE, DIAG, BAT commands; the rest of sections 3 and 4 -- OFDM
-  stream / ARQ / duplex / bcast link types, mesh MAC, hub & spoke, blockout, CSS broadcast, serial port, diag captures.
+  Qt test_ofdm.py test_ham_id_takes_a_window_slot_and_the_peer_hears_it failed on the unpatched tree too, peer never
+  logged the ASCII ID: FIXED with the OFDM station ID below.
+- OFDM station ID, 2026-11-25, uncommitted: `ham.id_mode` ofdm, in both.
+  - What there was before: CW and binary ASCII only.  The "ASCII ID" was AFSK, Bell 202 2200 / 1200 Hz, 8N1, `SYN SYN STX
+    "DE <CALL>" ETX` -- no OFDM frame, no callsign length limit beyond the c89 40-character text.  Receivers: Qt
+    Identifier.note_heard from OfdmLink._is_ident, on the oneway and full listeners only; c89 main.c id_listen / hb_end.
+    The half link never looked: _rx_window had no _is_ident, and the window-slot ID went through _play, so it sat behind
+    the 2 s key-up tone and heard_ident's mark-tone leader check failed on the tone.  That was the failing
+    test_ham_id_takes_a_window_slot_and_the_peer_hears_it.
+  - The ID frame: RobustLink message MSG_IDENT = 13 in ofdm_handshake / hs_msg.c, body = the callsign, 1-12 of
+    A-Z 0-9 / -, ident_body / ident_call, hsm_ident_body / hsm_ident_call.  It is in HS_RL_ALWAYS_ROBUST, so always
+    G = 1, about 37 bps: 7.2 s for 12 characters, 5.9 s for 6, plus the key-up lead.  Sent like ascii -- on its own,
+    behind the key-up lead tone, or in front of a frame with ascii_gap_s after it -- on the link's handshake-message
+    geometry and level, scale_hs_tx.  A callsign it cannot carry goes as binary ASCII.  c89 with no link: the page's
+    geometry, peak = ofdm.amplitude.
+  - The start ID before a handshake burst is followed by OWN_GAP_S, 1.2 s: Qt send_now marks the transmit end, c89
+    id_before 0.3 -> 1.2 s, so every receiver sees the ID as a burst of its own.
+  - Hearing it: Qt _is_ident strips a key-up lead, after_keyup, then CW / ASCII, then MSG_IDENT for a burst as long as
+    an ID; the handshake listener judges each closed burst once, _hear_ids, and an IDENT that try_decode_msg returns is
+    logged and skipped, never handed to HandshakeSM; an undecodable half window is checked too; the mesh receiver logs
+    it and keeps it from the announce round.  Logged once per capture span, _id_at: the oneway test caught the same ID
+    decoded again 46 s later.  c89: hb_end strips the key-up lead, idn_after_keyup, then idn_heard, then MSG_IDENT;
+    hs_link's attempt_rx and maybe_msg hand an IDENT to io.ident and move past it, once per capture index, id_end.
+    One log line for both listeners: the link's copy is deduplicated over its 60 s decode span.
+  - Not tested yet: the Qt mesh receiver's IDENT path; tests/test_mesh_rx.py passes, but nothing in it sends an ID.
+  - Still not ported: the half window-slot ID, _window_id.  With the default 5 s window the OFDM ID does not fit there
+    anyway; Qt sends ASCII in the slot.
+  - Tests:
+    - Qt tests/test_ident.py: test_ofdm_id_frame_carries_a_12_character_callsign_through_noise[3 callsigns], white
+      noise as loud as the signal on the ham band; test_ofdm_id_is_always_the_robust_step_and_checks_the_callsign;
+      test_identifier_ofdm_mode_keys_up_and_the_peer_logs_de_call.
+    - Qt tests/test_ofdm.py: test_ham_ofdm_id_names_each_station_before_the_handshake[oneway|half], each end logs the
+      other's ID exactly once, link up, data delivered; test_ham_id_takes_a_window_slot_and_the_peer_hears_it PASS.
+    - c89 regress/hs_msg_regress.py: MSG_IDENT in the G rule, ident_body / ident_call against Python on 9 callsigns,
+      TX waveform equal, C TX -> Py RX and Py TX -> C RX at 6 dB: PASS.
+    - c89 regress/hs_link_live.py ham.enabled=True ham.id_mode=ofdm A.ham.callsign=VK2ABC/P1234 B.ham.callsign=N0CALL,
+      oneway and half: one start ID per node, 9.2 s / 7.9 s on air, each logs the other's once: PASS.
+    - Qt <-> c89 regress/qt_interop_live.py ham.enabled=true ham.id_mode=ofdm c89.ham.callsign=VK2ABC/P1234
+      qt.ham.callsign=N0CALL, half: c89 initiates and Qt initiates both PASS, each end logs the other's ID once, data
+      both ways.
+- CSS receiver, 2026-11-25, uncommitted:
+  - Ported to css_live.c: the flip-rescue guards rec_rescued / pk_drop_misfits, which cover Qt D9 and the
+    duplicate BEACON, and the last-chunk mark, seq bit 7 with csl_cfg.last_flag.
+  - Ported to css_mfrx.c: the Qt D8 fix, css_decoder._lost_window_preamble with mf_lost_window_research.  It is
+    lost_window_preamble with cmf_cfg.lost_research, default on.  After a lost frame it searches that frame's
+    window for a real preamble and resumes COLLECT after it.
+    - Check: a harness over css_live replayed the 10 cases of Qt tests/test_css_ack_after_data.py, hi / test /
+      ping, gaps of 0.2-1.0 s, 0.15 s symbols.
+    - With the search off, the ACK is lost in the same 5 cases as in Qt.  With it on, every ACK is delivered
+      0.02-0.12 s after its end.  DATA alone gives one packet each time.
+    - css_mfrx.c builds with -std=c89 -pedantic and no warnings.  build.sh builds the app and SELFTEST passes.
+  - Fixed in css_live.c, with the same fix in Qt css_longrx (D7): the --selftest-live CSS flake.  Its first case,
+    a 6 B packet at 0.05 s and +300 ppm, was handed up only when the transmission ended.  The noise after a loud
+    frame read strong for about 3.5 s, because the whitener's median PSD was still mostly chirp.  The weak run
+    therefore started too late for the quick close, so the end fell to hang + a whole frame of weak symbols,
+    often after the selftest's 30 s wait.
+    - Before: 4 of 8 runs lost it, the same with and without the D8 port.
+    - Now: a symbol more than CSL_END_DROP_DB (10 dB) under the last frame's SNR is weak to the end rule and to
+      the chunk count.  The packet comes out 1.06 s after its frame, and the live selftest passes 7 of 7.
+  - Ported to css_live.c, Qt D6: b_errors counts only the live CRC failures that no frame read inside the failed
+    frame explains, and marks a packet errored only for a failure where its trailing chunk would be.
+    - The same counts decide tier 4.
+    - Check: a harness replay of the T3 header-only-then-DATA audio.  Before the fix, BEACON / ACK / REQ were each
+      followed by a DATA marked errored, err=2.  Now every DATA comes out with err=0.
+    - The D8 cases, the multi-chunk ladder and the selftest case come out the same as before.
+    - css_live.c builds with -std=c89 -pedantic and no warnings.
+  - Ported to css_live.c, Qt D10: other_frame_ended.  A transmission also ends after end_syms weak symbols that
+    begin within 3 symbols of where the other geometry's scanner read a frame end.  An ACK right behind a DATA kept
+    the main scanner collecting a main-length frame, so the DATA came out at the audio's end.
+    - Check: the harness replay of the test_css_ack_after_data.py audio.  Every DATA now comes out 2.5-2.6 s after
+      the ACK ends, err=0, against 6 s, the audio's end, before.  The ACKs, lone DATA, multi-chunk ladder, T3 and
+      selftest cases are unchanged.
+- Still missing -- each is a feature, not a patch: the rest of sections 3 and 4 -- the mesh beyond 1n (links to several peers, announce round), blockout, css_promote_ofdm beyond p2p, CSS signal sense, CALIBRATE
+  VOLUME.  DIAG, BAT, the serial port and the diag captures came in 1j, CALIBRATE and OFDM signal carrier sense in 1k,
+  the CSS broadcast port and p2p css_promote_ofdm in 1l, the OFDM broadcast carrier and the arq TX windows in 1m, hub & spoke and the carrier schedule in 1o;
+  regress/gaps_regress.py tracks all of them.
+
+## 8. Follow-up: ISM TX rules and the PlutoSDR connector -- Qt only, 2026-11-25
+
+Qt phase 1 is in `ne0k-pyqt6-gui/PLUTO_ISM.md`; c89 has none of it yet.  The rules live in one JSON file both GUIs read.  Parity work, in order:
+
+- **Rules data**: read `txrules/ism_rules.json` at the repo top, the same file the Qt GUI reads, at each RF open,
+  never a compiled-in table.  Same search order as Qt, see `txrules/README.md`: `MODEMGUI_TX_RULES`, then
+  `ism_rules.json` beside the executable, then the source tree.  A missing or bad file refuses RF TX with the
+  path and the error.  The reader grows from the small JSON walkers in mel.c and batstore.c; unknown keys in a
+  sub-band or access entry are errors, as in Qt.
+- **Gate**: `TxGate` -- burst = back-to-back buffers, dwell cut at a buffer boundary, window caps on the window
+  ending with the burst, off-time, margin, LBT on a calibrated channel-power history -- at the one TX queue in
+  aio.c.  `tests/test_txrules.py` cases become a `regress/txrules_regress.py` run against the c89 gate with a
+  fake clock.
+- **Pluto I/O**: an aio.c device on libiio 0.x with the same address keys, `pluto:URI,f=..,region=..`,
+  polyphase resampling to >= 2.1 MS/s, TX LO powered down while idle, and the same refusal texts.
+- **RF settings page, data driven**: the c89 Settings gets an RF / TX Rules page built at run time from
+  `txrules/rf_params.json`, found the same way as in Qt, never from `settings_tab.h`: one group per `groups`
+  entry, one row per parameter by `kind`, choices from the list or from `ism_rules.json`, values kept as text in
+  a free-form `rf` settings section and checked against each parameter's range.  So a parameter added to the file
+  needs no c89 rebuild.  `gen_settings.sh` skips the section: UI_MAP.md 6.13 writes its keys without the
+  `section.key` form.  The control port should take `rf.KEY=value` for any key the file lists.
+- **Any transmitter**: the same `;rf:` suffix on every TX address and the same keys, `f mod dev af occ eirp pout
+  ant loss atten region access fs_dbm tail hop afa`, with the same width rules: iq = rate, fm = Carson, am = 2 x af,
+  ssb = af.  The c89 I/O layer, aio.c, attaches the description, so `gr:`, `iq:`, sound cards and a libsdr AD9850
+  get the gate exactly as in Qt; `tests/test_rfhint.py` lists the cases.
+- **Control port**: INFO shows the plan line and `tx_rules_status`; `TX wait` / `TX refuse` lines in the node
+  log, matching the Qt `txrules:` lines word for word so the regressions can compare them.
+

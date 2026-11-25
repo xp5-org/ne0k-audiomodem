@@ -30,7 +30,10 @@ Every RX sample goes, as it arrives, to:
 
 Where a transmission starts and ends is the DECODER's call, not a level: it opens on chirps the matched
 filter finds (two strong symbols, a preamble or a frame) and ends after ``hang_s`` worth of weak symbols.
-Chunks are reassembled into css_modem packets by chunk number (chunk 0 starts a packet).
+Chunks are reassembled into css_modem packets by chunk number (chunk 0 starts a packet).  Bit 7 of a frame's
+seq byte marks its packet's last chunk: that chunk ends the packet, which is handed up the moment it is whole.
+With CssConfig.last_flag the network marks every packet, and one that ends without the mark was cut by a fade
+while its sender was still on the air: it is dropped, never delivered or ACKed.
 
 The short header-only frame geometry (CssConfig.short_frames) gets its own scanner, so an ACK decodes as
 it arrives too; a packet both read (the main scanner's tier 4 also tries the short geometry) is
@@ -59,6 +62,11 @@ _LOG_PREFIX = ("MF_ACQUIRE", "MF_RESCAN", "MF_FRAME_ERROR", "MF_RELOCK", "MF_FOL
 _SEED_MAX_AGE_S = 1800.0         # a measured clock older than this is not used as a seed
 _AUDIO_CAP_S = 1200.0            # tier 4 keeps at most this much of one transmission
 _OPEN_STRONG = 2                 # consecutive strong symbols that open a transmission
+# After a frame, a symbol this far under that frame's SNR is weak to the end rule and to the chunk count.  The
+# room whitener's 8 s median PSD is mostly the sender's chirp for a few seconds after a loud burst, and the noise
+# it shapes reads strong just over the floor.  The sender's next frame does not arrive 10 dB under the one just
+# read, and when the frame itself is within 10 dB of the floor the rule changes nothing.
+END_DROP_DB = 10.0
 
 
 class _QStream:
@@ -117,15 +125,35 @@ class _ArrayStream(_QStream):
 
 
 def _packets(chunks: list[dict]) -> list[dict]:
-    """Chunk records in arrival order -> packets {seq: data}: chunk 0 (or a number that goes back) starts one."""
+    """Chunk records in arrival order -> packets {seq: data}: chunk 0, a number that goes back, or any chunk after
+    a last-chunk mark starts one."""
     out: list[dict] = []
     for f in chunks:
         s = int(f["seq"])
-        if not out or s == 0 or s in out[-1]["chunks"] or s < max(out[-1]["chunks"]):
+        if (not out or s == 0 or s in out[-1]["chunks"] or s < max(out[-1]["chunks"])
+                or _last(out[-1]) is not None):
             out.append({"chunks": {}, "recs": []})
         out[-1]["chunks"][s] = bytes.fromhex(f["bytes_hex"])
         out[-1]["recs"].append(f)
     return out
+
+
+def _rescued(rec: dict) -> bool:
+    """The chunk passed its CRC only through a rescue: flipped symbols, a refit, a previous-frame or tier 4
+    re-read.  Each rescue tries many readings, so its CRC-16 pass is far weaker evidence than a clean one."""
+    return str(rec.get("source", "mf")) not in ("mf", "tier4_mf")
+
+
+def _last(p: dict) -> int | None:
+    """The chunk that carries the last-chunk mark (bit 7 of the seq byte), or None: the sender does not mark
+    (css.last_flag off) or the marked chunk was not read."""
+    marked = [int(r["seq"]) for r in p["recs"] if r.get("last")]
+    return max(marked) if marked else None
+
+
+def _seq_raw(p: dict, s: int) -> int:
+    """The seq byte chunk ``s`` went out with: its number, plus the last-chunk mark when set."""
+    return next((int(r.get("seq_raw", s)) for r in p["recs"] if int(r["seq"]) == s), s)
 
 
 def _gaps(p: dict) -> list[int]:
@@ -161,7 +189,9 @@ class _Scanner(threading.Thread):
         self._strong_run = 0
         self._weak_run = 0
         self._weak_from = 0                # symbol the current weak run started on
+        self._weak_from_g = 0              # ... and its RX index
         self._frame_end: int | None = None # symbol the last frame (read or CRC-failed) of this burst ended on
+        self._frame_snr = 0.0              # that frame's SNR, dB: the end rule's reference (END_DROP_DB)
         self.grid_sps: float | None = None
         self.symbols = 0
         self.exited = False
@@ -169,6 +199,7 @@ class _Scanner(threading.Thread):
         # this geometry's frame, run-in included: a header-only frame is far shorter than the main one
         self.frame_syms = (int(conf.get("training_symbols", 0)) + len(conf.get("preamble") or [0] * 13)
                            + int(conf.get("frame_symbols", conf.get("base_bits", 48))))
+        self.train_syms = int(conf.get("training_symbols", 0))
 
     def push(self, x: np.ndarray) -> None:
         self.pushed += len(x)
@@ -212,7 +243,8 @@ class _Scanner(threading.Thread):
     def _on_symbol(self, s: dict) -> None:
         self.grid_sps = s["grid_sps"]
         self.symbols += 1
-        if s["strong"]:
+        if s["strong"] and not (self._frame_end is not None
+                                and float(s.get("snr_db", 0.0)) < self._frame_snr - END_DROP_DB):
             self._strong_run += 1
             self._weak_run = 0
             if self.burst is None and self._strong_run >= _OPEN_STRONG:
@@ -225,6 +257,7 @@ class _Scanner(threading.Thread):
             self._weak_run += 1
             if self._weak_run == 1:
                 self._weak_from = int(s["sym"])
+                self._weak_from_g = self.base + int(s["abs"])
             if self.burst is not None and self._weak_run >= self.rx.hang_syms and self._ended(s):
                 self._close(s["abs"])
         if self.primary:
@@ -242,6 +275,11 @@ class _Scanner(threading.Thread):
         b = self.burst
         rx = self.rx
         if self._weak_run >= rx.hang_syms + self.frame_syms:
+            return True
+        if self._weak_run >= rx.end_syms and rx._other_frame_ended(self.tag, self._weak_from_g):
+            # the other geometry read a frame that ended where these weak symbols began: that frame was the
+            # transmission's last, read here through this geometry's layout (an ACK sent right behind a DATA
+            # keeps the main scanner collecting a frame far longer than the ACK, never in reach of the rule below)
             return True
         if self._frame_end is None:
             return b.preambles == 0
@@ -261,9 +299,12 @@ class _Scanner(threading.Thread):
             # frame where it ended, not where the live count stood (2026-11-19: short frames after digital
             # silence, refit_off+20, left the burst open ~7 s and the REQ/ACK late)
             self._frame_end = int(e.get("end_sym", e.get("sym", 0)))
+            self._frame_snr = float(e.get("snr_db", 0.0))
         if k == "frame_error":
             if self.burst is not None:
-                self.burst.errors.append(e)
+                # where the failed frame's preamble began and where the frame ended, RX index
+                end = self.base + int(e.get("at", self._last_abs()))
+                self.burst.errors.append(dict(e, g=end, g_pre=end - (self.frame_syms - self.train_syms) * rx.sps_eff))
             if self.primary:
                 rx.clock["state"] = "doubt"
         elif k == "rescan":
@@ -283,13 +324,32 @@ class _Scanner(threading.Thread):
 
     def _on_frame(self, f: dict) -> None:
         f = dict(f, t=time.time(), g=self.base + int(f.get("at_sample", self._last_abs())), geom=self.tag)
-        b = self._open(f["g"] - self.base)
+        self.rx._note_frame(f["g"] - (self.frame_syms - self.train_syms) * self.rx.sps_eff, f["g"], self.tag)
+        if self.primary and int(f["seq"]) == 0 and self.burst is not None and self.burst.chunks:
+            # chunk 0 starts a packet, so the chunks the open transmission holds are whole packets: close it where
+            # this frame began and open a new one for this packet.  Packets aired back to back with short gaps,
+            # a CSS broadcast stream, never show hang_s of weak symbols in a row (noise symbols in a 1.5 s gap
+            # read strong now and then), and would otherwise stay one transmission until the stream stops.
+            start = max(f["g"] - self.base - self.frame_syms * self.rx.sps_eff, self.burst.a0 - self.base)
+            moved = min(self.burst.strong, self.frame_syms)     # this frame's strong symbols, counted before it read
+            self.burst.strong -= moved
+            self._close(start)
+            b = self._open(start)
+            b.strong += moved
+        else:
+            b = self._open(f["g"] - self.base)
         b.chunks.append(f)
         rx = self.rx
         rx.log(f"css rx chunk {f['seq']} [{self.tag}] via {f.get('source', 'mf')} snr={f.get('snr_db', 0):.1f}dB "
                f"grid {rx.ppm(f.get('grid_sps')):+.1f} ppm doubt={f.get('doubt', 0)}")
         now = time.monotonic()
         rx.emit_link("lock", -1, now, now, f"chunk {f['seq']}")
+        if self.primary and f.get("last"):
+            # the marked last chunk completes its packet: hand it up now, not at the end of the transmission.
+            # The burst keeps the chunks; delivering them again at close is a duplicate the registry drops.
+            p = _packets(b.chunks)[-1]
+            if not _gaps(p):
+                rx._deliver(self, b, p)
         if not self.primary and int(f["seq"]) == 0:
             # a header-only frame is a whole packet (2 bytes, one chunk): hand it up now rather than at the end
             # of the transmission, which may be much later -- an OFDM handshake that starts right after an ACK
@@ -352,6 +412,7 @@ class CssLongRx:
         self.frame_syms = head + fsym
         self.head_syms = head
         self.crc_bytes = int(conf.get("crc_bytes", 4))
+        self.last_flag = bool(getattr(cfg, "last_flag", False))   # a packet without a marked last chunk is cut
         self.short_chunk = int(json.loads(Path(info_short).read_text())["chunk_size"]) if info_short else 0
         train = int(conf.get("training_symbols", 0))
         self.frame_s = self.frame_syms * self.sps_eff / self.fs
@@ -385,6 +446,8 @@ class CssLongRx:
         self._audio_lock = threading.Lock()
         # packets delivered recently, so the short scanner and tier 4 never hand the same one up twice
         self._delivered: collections.deque = collections.deque(maxlen=64)
+        self._frame_pre: collections.deque = collections.deque(maxlen=256)   # preamble start of every frame read
+        self._frame_ends: collections.deque = collections.deque(maxlen=64)   # (RX index it ended at, geometry)
         self._fin_q: queue.Queue = queue.Queue()
         self._fin = threading.Thread(target=self._finisher, name="css-fin", daemon=True)
         self._fin.start()
@@ -530,8 +593,31 @@ class CssLongRx:
         # burst to close held DATA back for as long as an OFDM exchange kept that burst open.)
         self._fin_q.put((sc, b, audio))
 
+    def _note_frame(self, pre: int, end: int, tag: str) -> None:
+        with self._audio_lock:
+            self._frame_pre.append(pre)
+            self._frame_ends.append((end, tag))
+
+    def _other_frame_ended(self, tag: str, g: int) -> bool:
+        """A frame read by a scanner other than ``tag`` ended within 3 symbols of RX index ``g``."""
+        m = 3 * self.sps_eff
+        with self._audio_lock:
+            return any(t != tag and abs(e - g) <= m for e, t in self._frame_ends)
+
+    def _errors(self, b: _Burst) -> list[dict]:
+        """The transmission's live CRC failures that no frame accounts for.  A frame read by either scanner whose
+        preamble starts inside a failed frame's span is what the failed read was: a header-only frame read through
+        the main geometry, which locks on the same preamble, or the real frame the decoder found in a lost frame's
+        window.  The frame before it ends where it starts and the frame after it starts after it ends, so neither
+        counts."""
+        m = 3 * self.sps_eff
+        with self._audio_lock:
+            pres = list(self._frame_pre)
+        return [e for e in b.errors if "g" not in e
+                or not any(e["g_pre"] - m <= q <= e["g"] - m for q in pres)]
+
     def _want_tier4(self, b: _Burst, pkts: list[dict]) -> bool:
-        if b.errors or any(_gaps(p) for p in pkts):
+        if self._errors(b) or any(_gaps(p) for p in pkts):
             return True
         expected = b.strong // max(1, self.frame_syms)
         if not pkts:
@@ -597,11 +683,11 @@ class CssLongRx:
                     break
                 continue
             b.tier4_added += self._merge(pkts, _packets(got))
-            if not any(_gaps(p) for p in pkts) and b.tier4_added >= len(b.errors):
+            if not any(_gaps(p) for p in pkts) and b.tier4_added >= len(self._errors(b)):
                 break
         self.log(f"css mf[{sc.tag}]: tier4 re-scan of {len(x) / self.fs:.0f}s in {time.perf_counter() - t:.1f}s: "
                  f"{sum(len(g) for g in found)} chunk(s) read, live had {len(b.chunks)}, "
-                 f"{len(b.errors)} failed live")
+                 f"{len(self._errors(b))} failed live")
 
     @staticmethod
     def _merge(pkts: list[dict], batch: list[dict]) -> int:
@@ -628,21 +714,53 @@ class CssLongRx:
         with self._audio_lock:
             return any(g1 >= a0 - tol and g0 <= a1 + tol for g0, g1, _ in self._delivered)
 
-    def _unpad_short(self, seq: int, data: bytes) -> bytes:
+    def _unpad_short(self, seq: int, data: bytes, rescued: bool = False) -> bytes:
         """A header-only frame read through the main (longer) geometry: its data, its own CRC, then the
         silence after it as zero bytes -- and a zero CRC field, which a CRC-16 with no final XOR passes
         (the residue of data|crc(data) is 0 and zeros keep it there).  So the main scanner reads every
         ACK / REQ as hdr|crc|00..: give it back the header the sender sent, or the two scanners hand up
-        two different packets for one transmission (2026-11-19: REQs acked twice, ACKs missed)."""
+        two different packets for one transmission (2026-11-19: REQs acked twice, ACKs missed).
+
+        ``rescued``: the chunk passed its CRC only through a rescue (flipped symbols, a refit, a re-scan).
+        Then the bytes after the short frame need not be zero: the rescue tries many readings of the noise
+        after it and one may pass the main CRC, so a valid short frame at its head is that short frame.  A
+        genuine long frame carries a valid short CRC there at a rate of 2^-16, below the rescue's own."""
         n, k = self.short_chunk, self.crc_bytes
-        if len(data) <= n + k or any(data[n + k:]):
+        if len(data) <= n + k or (any(data[n + k:]) and not rescued):
             return data
         h = bytes([seq & 0xFF]) + data[:n]
         crc = (binascii.crc_hqx(h, 0xFFFF).to_bytes(2, "big") if k == 2
                else (zlib.crc32(h) & 0xFFFFFFFF).to_bytes(4, "big"))
         return data[:n] if data[n:n + k] == crc else data
 
+    def _misfits(self, sc: _Scanner, p: dict) -> list[dict]:
+        """Rescued chunks whose arrival does not fit their number.  A packet's frames go out back to back, so
+        chunk s arrives (s - r) frame periods after chunk r; a clean chunk of the packet is the reference.  A
+        rescue's false CRC pass on the next transmission's audio carries a number unrelated to its time."""
+        clean = [r for r in p["recs"] if not _rescued(r) and "g" in r]
+        if not clean:
+            return []
+        ref = clean[0]
+        period = sc.frame_syms * self.sps_eff
+        out = []
+        for r in p["recs"]:
+            if not _rescued(r) or "g" not in r:
+                continue
+            span = (int(r["seq"]) - int(ref["seq"])) * period
+            if abs(int(r["g"]) - int(ref["g"]) - span) > period / 2 + 1e-3 * abs(span):
+                out.append(r)
+        return out
+
     def _deliver(self, sc: _Scanner, b: _Burst, p: dict) -> None:
+        for r in self._misfits(sc, p):
+            s = int(r["seq"])
+            self.log(f"css mf[{sc.tag}]: chunk {s} via {r.get('source')} dropped: it arrived "
+                     f"{(int(r['g']) - b.a0) / self.fs:.1f}s into the transmission, off the packet's frame timing")
+            p["recs"].remove(r)
+            if not any(int(q["seq"]) == s for q in p["recs"]):
+                p["chunks"].pop(s, None)
+        if not p["chunks"]:
+            return
         gaps = _gaps(p)
         now = time.monotonic()
         if gaps:
@@ -650,8 +768,16 @@ class CssLongRx:
                 self.log(f"css mf[{sc.tag}]: tier5 packet lost: chunks {gaps} missing of 0..{max(p['chunks'])}")
                 self.emit_link("err", -1, now, now, f"chunk loss {gaps}")
             return
+        if self.last_flag and _last(p) is None:
+            # the network marks last chunks, so a packet without one was cut: its sender was still on the air
+            if sc.primary:
+                self.log(f"css mf[{sc.tag}]: tier5 packet cut: chunks 0..{max(p['chunks'])} read, "
+                         f"no last-chunk mark")
+                self.emit_link("err", -1, now, now, f"packet cut after chunk {max(p['chunks'])}")
+            return
         if self.short_chunk and len(p["chunks"]) == 1:
-            p["chunks"] = {s: self._unpad_short(s, d) for s, d in p["chunks"].items()}
+            rescued = any(_rescued(r) for r in p["recs"])
+            p["chunks"] = {s: self._unpad_short(_seq_raw(p, s), d, rescued) for s, d in p["chunks"].items()}
         raw = b"".join(p["chunks"][s] for s in sorted(p["chunks"]))
         # strip the zero padding after the payload, never the 2-byte header: a BEACON (type 0) with seq 0 has
         # a 0x00 second header byte, and stripping it left 1 byte -> "did not form a packet" (2026-11-21:
@@ -672,10 +798,13 @@ class CssLongRx:
             if any(k == key and h1 >= g0 - tol and h0 <= g1 + tol for h0, h1, k in self._delivered):
                 return                     # the other geometry's scanner / tier 4 already handed it up
             self._delivered.append((g0, g1, key))
-        # a live CRC failure that tier 4 did not make up for may be a trailing chunk (no gap shows it):
-        # the packet is delivered, marked errored (tier 5), never silently short.  The short scanner's
-        # failures are the long frames it cannot read, not losses.
-        unresolved = max(0, len(b.errors) - b.tier4_added) if sc.primary else 0
+        # a live CRC failure that tier 4 did not make up for may be this packet's trailing chunk (no gap shows
+        # it): the packet is delivered, marked errored (tier 5), never silently short.  Only a failure where
+        # that chunk would be counts -- a frame period after the packet's last chunk -- never one elsewhere in
+        # the transmission.  The short scanner's failures are the long frames it cannot read, not losses.
+        F = self.frame_syms * self.sps_eff
+        mine = [e for e in self._errors(b) if "g" not in e or g1 < e["g"] <= g1 + F + 3 * self.sps_eff]
+        unresolved = max(0, len(mine) - b.tier4_added) if sc.primary else 0
         snr = float(np.mean([r.get("snr_db", 0.0) for r in recs]))
         grid = recs[-1].get("grid_sps") or b.grid_sps
         if pk["src"] != self.node_id and grid:

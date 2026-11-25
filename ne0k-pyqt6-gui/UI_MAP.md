@@ -292,6 +292,7 @@ Section `css` — config class `CssConfig`; preset combo: custom, Fast, POC, Rob
 |---|---|---|---|---|---|
 | Payload bytes per frame | `css.chunk_size` | QSpinBox | 8 | 1..255 |  |
 | Short header-only frames | `css.short_frames` | QCheckBox | True |  | Send ACKs and beacons (2-byte packets) as 2-byte frames, and listen for them: 15.5 s instead of 23 s at 0.15 s symbols.  Every station must have it on. |
+| Mark the last chunk | `css.last_flag` | QCheckBox | False |  | Set bit 7 of the last frame's chunk number, and treat a packet that ends without it as cut: no delivery, no ACK.  Every station reads the mark already; turn it on everywhere at once. |
 | Frame check bytes | `css.crc_bytes` | QSpinBox | 2 | 2..4 | 4 = CRC-32, 2 = CRC-16.  CRC-16 is 16 chirps, 2.4 s at 0.15 s symbols, shorter per frame; the packet header still has to make sense on top.  Every station must use the same value. |
 | Differential encoding | `css.diff_encode` | QCheckBox | True |  | Survives a constant phase offset. |
 | Reed-Solomon t | `css.rs_t` | QSpinBox | 0 | 0..32 | Correctable bytes per frame, 0 = off. |
@@ -572,7 +573,7 @@ Section `ham` — config class `HamConfig`
 |---|---|---|---|---|---|
 | Ident mode | `ham.ident_mode` | QComboBox | ham | ham, numeric | ham = alphanumeric callsign and CW announce timers.  numeric = regular mode: only the 0-15 node / peer ids, CSS and OFDM pages, identify stations; nothing is announced. |
 | Identify this station | `ham.enabled` | QCheckBox | False |  | Transmit the callsign as set below. |
-| Callsign | `ham.callsign` | QLineEdit |  |  | Sent as 'DE '. |
+| Callsign | `ham.callsign` | QLineEdit |  |  | Sent as 'DE '.  ID mode ofdm takes 1-12 of A-Z 0-9 / -. |
 
 **Timers**
 
@@ -585,7 +586,7 @@ Section `ham` — config class `HamConfig`
 
 | Label | key | Widget | Default | Choices / range | Help |
 |---|---|---|---|---|---|
-| ID mode | `ham.id_mode` | QComboBox | cw | cw, ascii, both | cw = Morse beeps after the frame.  ascii = binary-coded ASCII, AFSK, in front of the framing.  both = ascii in front, cw after. |
+| ID mode | `ham.id_mode` | QComboBox | cw | cw, ascii, both, ofdm | cw = Morse beeps after the frame.  ascii = binary-coded ASCII, AFSK, in front of the framing.  both = ascii in front, cw after.  ofdm = an OFDM frame of its own at the most robust RobustLink rate, about 37 bps, callsign up to 12 characters, for OFDM links. |
 | ID level | `ham.id_amplitude` | QDoubleSpinBox | 0.3 | 0.01..1 step 0.05 | Peak amplitude of the ID audio, 0..1. |
 
 **CW**
@@ -673,3 +674,50 @@ Section `diag` — config class `DiagConfig`
 | Event log detail | `diag.detail` | QComboBox | detailed | basic, detailed | basic = one short line per packet; detailed = SNR, frame and RS error counts too. |
 | Log serial port activity | `diag.log_serial` | QCheckBox | True |  | Put the virtual serial port's tx/rx lines in the log. |
 
+### 6.13 RF / TX Rules -- tab `rf`
+
+Built when the dialog opens from `txrules/rf_params.json`, not from a config dataclass, and stored as the free-form settings section rf.  A parameter added to that file appears here, parses in the ;rf: address suffix and is saved, with no rebuild of either GUI; the rows below are the shipped file's.  Keys are written without a section prefix so gen_settings.sh never compiles them into the C89 table.
+
+Above the groups: **Describe the TX device here** check box; below them the transmitter description the session gets, as an ;rf: suffix, and the problems that keep OK from closing the dialog.
+
+**Rules**
+
+| Label | rf key | Kind | Default | Choices / range | Help |
+|---|---|---|---|---|---|
+| TX region | region | choice |  | from regions | Ruleset id from ism_rules.json.  Applies to every RF transmitter, including one that describes itself, unless its address names a region. |
+| Access alternative | access | choice |  | from access_modes | Force one access alternative by mode name; blank = the first one this transmitter meets. |
+| Safety margin | margin | number | 0.95 | 0.5..1 | Every time limit is scaled by this: 0.95 keeps 5 % in hand. |
+
+**Carrier**
+
+| Label | rf key | Kind | Default | Choices / range | Help |
+|---|---|---|---|---|---|
+| Centre frequency (Hz) | f | number |  | 1000..1e+11, k M G | TX centre frequency; k, M and G suffixes allowed, such as 915M. |
+| Modulation | mod | choice |  | iq, fm, am, ssb | How the session's samples become RF.  Blank = iq on an I/Q session, fm on an audio session. |
+| FM peak deviation (Hz) | dev | number |  | 0..1e+06, k M G | Needed with fm unless the occupied width is given. |
+| Highest audio frequency (Hz) | af | number |  | 0..1e+06, k M G | Top of the modem's audio band; blank = half the session rate. |
+| Occupied width (Hz) | occ | number |  | 0..1e+09, k M G | Overrides the width the modulation implies: iq the session rate, fm 2 x deviation + 2 x audio, am 2 x audio, ssb the audio. |
+
+**Power**
+
+| Label | rf key | Kind | Default | Choices / range | Help |
+|---|---|---|---|---|---|
+| EIRP (dBm) | eirp | number |  | -100..60 | Worst-case radiated power.  Leave blank and give the output power below instead. |
+| Output at full scale (dBm) | pout | number |  | -100..60 | Measured transmitter output at full deviation or full scale. |
+| Antenna gain (dBi) | ant | number |  | -20..40 |  |
+| Cable and filter loss (dB) | loss | number |  | 0..100 |  |
+| Attenuator (dB) | atten | number |  | 0..100 |  |
+
+**Receive**
+
+| Label | rf key | Kind | Default | Choices / range | Help |
+|---|---|---|---|---|---|
+| RX full scale (dBm) | fs_dbm | number |  | -150..30 | dBm at the antenna for a full-scale RX sample; needed for listen-before-talk. |
+
+**Keying**
+
+| Label | rf key | Kind | Default | Choices / range | Help |
+|---|---|---|---|---|---|
+| Keyed tail (s) | tail | number |  | 0..10 | How long the transmitter stays on air after the last sample; counted as on-air time. |
+| Frequency hopping | hop | flag |  |  |  |
+| Adaptive frequency agility | afa | flag |  |  |  |

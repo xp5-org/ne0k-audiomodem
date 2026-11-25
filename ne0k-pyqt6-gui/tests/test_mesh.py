@@ -45,23 +45,29 @@ def test_one_way_over_ofdm_with_a_bystander(mesh):
     assert (3, "tx") not in n1.links and not n3.links
 
 
-def test_ofdm_only_never_beacons():
-    """phy_mode=ofdm_only must refuse to key the CSS radio even when mesh.beacon=True."""
-    reg, made = Registry(), []
+def test_ofdm_only_never_beacons_over_css():
+    """phy_mode=ofdm_only must refuse to key the CSS radio even when mesh.beacon=True: its beacon is an OFDM BEACON
+    frame (MeshConfig.beacon), never a CSS one."""
+    reg, made, logs = Registry(), [], {1: [], 2: []}
     try:
         for nid, mode in ((1, "ofdm_only"), (2, "css_then_ofdm")):
             s = Session(reg, 48000, 1024)
-            s.open(f"mix:mo_bcn/{nid}", f"mix:mo_bcn/{nid}")
+            # each on its own medium: node 1's OFDM beacons, back to back at this interval, would hold the control's
+            # carrier sense busy for good
+            s.open(f"mix:mo_bcn{nid}/{nid}", f"mix:mo_bcn{nid}/{nid}")
             n = MeshNode(s, MeshConfig(node_id=nid, phy_mode=mode, beacon=True,
                                         first_beacon_s=0.01, beacon_min_s=0.01, beacon_max_s=0.02,
                                         slot_s=0.01, id_slot_s=0.01),
-                         CssConfig(), OfdmConfig())
+                         CssConfig(), OfdmConfig(), log=logs[nid].append)
             n.start(); made.append((n, s))
         n1, n2 = made[0][0], made[1][0]
         # node_id-proportional first-beacon stagger (Rechirp.first_stagger_s=1.0) means node 2's
         # first beacon isn't due for ~2s, and a BEACON's actual CSS airtime is ~8s -- give it room.
         time.sleep(20.0)
-        assert n1.beacons_tx == 0
+        assert not any("CSS beacon" in m for m in logs[1])
+        assert n1.css is None or not n1.csma.pending("beacon:")
+        logged = sum("tx OFDM beacon" in m for m in logs[1])   # logged as it keys, counted once it has aired
+        assert n1.beacons_tx > 0 and n1.beacons_tx <= logged <= n1.beacons_tx + 1
         assert n1.ofdm_only_violations == []     # the enqueue-time gate kept it from ever queuing
         assert n2.beacons_tx > 0                  # control: beaconing works normally for everyone else
     finally:
@@ -186,3 +192,40 @@ def test_blockout_req_not_repeated_after_other_failures_or_past_three():
     assert not n.send_blockout(2, b"x", duration_s=600.0, announce_end=True) and len(n.announced) == 1
     n = _blockout_node(["timeout_i_wait_probe"] * 5)
     assert not n.send_blockout(2, b"x", duration_s=600.0, announce_end=True) and len(n.announced) == 3
+
+
+def test_ofdm_only_answers_a_new_neighbour_before_handshaking():
+    """A node that hears a neighbour for the first time beacons back within a couple of seconds (its own beacon may
+    have aired before the peer listened), once per neighbour, and as the initiator holds its handshake until that
+    answer is out (a handshake keeps the channel busy, so the peer would never hear us and never open a responder) and
+    for ANSWER_HOLD_S after any beacon of ours (the peer's answer to it would land on our probe)."""
+    import ofdm_handshake as H
+    reg = Registry()
+    s = Session(reg, 48000, 1024)
+    s.open("mix:mo_ans/1", "mix:mo_ans/1")
+    n = MeshNode(s, MeshConfig(node_id=1, phy_mode="ofdm_only", beacon=True, first_beacon_s=600.0,
+                               beacon_min_s=300.0, beacon_max_s=300.0), CssConfig(), OfdmConfig())
+    try:
+        n.rechirp.next_at = time.monotonic() + 500.0
+        n._on_ofdm_msg((48000, H.MSG_BEACON, 0, bytes([2])))
+        assert n.beacon_owed and n.rechirp.next_at - time.monotonic() < 3.0
+        n.ring_dst_fn = lambda: 2
+        n.mesh.auto_link = True
+        opened = []
+        n._open_tx_link = lambda dst: opened.append(dst)
+        n.rechirp.next_at = time.monotonic() + 500.0       # the answer has not aired yet
+        n._on_ofdm_msg((48000, H.MSG_BEACON, 0, bytes([2])))
+        assert n.rechirp.next_at - time.monotonic() > 400.0  # heard again: no second answer
+        n._stop.clear()
+        t = __import__("threading").Thread(target=n._keeper, daemon=True); t.start()
+        time.sleep(2.5)
+        assert opened == []                                  # held: our answer is owed
+        n.beacon_owed = False
+        n._beacon_end = time.monotonic()                     # it just aired: the peer's own answer may follow
+        time.sleep(2.5)
+        assert opened == []
+        n._beacon_end = -1e9
+        time.sleep(2.5)
+        assert opened and opened[0] == 2
+    finally:
+        n._stop.set(); s.close()

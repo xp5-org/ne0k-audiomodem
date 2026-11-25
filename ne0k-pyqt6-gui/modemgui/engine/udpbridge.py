@@ -52,7 +52,7 @@ class UdpBridge:
         self.node, self.peer = node, int(peer)
         self.via_node = node is not None
         self._txq: "queue.Queue[bytes]" = queue.Queue()
-        self.saved = load_bat(cfg.bat_file) if (cfg.bat_file and not iq_link) else None
+        self.saved = load_bat(cfg.bat_file) if (cfg.bat_file and not self.via_node) else None
         self.link = node if node is not None else OfdmLink(session, link_config(base, self.saved, cfg), log=log)
         if self.saved:
             tx, rx = self.saved["tx_bat_b"], self.saved["rx_bat_b"]

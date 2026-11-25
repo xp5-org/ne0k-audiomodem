@@ -85,6 +85,7 @@ def _bare_link(H, score=None, mode="arq"):
     lk._up.set()
     lk._tx_seq = lk._rx_next = 0
     lk._inflight, lk._pending, lk._owe_ack, lk.on_data, lk.on_retry = None, None, False, None, None
+    lk._tail = None
     lk._cdx = None
     lk.capacity = 26
     lk.retry_count = lk.fail_count = 0
@@ -386,3 +387,52 @@ def test_reserve_frames_are_read_whatever_the_receivers_own_window_cap(H):
     for fake in (b"RSV1 hello", RSV_MAGIC + _RSV.pack(8, 3, 0, 500, 0)):   # wrong size / bytes beyond 3 chunks
         rx.deliver(1, 0, fake, [], 1, 0.0, 0.0)
     assert delivered == [b"RSV1 hello", RSV_MAGIC + _RSV.pack(8, 3, 0, 500, 0)] and len(ctrl) == 1
+
+
+def test_p2p_listener_reads_an_armed_window_slot_by_slot(H):
+    """The plain p2p arq listener (_listen_full -> _full_rx) hands a burst to rx_window while a reservation is armed:
+    the window's chunks are window bytes numbered 0..n-1, which the frame decode reads as one frame and fails (CRC),
+    so a p2p link with tx_window_chunks never delivered.  Same receiver as the mesh shared one.  The burst carries the
+    key-up lead as on the air: slot 0 is searched past it, not only in the first 2 s."""
+    tx, rx, aired, ctrl, got = _rsv_pair(H, None, None)
+    win = bytes(np.random.default_rng(9).integers(0, 256, 32 * 4 - 5, dtype=np.uint8))
+    _reserve(rx, 3, win, 4, 0)
+    with contextlib.redirect_stdout(io.StringIO()):
+        tx._rsv_stream(3, win, list(range(4)), 0, first=True)
+    a = aired[0][0]                               # on the air the burst leads with keyup(): 2 s of 1 kHz at its peak
+    t = np.arange(int(2.0 * 48000)) / 48000
+    x = _burst(np.concatenate([np.max(np.abs(a)) * np.sin(2 * np.pi * 1000.0 * t), a]))
+    rx.cfg.fs = 48000
+    rx._rx_get = lambda i0, i1=None, raw=False: x
+    rx._decode_from = lambda *a, **k: pytest.fail("a burst of the armed window went to the frame decode")
+    with contextlib.redirect_stdout(io.StringIO()):
+        rx._full_rx(H, 0, len(x))
+    assert got == [win] and _status(ctrl[-1]) == (3, [])
+
+
+@pytest.mark.parametrize("step", [0, 5])
+def test_p2p_arq_listener_decodes_a_scheduled_data_frame_on_its_score_steps(H, step):
+    """The plain p2p arq listener (_listen_full -> _full_rx) tries the score's step demodulators before the full
+    table: a DATA frame of several chunks, each on its own step's table with the notes boosted, is delivered.  The full
+    table alone cannot read it.  ``step``: where the peer's score stands (the receiver has counted that many chunks)."""
+    fs = 48000
+    sc = carrier_schedule.CarrierScore(SCORE_8, H.hs_data_cfg(fs, RSV_BAND, 32), 4)
+    tx, rx, aired, ctrl, got = _rsv_pair(H, sc, sc)
+    tx._mel_tx_n = rx._mel_rx_n = step
+    tx.cfg.node_id, tx.cfg.peer_id, rx.cfg.node_id, rx.cfg.peer_id = 1, 2, 2, 1
+    rx.cfg.fs, rx.foreign_frames, rx._filt = 48000, 0, None
+    pay = bytes(np.random.default_rng(5).integers(0, 256, 70, dtype=np.uint8))
+    with contextlib.redirect_stdout(io.StringIO()):
+        tx._tx_frame_full(0, 0, pay, step=step)
+    assert "schedule steps" in aired[0][1]
+    x = _burst(aired[0][0])
+    rx._rx_get = lambda i0, i1=None, raw=False: x
+    rx._cap = types.SimpleNamespace(t_of=lambda i: i / fs, _start=0)
+    delivered = []
+    rx.deliver = lambda seq, ack, data, stats, n, t0, t1: delivered.append((seq, data, n))
+    with contextlib.redirect_stdout(io.StringIO()):
+        rx._full_rx(H, 0, len(x))
+        _, _, full = OfdmLink._decode_from(rx, H, 0, len(x))
+    n = rx._chunks_of(pay)
+    assert n >= 3 and delivered == [(0, pay, n)]
+    assert rx._frame_from(full) is None or len(full) < n         # the full table alone does not read it

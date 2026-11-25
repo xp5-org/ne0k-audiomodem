@@ -176,6 +176,8 @@ class CssStreamRx:
         self._pkt[1].append(f)
         self._pkt_t = time.time()             # wall clock at this frame's decode (TIME packets use the last one)
         self._pkt[2] = seq
+        if f.get("last"):
+            self._finish()
 
     def _finish(self) -> None:
         p, self._pkt = self._pkt, None

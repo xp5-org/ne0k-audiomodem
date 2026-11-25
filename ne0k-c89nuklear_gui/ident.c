@@ -299,3 +299,30 @@ int idn_heard(const float *pcm, long n, int fs, double tone_hz, char *text, int 
     }
     return decode_cw(pcm, n, fs, tone_hz, text, cap) ? 2 : 0;
 }
+
+/* one 50 ms block is the key-up tone: Hann-windowed Goertzel at 1000 Hz against the block's windowed energy; a pure
+   tone on the bin gives 1 */
+static int keyup_block(const float *x, int hop, int fs)
+{
+    double w, c = 2.0 * cos(2.0 * 3.14159265358979323846 * 1000.0 / fs), s0, s1 = 0.0, s2 = 0.0, e = 0.0, p;
+    int i;
+    for (i = 0; i < hop; i++) {
+        double v;
+        w = 0.5 - 0.5 * cos(2.0 * 3.14159265358979323846 * i / (hop - 1));
+        v = x[i] * w;
+        e += v * v;
+        s0 = v + c * s1 - s2; s2 = s1; s1 = s0;
+    }
+    p = s1 * s1 + s2 * s2 - c * s1 * s2;
+    return e > 0.0 && 3.0 * p / (hop * e) > 0.5;
+}
+
+long idn_after_keyup(const float *pcm, long n, int fs)
+{
+    long hop = (long)(0.05 * fs), k = 0, lim = (long)(0.3 * fs);
+    if (lim > n) lim = n;
+    while (k + hop <= lim && !keyup_block(pcm + k, (int)hop, fs)) k += hop;
+    if (k + hop > lim) return 0;
+    while (k + hop <= n && keyup_block(pcm + k, (int)hop, fs)) k += hop;
+    return k;
+}

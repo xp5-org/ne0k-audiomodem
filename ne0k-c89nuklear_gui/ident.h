@@ -14,4 +14,8 @@ long idn_ascii(const char *call, int fs, double baud, double amp, float *out, lo
  * the text in text[cap].  tone_hz > 0: a CW ID must sit within 100 Hz of it (our own cw_tone_hz while ham mode is on). */
 int idn_heard(const float *pcm, long n, int fs, double tone_hz, char *text, int cap);
 #define IDN_MAX_BURST_S 30.0
+
+/* ident.after_keyup: where a 1000 Hz key-up lead tone at the start of pcm[n] ends, 0 when none starts within its first
+   0.3 s.  An ID behind the lead, such as a half window's ID slot or an OFDM ID, is judged on the audio after it. */
+long idn_after_keyup(const float *pcm, long n, int fs);
 #endif

@@ -1,6 +1,6 @@
 """hs_link.c (the c89 OFDM handshake driver) against itself and against the Qt app's handshake, in virtual time.
 
-    (from ne0k-c89nuklear_gui/)  O=../audiotestserver/tests/OFDM/c; gcc -std=c89 -DOFDM_C89_MATH -DOFDM_HS_BAT_MAX=1544 -O2 -fPIC -shared -I$O -I../audiotestserver/tests/c -o /tmp/hs_link.so hs_link.c hs_msg.c hs_probe.c hs_wire.c ql_frame.c dx_filt.c dx_ec.c $O/ofdm_fdd.c $O/ofdm_hs.c $O/ofdm_cfg.c $O/ofdm_fft.c $O/ofdm_sym.c $O/ofdm_acq.c $O/ofdm_rl.c $O/ofdm_probe.c $O/ofdm_mod.c $O/ofdm_dem.c $O/ofdm_sync.c $O/ofdm_frame.c ../audiotestserver/tests/c/rs255.c -lm
+    (from ne0k-c89nuklear_gui/)  O=../audiotestserver/tests/OFDM/c; gcc -std=c89 -DOFDM_C89_MATH -DOFDM_HS_BAT_MAX=1544 -O2 -fPIC -shared -I$O -I../audiotestserver/tests/c -o /tmp/hs_link.so hs_link.c batstore.c cca.c fftc.c hs_msg.c hs_probe.c hs_wire.c ql_frame.c dx_filt.c dx_ec.c $O/ofdm_fdd.c $O/ofdm_hs.c $O/ofdm_cfg.c $O/ofdm_fft.c $O/ofdm_sym.c $O/ofdm_acq.c $O/ofdm_rl.c $O/ofdm_probe.c $O/ofdm_mod.c $O/ofdm_dem.c $O/ofdm_sync.c $O/ofdm_frame.c ../audiotestserver/tests/c/rs255.c -lm
     python3 regress/hs_link_regress.py /tmp/hs_link.so [scenario ...]
 
 Two nodes share a simulated half-duplex channel (per-direction gain, room reverb, room noise; each node's capture is
@@ -27,6 +27,10 @@ class Hsp(C.Structure):
     _fields_ = [("fs", C.c_int), ("n_fft", C.c_int), ("pilot_spacing", C.c_int), ("max_bits", C.c_int), ("meas_syms", C.c_int),
                 ("cp_ratio", C.c_double), ("f_lo", C.c_double), ("f_hi", C.c_double), ("probe_s", C.c_double),
                 ("margin_db", C.c_double), ("isi_derate", C.c_double)]
+class CcaSpec(C.Structure):
+    _fields_ = [("fs", C.c_int), ("band", C.c_double * 2), ("nofdm", C.c_int), ("ofdm_n", C.c_int * 4), ("ofdm_cp", C.c_int * 4),
+                ("have_chirp", C.c_int), ("chirp", C.c_double * 3), ("ntones", C.c_int), ("tones", C.c_double * 4),
+                ("ofdm_thr", C.c_double), ("chirp_thr", C.c_double)]
 class Cfg(C.Structure):
     _fields_ = [("probe", Hsp), ("initiator", C.c_int), ("hs_retries", C.c_int),
                 ("wait_probe_s", C.c_double), ("wait_msg_s", C.c_double), ("hs_timeout_s", C.c_double), ("poll_s", C.c_double),
@@ -39,7 +43,10 @@ class Cfg(C.Structure):
                 ("duplex", C.c_int), ("ec_taps", C.c_int), ("ec_window", C.c_int), ("duplex_split", C.c_int),
                 ("duplex_guard_hz", C.c_double), ("share", C.c_double), ("share_strict", C.c_int),
                 ("ack_wait_s", C.c_double), ("stream_poll_s", C.c_double), ("reprobe_s", C.c_double),
-                ("reprobe_off_s", C.c_double), ("reprobe_bits", C.c_int)]
+                ("reprobe_off_s", C.c_double), ("reprobe_bits", C.c_int),
+                ("cs_symbol", C.c_int), ("sense_signal", C.c_int), ("sense", CcaSpec), ("tx_window_chunks", C.c_int),
+                ("schedule_tx", C.c_char * 260), ("schedule_rx", C.c_char * 260), ("schedule_step_carriers", C.c_int),
+                ("schedule_boost_db", C.c_double), ("bcast_rx", C.c_int)]
 PLAY = C.CFUNCTYPE(C.c_int, C.c_void_p, C.POINTER(C.c_float), C.c_long, C.c_int)
 BUSY = C.CFUNCTYPE(C.c_int, C.c_void_p)
 LOG = C.CFUNCTYPE(None, C.c_void_p, C.c_char_p)
@@ -47,9 +54,10 @@ DELIVER = C.CFUNCTYPE(None, C.c_void_p, C.POINTER(C.c_ubyte), C.c_int, C.c_int, 
 SENT = C.CFUNCTYPE(None, C.c_void_p, C.c_int)
 STREAM = C.CFUNCTYPE(C.c_int, C.c_void_p, C.POINTER(C.c_float), C.c_long)
 PENDING = C.CFUNCTYPE(C.c_long, C.c_void_p)
+BCAST = C.CFUNCTYPE(None, C.c_void_p, C.c_int, C.c_int, C.POINTER(C.c_ubyte), C.c_int)
 class Io(C.Structure):
     _fields_ = [("play", PLAY), ("tx_busy", BUSY), ("log", LOG), ("deliver", DELIVER), ("sent", SENT), ("u", C.c_void_p),
-                ("stream", STREAM), ("tx_pending", PENDING)]
+                ("stream", STREAM), ("tx_pending", PENDING), ("bcast", BCAST)]
 NB = 4096 * 3 // 8 + 8
 class St(C.Structure):
     _fields_ = [("state", C.c_int), ("sm_state", C.c_int), ("retries", C.c_int), ("n_tx", C.c_int), ("n_probe_rx", C.c_int),
@@ -61,9 +69,15 @@ class St(C.Structure):
                 ("retry_count", C.c_int), ("fail_count", C.c_int), ("foreign_frames", C.c_int), ("sending", C.c_int),
                 ("tx_gen", C.c_int), ("rx_gen", C.c_int), ("table_changes_tx", C.c_int), ("table_changes_rx", C.c_int),
                 ("carrier_thr_db", C.c_double), ("carrier_floor_db", C.c_double),
+                ("carrier", C.c_char * 200), ("sense_stats", C.c_char * 200),
                 ("dx_chunks", C.c_long), ("dx_underruns", C.c_long), ("dx_resends", C.c_long), ("dx_acked_bytes", C.c_long),
                 ("dx_rx_bytes", C.c_long), ("dx_refilled", C.c_long), ("dx_probes", C.c_long),
-                ("tx_lo", C.c_double), ("tx_hi", C.c_double), ("rx_lo", C.c_double), ("rx_hi", C.c_double)]
+                ("tx_lo", C.c_double), ("tx_hi", C.c_double), ("rx_lo", C.c_double), ("rx_hi", C.c_double),
+                ("bcast_chunks", C.c_long), ("bcast_bytes", C.c_long), ("bcast_dropped", C.c_long),
+                ("rsv_windows", C.c_long), ("rsv_resent", C.c_long),
+                ("mel_tx_on", C.c_int), ("mel_rx_on", C.c_int), ("mel_tx_len", C.c_int), ("mel_rx_len", C.c_int),
+                ("mel_tx_n", C.c_long), ("mel_rx_n", C.c_long), ("mel_rx_frames", C.c_long),
+                ("last_activity", C.c_double)]
 L.hsl_defaults.argtypes = [C.POINTER(Cfg)]
 L.hsl_new.restype = C.c_void_p; L.hsl_new.argtypes = [C.POINTER(Cfg), C.POINTER(Io), C.c_char_p, C.c_int]
 L.hsl_free.argtypes = [C.c_void_p]
@@ -72,6 +86,7 @@ L.hsl_feed.argtypes = [C.c_void_p, C.POINTER(C.c_float), C.c_long, C.c_int]
 L.hsl_poll.argtypes = [C.c_void_p, C.c_double]
 L.hsl_get.argtypes = [C.c_void_p, C.POINTER(St)]
 L.hsl_send.argtypes = [C.c_void_p, C.c_char_p, C.c_int, C.c_char_p, C.c_int]
+L.hsl_preset.argtypes = [C.c_void_p, C.c_char_p, C.c_int, C.c_char_p, C.c_int, C.c_double]
 L.hsl_set_ec.argtypes = [C.c_void_p, C.c_void_p]
 FP = C.POINTER(C.c_float)
 L.dx_ec_new.restype = C.c_void_p; L.dx_ec_new.argtypes = [C.c_int, C.c_int]
@@ -79,10 +94,11 @@ L.dx_ec_free.argtypes = [C.c_void_p]; L.dx_ec_on.argtypes = [C.c_void_p]
 L.dx_ec_add_ref.argtypes = [C.c_void_p, C.c_long, FP, C.c_long]
 L.dx_ec_add_raw.argtypes = [C.c_void_p, C.c_long, FP, C.c_long]
 L.dx_ec_cancel.argtypes = [C.c_void_p, C.c_long, FP, C.c_long]
-MODES = {"half": 0, "oneway": 1, "full": 3}
+MODES = {"half": 0, "oneway": 1, "full": 3, "stream": 4, "arq": 5, "bcast": 6}
 DUPLEX = {"fdd": 0, "ec": 1}
 SENDERS = {"initiator": 0, "responder": 1, "both": 2}
-DOPTS = dict(mode="half", sender="initiator", chunk_bytes=32, retries=3, window_s=5.0, guard_s=1.0, gap_s=1.0, hang_s=0.6)
+DOPTS = dict(mode="half", sender="initiator", chunk_bytes=32, retries=3, window_s=5.0, guard_s=1.0, gap_s=1.0, hang_s=0.6,
+             stream_poll_s=1.0, ack_wait_s=8.0)
 
 def pack_frame(seq, ack, data, src, dst):                # ofdm_link.pack_frame
     head = bytes([(src << 4) | dst, seq & 0xFF, ack & 0xFF, len(data)])
@@ -121,8 +137,14 @@ class CNode:
         c = Cfg(); L.hsl_defaults(C.byref(c))
         for k, v in phy.items(): setattr(c.probe, k, v)
         c.initiator = int(initiator)
+        opts = dict(opts); preset = opts.pop("preset", None)
         for k, v in opts.items():
             setattr(c, k, MODES[v] if k == "mode" else SENDERS[v] if k == "sender" else DUPLEX[v] if k == "duplex" else v)
+        if c.cs_symbol or c.sense_signal:              # main.c: cca.spec_from_config(ofdm, tones=(KEYUP_TONE_HZ,))
+            tones = (C.c_double * 1)(1000.0)
+            L.cca_spec_make(C.byref(c.sense), c.probe.fs, c.probe.n_fft, C.c_double(c.probe.cp_ratio), C.c_double(c.probe.f_lo),
+                            C.c_double(c.probe.f_hi), 1024, C.c_double(0), C.c_double(0), C.c_double(0), tones, 1,
+                            C.c_double(0.12), C.c_double(30.0))
         def play(u, x, n, ident): self.radio.play(np.ctypeslib.as_array(x, (n,)).copy()); self.idents.append(ident); return 0
         def busy(u): return int(self.radio.busy())
         def log(u, s): self.logs.append(f"{T:7.2f} {self.name} {s.decode()}")
@@ -143,7 +165,12 @@ class CNode:
         self.h = L.hsl_new(C.byref(c), C.byref(self.io), err, 200)
         if not self.h: raise RuntimeError(err.value.decode())
         if self.ec: L.hsl_set_ec(self.h, self.ec)
-        L.hsl_start(self.h, T)
+        if preset:                                     # udpbridge: up on a saved BAT, no handshake (flat 2-bit tables)
+            st = St(); L.hsl_get(self.h, C.byref(st))
+            wire = M.bat_to_bytes(np.full(st.n_data, 2))
+            if L.hsl_preset(self.h, wire, len(wire), wire, len(wire), T) != 0: raise RuntimeError("hsl_preset refused")
+        else:
+            L.hsl_start(self.h, T)
     def feed_raw(self, x, idx, own_active, mode, duplex, up):
         """Qt's _collect: the canceller learns from the raw block and cancels once up, then our own TX is muted except in
         full duplex once the far end can talk over it (fdd always, ec once up)"""
@@ -164,6 +191,10 @@ class CNode:
     def stats(self):
         s = St(); L.hsl_get(self.h, C.byref(s))
         d = dict(capacity=s.capacity, tx=s.tx_frames, rx=s.rx_frames, err=s.rx_errors, lost=s.lost_frames, retry=s.retry_count, fail=s.fail_count)
+        if s.tx_gen or s.rx_gen: d.update(gen=(s.tx_gen, s.rx_gen))
+        if s.bcast_chunks: d.update(bcast=s.bcast_chunks, bcast_bytes=s.bcast_bytes, dropped=s.bcast_dropped)
+        if s.rsv_windows: d.update(rsv=s.rsv_windows, rsv_resent=s.rsv_resent)
+        if s.mel_tx_on or s.mel_rx_on: d.update(mel_rx=s.mel_rx_frames, mel_steps=(s.mel_tx_n, s.mel_rx_n))
         if s.dx_chunks:
             d.update(chunks=s.dx_chunks, underruns=s.dx_underruns, resends=s.dx_resends, refilled=s.dx_refilled, probes=s.dx_probes,
                      gen=(s.tx_gen, s.rx_gen), band=f"{s.tx_lo:.0f}-{s.tx_hi:.0f}/{s.rx_lo:.0f}-{s.rx_hi:.0f}")
@@ -195,6 +226,8 @@ class QtNode:
         self._pending = self._inflight = None; self._tx_seq = self._rx_next = 0; self._owe_ack = self._resend_go = False
         self.gen = self._run(); self.wake = T
         self.sgen = None; self.swake = T
+        self.rx_until = 0                                                     # _Capture.rx_until
+        self._txbusy = False; self._ack_evt = False; self._owe = False; self.rng = np.random.default_rng(len(name) + int(initiator))
     def log(self, s): self.logs.append(f"{T:7.2f} {self.name} {s}")
     def feed(self, x, muted=False):
         self.cap = np.concatenate([self.cap, x])
@@ -205,7 +238,8 @@ class QtNode:
             if len(self._lv_rem) == win:
                 if not self._lv_mut:
                     rms = float(np.sqrt(np.mean(self._lv_rem.astype(np.float64) ** 2)))
-                    self._lv_busy = rms > self.lv.update(rms, self._lv_busy)
+                    frame = len(self.cap) - (len(x) - i) <= self.rx_until
+                    self._lv_busy = rms > self.lv.update(rms, self._lv_busy, frame)
                 self._lv_rem = np.zeros(0, np.float32); self._lv_mut = 0
     def poll(self):
         self._ref = (len(self.cap), T)                                        # _Capture._ref
@@ -217,6 +251,7 @@ class QtNode:
             except StopIteration: self.sgen = None
     def _air_busy(self, look_s=0.4):
         if self.o["ignore_busy"]: return False
+        if len(self.cap) <= self.rx_until: return True                       # decoding a frame of ours still on the air
         x = self.cap[-int(look_s * FS):]
         return len(x) > 0 and float(np.sqrt(np.mean(x.astype(np.float64) ** 2))) > self._cs_thr()   # _cs_busy: every use here gates our TX
     def _play(self, audio, what, ident=False):
@@ -324,7 +359,8 @@ class QtNode:
         if not (self.done and self.done[0]): return
         m = self.o["mode"]
         if m == "half": yield from self._windows()
-        elif self.role != self.o["sender"] or self.o["sender"] == "both": yield from self._listen()
+        elif m == "arq": yield from self._listen_full()
+        elif self.role != self.o["sender"] or self.o["sender"] == "both": yield from self._listen(stream=(m == "stream"))
     def _thr(self): return 10 ** (self.o["carrier_db"] / 20)
     def _cs_thr(self):                                                       # OfdmLink._cs_thr -> _Capture.thr
         fixed, lv = self._thr(), self.lv
@@ -360,13 +396,16 @@ class QtNode:
             self._rx_bat = H.data_bat(sm.peer_tx_bat, FS, self.band, o["chunk_bytes"])
             self._dem = M.AdaptiveDemodulator(H.hs_data_cfg(FS, self.band, o["chunk_bytes"]), self._rx_bat)
         if o["mode"] == "half":                                                  # _capacity
-            usable = o["window_s"] - 2 * o["guard_s"]; n = 0
+            lead = o["keyup_lead_s"] if o["keyup_tone"] else 0.0                   # keyup_lead()
+            usable = o["window_s"] - 2 * o["guard_s"] - lead; n = 0
             with contextlib.redirect_stdout(io.StringIO()):
                 while n < 64:
                     air = len(H.make_data_audio(FS, b"\0" * ((n + 1) * o["chunk_bytes"]), self._tx_bat, self.band, o["chunk_bytes"])) / FS
                     if air > usable: break
                     n += 1
             self.capacity = min(255, n * o["chunk_bytes"] - 6)
+        elif o["mode"] == "stream":
+            self.capacity = 65535 * o["chunk_bytes"] - 6                          # MAX_CHUNKS * chunk_bytes - 6
         else:
             self.capacity = 255 - 6
         self.up = True
@@ -460,17 +499,117 @@ class QtNode:
             if seq == ((self._rx_next - 1) & 0xFF): self.log(f"rx duplicate seq={seq} dropped")
             else:
                 self._rx_next = (seq + 1) & 0xFF; self.got.append(data)
-    def _listen(self):
-        o = self.o; hang = o["hang_s"]
+    def _listen(self, stream=False):
+        o = self.o; hang = max(o["hang_s"], 3.0) if stream else o["hang_s"]        # STREAM_STALL_S
         scan = self.idx_of(self._go_end) if self.role == "responder" and self._go_end else self._hs_rx_end
-        scan = max(scan, 0)
+        scan = max(scan, 0); st = None
         while True:
             yield 0.25
             n = len(self.cap); spans = self._bursts(scan, n, gap_s=hang)
             if not spans: scan = max(scan, n - FS); continue
             a, b = spans[0]
-            if (n - b) >= hang * FS:
+            closed = (n - b) >= hang * FS
+            if stream: scan, st = self._stream_step(a, n, closed, scan, st)
+            elif closed:
                 self._oneway_rx(a, b); scan = b
+    def _stream_step(self, a, n, closed, scan, st):                              # OfdmLink._stream_step
+        o = self.o
+        if st is None: st = dict(a=a, frm=a, next=0, buf=bytearray(), total=None, sent=0, t_poll=-1e9)
+        if not closed and T - st["t_poll"] < o["stream_poll_s"]: return scan, st
+        st["t_poll"] = T
+        base = max(st["frm"] - int(0.2 * FS), 0)
+        stats, chunks = self._decode(self.cap[base:])
+        starts = {s["seq"]: base + int(s["frame_start"]) for s in stats}
+        buf = st["buf"]
+        while st["next"] in chunks:
+            k = st["next"]; buf += chunks[k]; st["next"] += 1; st["frm"] = starts[k] + 1
+        if st["next"]: self.rx_until = len(self.cap) + int((o["stream_poll_s"] + 3.0) * FS)
+        if st["total"] is None and len(buf) >= 4:
+            st["total"] = 4 + int.from_bytes(buf[:4], "big") + 2
+            if st["total"] > 65535 * o["chunk_bytes"]: return self._stream_end(st, False, "bad stream length", n)
+        if st["total"]:
+            end = min(len(buf), st["total"] - 2)
+            if end > 4 + st["sent"]:
+                piece = bytes(buf[4 + st["sent"]:end]); st["sent"] += len(piece); self.got.append(piece)
+            if len(buf) >= st["total"]:
+                data = bytes(buf[4:st["total"] - 2])
+                ok = H.crc16(data) == int.from_bytes(buf[st["total"] - 2:st["total"]], "big")
+                return self._stream_end(st, ok, "" if ok else "crc mismatch", self._after_frame(st["frm"], n) if ok else n)
+        if closed:
+            want = f" of {st['total'] - 6}" if st["total"] else ""
+            return self._stream_end(st, False, f"truncated: {st['sent']}{want} bytes", n)
+        return scan, st
+    def _after_frame(self, i0, n):
+        spans = self._bursts(i0, n, gap_s=0.1)
+        return spans[0][1] if spans else n
+    def _stream_end(self, st, ok, why, n):
+        self.rx_until = 0
+        if ok: self.rx_frames += 1
+        else: self.rx_errors += 1
+        self.log(f"stream end ok={ok} {st['sent']}B {why}")
+        return n, None
+    # ---- arq: _listen_full / _full_rx / deliver / _on_frame / _tx_frame_full / _send_arq ----
+    def _listen_full(self):
+        o = self.o
+        scan = self.idx_of(self._go_end) if self.role == "responder" and self._go_end else self._hs_rx_end
+        scan = max(scan, 0)
+        while True:
+            yield 0.25
+            n = len(self.cap); spans = self._bursts(scan, n, gap_s=o["hang_s"])
+            if not spans: scan = max(scan, n - FS); continue
+            a, b = spans[0]
+            if (n - b) >= o["hang_s"] * FS:
+                yield from self._full_rx(a, b); scan = b
+    def _full_rx(self, a, b):
+        stats, chunks = self._decode(self.cap[max(a - int(0.2 * FS), 0):b + int(0.3 * FS)])
+        fr = self._frame_from(chunks)
+        if fr is False: return
+        if fr is None:
+            self.rx_errors += 1; self.log(f"rx frame undecodable: {len(chunks)} chunk(s) from {len(stats)} demodulated frame(s)"); return
+        seq, ack, data = fr
+        self.rx_frames += 1
+        self._on_frame_arq(seq, ack, data)
+        owe, self._owe = self._owe, False
+        if owe: yield from self._tx_frame_full((self._tx_seq - 1) & 0xFF, self._rx_next, b"")      # ACK at once
+    def _on_frame_arq(self, seq, ack, data):
+        f = self._inflight
+        if f and ack == ((f["seq"] + 1) & 0xFF):
+            self.log(f"ack seq={f['seq']}"); self._inflight = None; self._ack_evt = True
+        if data:
+            self._owe = True
+            if seq == ((self._rx_next - 1) & 0xFF): self.log(f"rx duplicate seq={seq} dropped")
+            else:
+                if seq != self._rx_next: self.log(f"rx seq gap: expected {self._rx_next} got {seq} (resync)")
+                self._rx_next = (seq + 1) & 0xFF; self.got.append(data)
+    def _tx_frame_full(self, seq, ack, data):
+        while self._txbusy: yield DT                                                   # _txlock
+        self._txbusy = True
+        audio = self._frame_audio(self._pack(seq, ack, data)); self.tx_frames += 1
+        yield from self._play(audio, f"DATA seq={seq} ack={ack} {len(data)}B" if data else f"ACK ack={ack}", ident=True)
+        yield self.o["gap_s"]
+        self._txbusy = False
+    def _send_arq(self, data):
+        o = self.o
+        for i in range(0, max(len(data), 1), self.capacity):
+            piece = data[i:i + self.capacity]
+            if not piece: break
+            seq, self._tx_seq = self._tx_seq, (self._tx_seq + 1) & 0xFF
+            self._inflight = dict(seq=seq); self._ack_evt = False
+            ok = False
+            for attempt in range(o["retries"] + 1):
+                if attempt: self.retry_count += 1
+                if o["sender"] == "both":
+                    if attempt: yield float(self.rng.uniform(0.0, 2.0 * o["gap_s"] + 1.0))
+                    end = T + 30.0
+                    while self._air_busy(o["hang_s"]) and T < end: yield 0.1
+                yield from self._tx_frame_full(seq, self._rx_next, piece)
+                end = T + o["ack_wait_s"]
+                while not self._ack_evt and T < end: yield DT
+                if self._ack_evt: ok = True; break
+            self._inflight = None
+            if not ok:
+                self.fail_count += 1; self.log(f"no ACK after {o['retries']} retries"); self.sent.append(False); return
+        self.sent.append(True)
     def _oneway_rx(self, a, b):
         stats, chunks = self._decode(self.cap[max(a - int(0.2 * FS), 0):b + int(0.3 * FS)])
         fr = self._frame_from(chunks)
@@ -492,6 +631,12 @@ class QtNode:
             end = T + 30.0
             while self._air_busy(o["hang_s"]) and T < end: yield 0.1
             if self._air_busy(1.5): yield 0.6
+        if o["mode"] == "stream":
+            body = len(data).to_bytes(4, "big") + data + H.crc16(data).to_bytes(2, "big")
+            audio = self._frame_audio(body); self.tx_frames += 1
+            yield from self._play(audio, f"STREAM {len(data)}B", ident=True)
+            yield o["gap_s"]
+            self.sent.append(True); return
         for i in range(0, len(data), self.capacity):
             piece = data[i:i + self.capacity]
             seq, self._tx_seq = self._tx_seq, (self._tx_seq + 1) & 0xFF
@@ -504,6 +649,9 @@ class QtNode:
             if len(data) > max(1, self.capacity) or self._pending is not None or self._inflight is not None:
                 self.sent.append(False); return
             self._pending = bytes(data)
+        elif self.o["mode"] == "arq":
+            if self.o["sender"] not in (self.role, "both"): self.sent.append(False); return
+            self.sgen = self._send_arq(bytes(data)); self.swake = T
         else:
             self.sgen = self._send_oneway(bytes(data)); self.swake = T
     def stats(self):
@@ -557,9 +705,9 @@ SCEN = {
     "qt-qt-drop-ack": ("qt", "qt", PHY_HS, (-20, 0.12, -70), (-20, 0.12, -70), "ack", (), {}),
 }
 # the data plane once up: a 9th entry = what each end sends (one payload at a time) and drops relative to link-up
-# half: payloads that fit a 5 s window behind the 2 s key-up tone.  Qt's _capacity ignores the key-up lead, so at the defaults it
-# advertises 255 B but a frame over ~150 B overruns the peer's receive window (Qt-Qt loses every 255 B frame the same way).
-MSG_A = [bytes((i * 7 + j) & 0xFF for j in range(n)) for i, n in enumerate((40, 100, 1))]
+# half: _capacity takes the 2 s key-up lead out of the 5 s window, so at the defaults one frame carries ~90-120 B; payloads
+# under that.  half-fill-* below sends exactly the advertised capacity: the frame plus its lead must land in the peer's window.
+MSG_A = [bytes((i * 7 + j) & 0xFF for j in range(n)) for i, n in enumerate((40, 70, 1))]
 MSG_B = [b"ack me " * 2, bytes(range(60))]
 LONG_A = [bytes((j * 13) & 0xFF for j in range(600)), b"tail frame"]
 G0 = (-20, 0.12, -70)
@@ -581,7 +729,35 @@ for nm, ak, bk in (("c-qt", "c", "qt"), ("qt-c", "qt", "c"), ("c-c", "c", "c"), 
     # table change) would deliver as data; this scenario is about carrier sense alone (qt_interop_live covers both)
     SCEN["half-noise-" + nm] = (ak, bk, PHY_HS, GN, GN, (), (), {"table_adapt": 0},
                                 dict(mode="half", a=MSG_A, b=MSG_B, tmax=120.0, noise_up=-45))
+# general.carrier_sense symbol (cca.c): the room's noise is not one of our symbols, so it never holds a send back --
+# also with the level threshold fixed (carrier_margin_db 0), where level sense waits out every DATA frame
+SCEN["half-noise-sym-c-c"] = ("c", "c", PHY_HS, GN, GN, (), (), {"table_adapt": 0, "cs_symbol": 1},
+                              dict(mode="half", a=MSG_A, b=MSG_B, tmax=120.0, noise_up=-45))
+SCEN["half-noise-sym-fixed-c-c"] = ("c", "c", PHY_HS, GN, GN, (), (), {"table_adapt": 0, "cs_symbol": 1, "carrier_margin_db": 0.0},
+                                    dict(mode="half", a=MSG_A, b=MSG_B, tmax=120.0, noise_up=-45))
+SCEN["half-sig-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), {"cs_symbol": 1, "sense_signal": 1}, dict(mode="half", a=MSG_A, b=MSG_B))
+for nm, ak, bk in (("c-qt", "c", "qt"), ("qt-c", "qt", "c"), ("c-c", "c", "c"), ("qt-qt", "qt", "qt")):
+    # each end sends two payloads of its own advertised capacity, filled in once up: a full frame behind its key-up lead
+    # must still land inside the peer's receive window
+    SCEN["half-fill-" + nm] = (ak, bk, PHY_HS, G0, G0, (), (), {}, dict(mode="half", a=[], b=[], fill=2))
 SCEN["half-c-qt-laptop"] = ("c", "qt", PHY_LAP, (-26, 0.2, -68), (-22, 0.2, -68), (), (), {}, dict(mode="half", a=MSG_A, b=MSG_B))
+# stream: one burst per send, delivered while it plays; arq: stop-and-wait bursts + ACK frames; added 2026-11-23
+STREAM_A = [bytes((j * 29 + 3) & 0xFF for j in range(1500)), b"short stream"]
+for nm, ak, bk in (("c-qt", "c", "qt"), ("qt-c", "qt", "c"), ("c-c", "c", "c"), ("qt-qt", "qt", "qt")):
+    SCEN["stream-" + nm] = (ak, bk, PHY_HS, G0, G0, (), (), {}, dict(mode="stream", sender="initiator", a=STREAM_A, b=[]))
+    SCEN["arq-" + nm] = (ak, bk, PHY_HS, G0, G0, (), (), {}, dict(mode="arq", sender="initiator", a=LONG_A, b=[]))
+for nm, ak, bk in (("c-qt", "c", "qt"), ("qt-c", "qt", "c"), ("qt-qt", "qt", "qt")):
+    # a stream under 12 s, the level floor's hold_s: the turn-taking alone; stream-both-long-* below covers a longer one
+    SCEN["stream-both-" + nm] = (ak, bk, PHY_HS, G0, G0, (), (), {}, dict(mode="stream", sender="both", a=[STREAM_A[0][:900]], b=MSG_B))
+    SCEN["arq-both-" + nm] = (ak, bk, PHY_HS, G0, G0, (), (), {}, dict(mode="arq", sender="both", a=LONG_A[:1], b=MSG_B))
+for nm, ak, bk in (("c-qt", "c", "qt"), ("qt-c", "qt", "c"), ("c-c", "c", "c"), ("qt-qt", "qt", "qt")):
+    # a stream over LEVEL_HOLD_S, 12 s: the listening end decodes it, so its level carrier sense must not read the stream
+    # as the room and key its own send over the tail.  Failed on every pair before the fix of 2026-11-23: the last ~100 B
+    # of a 13.4 s stream lost; Qt tests/test_stream_long_carrier_sense.py is the same case on the real Qt link
+    SCEN["stream-both-long-" + nm] = (ak, bk, PHY_HS, G0, G0, (), (), {}, dict(mode="stream", sender="both", a=STREAM_A[:1], b=MSG_B))
+    # A's first DATA lost, resent after ack_wait_s; a later span on B->A may take an ACK: A resends, B drops the duplicate
+    SCEN["arq-drop-" + nm] = (ak, bk, PHY_HS, G0, G0, (), (), {}, dict(mode="arq", sender="initiator", a=LONG_A, b=[],
+                                                                         drop_ab=(0.5, 6.0), drop_ba=(14.0, 22.0)))
 SCEN["oneway-qt-c-4096"] = ("qt", "c", PHY_4K, (-20, 0.15, -70), (-24, 0.15, -70), (), (), {}, dict(mode="oneway", sender="initiator", a=LONG_A, b=[]))
 # full duplex (c-c; Qt <-> c89 is qt_interop_live link=full): both ends on the air at once, each hears itself too --
 # fdd: its own carrier acoustically, 20 dB over the peer (the own-band filter must take it out); ec: a hybrid's echo,
@@ -595,6 +771,45 @@ SCEN["full-ec-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), {"duplex": "ec", "ec_ta
 # a fade on A->B once up (both ends keep their carriers): the window resends what the fade took, the link stays up
 SCEN["full-fdd-drop-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), {"duplex": "fdd"},
                              dict(mode="full", own=(0.0, 0.05, 0.0), a=FULL_A, b=FULL_B, drop_ab=(2.0, 5.0)))
+# bcast: the sender's continuous carrier, the listener follows its chunk counter; c-c only here (the Qt
+# OfdmLink pairing is gaps_regress udpbcast, on the real app).  Over the handshake, and up from a preset (flat 2-bit
+# tables on both ends, as udp.bat_file brings it up): no handshake burst on the air, the receiver locks on the first
+# chunk.  bcast-drop: a span of chunks lost mid-stream counts as lost frames, the rest arrives (data judged as a
+# subsequence: what got through is in order and nothing else).
+BC_A = [bytes((j * 17 + i) & 0xFF for j in range(n)) for i, n in enumerate((500, 300, 1))]
+SCEN["bcast-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), {"chunk_bytes": 64}, dict(mode="bcast", sender="initiator", a=BC_A, b=[]))
+SCEN["bcast-preset-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), {"chunk_bytes": 64, "preset": True},
+                            dict(mode="bcast", sender="initiator", a=BC_A, b=[]))
+SCEN["bcast-drop-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), {"chunk_bytes": 64, "preset": True},
+                          dict(mode="bcast", sender="initiator", a=[bytes((j * 7) & 0xFF for j in range(1500))], b=[],
+                               drop_ab=(6.0, 9.0), lossy=True, tmax=120.0))
+# arq with ofdm.tx_window_chunks (RSV1 / STA1 windows, item 2 of the parity list): the sender must reserve windows
+SCEN["arqwin-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), {"tx_window_chunks": 4},
+                      dict(mode="arq", sender="initiator", a=LONG_A, b=[], rsv=True))
+SCEN["arqwin-drop-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), {"tx_window_chunks": 4},
+                           dict(mode="arq", sender="initiator", a=LONG_A, b=[], rsv=True, drop_ab=(3.0, 6.0)))
+
+# carrier schedule (mel.c): both ends hold the score; every DATA frame / window slot plays its steps and the receiver
+# decodes them on those steps (mel_rx_frames counts the frames taken on a score step)
+import json as _json, tempfile as _tf
+SCORE = os.path.join(_tf.mkdtemp(prefix="hsl_score_"), "score.json")
+with open(SCORE, "w") as _f:
+    _json.dump({"version": 1, "name": "regress", "steps": [{"notes": [n]} for n in (60, 62, 64, 65, 67, 69, 71, 72)]
+                + [{"notes": [60, 64, 67]}, {"notes": [57, 60, 64]}]}, _f)
+MEL = {"schedule_tx": SCORE.encode(), "schedule_rx": SCORE.encode()}
+SCEN["mel-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), dict(MEL), dict(mode="arq", sender="initiator", a=LONG_A, b=[], mel=True))
+SCEN["mel-both-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), dict(MEL), dict(mode="arq", sender="both", a=LONG_A[:1], b=MSG_B, mel=True))
+SCEN["mel-drop-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), dict(MEL), dict(mode="arq", sender="initiator", a=LONG_A, b=[], mel=True,
+                                                                          drop_ab=(3.0, 6.0)))
+SCEN["melwin-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), dict(MEL, tx_window_chunks=4),
+                      dict(mode="arq", sender="initiator", a=LONG_A, b=[], rsv=True, mel=True))
+
+
+def subseq(got, want):
+    """got is want with whole chunks missing: every byte of got appears in want in order"""
+    it = iter(want)
+    return all(any(b == w for w in it) for b in got)
+
 
 def run(name):
     global T
@@ -637,6 +852,10 @@ def run(name):
         if A["failed"] or B["failed"]: break
         if A["up"] and B["up"] and data is None: break
         if A["up"] and B["up"] and t_up is None:
+            if data.get("fill"):                          # payloads of each end's advertised capacity
+                ca, cb = a.stats()["capacity"], b.stats()["capacity"]
+                data = dict(data, a=[bytes((k * 31 + j) & 0xFF for j in range(ca)) for k in range(data["fill"])],
+                            b=[bytes((k * 17 + j * 3) & 0xFF for j in range(cb)) for k in range(data["fill"])])
             t_up = T; qa, qb = list(data["a"]), list(data["b"]); hs_bursts = (len(a.idents), len(b.idents))
             if "drop_ab" in data: pab.drops = [(t_up + data["drop_ab"][0], t_up + data["drop_ab"][1])]
             if "drop_ba" in data: pba.drops = [(t_up + data["drop_ba"][0], t_up + data["drop_ba"][1])]
@@ -644,28 +863,42 @@ def run(name):
         if t_up is not None:
             for x, q, nm in ((a, qa, "A"), (b, qb, "B")):
                 if q and len(x.sent) == issued[nm]: x.send(q.pop(0)); issued[nm] += 1
-            if (not qa and not qb and len(a.sent) == issued["A"] and len(b.sent) == issued["B"]
+            lossy_done = data.get("lossy") and not qa and T > t_up + 60.0 and len(b"".join(b.got)) > 0 and not a.radio.busy()
+            if lossy_done or (not qa and not qb and len(a.sent) == issued["A"] and len(b.sent) == issued["B"]
                     and b"".join(b.got) == b"".join(data["a"]) and b"".join(a.got) == b"".join(data["b"])):
-                # full duplex: tables keep changing on the stream; compare them once no update is in flight (each
-                # end's TX generation = the peer's RX generation), at most 30 s after the data is in
-                if not full: break
+                # the tables change during the link, half on show room / in trouble, full on the stream; compare them
+                # once no update is in flight, i.e. each end's TX generation = the peer's RX generation, at most 30 s
+                # after the data is in.  half-c-c failed about 1 run in 2 on a gen 1 still in flight, HEAD alike, 2026-11-23
                 t_done = t_done or T
                 ga, gb = a.stats().get("gen", (0, 0)), b.stats().get("gen", (0, 0))
                 if (ga[0] == gb[1] and gb[0] == ga[1]) or T > t_done + 30.0: break
             if T > t_up + data.get("tmax", 300.0): break
     A, B = a.result(), b.result()
-    ok = A["up"] and B["up"] and A["my"] == B["peer"] and B["my"] == A["peer"] and len(A["my"]) > 0
-    dnote = ""
+    ga, gb = a.stats().get("gen", (0, 0)), b.stats().get("gen", (0, 0))
+    inflight = not (ga[0] == gb[1] and gb[0] == ga[1])
+    # a table switch the peer has not confirmed yet: half confirms on the next frame, and with the data done there may be
+    # none, so the two ends legitimately hold different generations; the tables are compared only when they agree
+    ok = A["up"] and B["up"] and len(A["my"]) > 0 and (inflight or (A["my"] == B["peer"] and B["my"] == A["peer"]))
+    dnote = f"\n    tables not compared: a switch still unconfirmed at the end (gen A {ga} B {gb})" if inflight else ""
     if data:
         sa, sb = a.stats(), b.stats()
-        dok = (b"".join(b.got) == b"".join(data["a"]) and b"".join(a.got) == b"".join(data["b"])
-               and all(a.sent) and all(b.sent) and len(a.sent) == len(data["a"]) and len(b.sent) == len(data["b"]))
+        if data.get("lossy"):                             # lost chunks allowed: what came is in order, and some was lost
+            ga_, wa_ = b"".join(b.got), b"".join(data["a"])
+            dok = (0 < len(ga_) < len(wa_) and subseq(ga_, wa_) and sb.get("lost", 0) > 0 and all(a.sent))
+        else:
+            dok = (b"".join(b.got) == b"".join(data["a"]) and b"".join(a.got) == b"".join(data["b"])
+                   and all(a.sent) and all(b.sent) and len(a.sent) == len(data["a"]) and len(b.sent) == len(data["b"]))
+        if data.get("rsv"):                               # the window path: the sender reserved windows
+            dok = dok and sa.get("rsv", 0) > 0
+        if data.get("mel"):                               # frames played score steps and were taken on them
+            dok = dok and sb.get("mel_rx", 0) > 0 and any("schedule steps" in l for l in a.logs) \
+                and (not data["b"] or sa.get("mel_rx", 0) > 0)
         # station ID (session.play's ident flag): never on a handshake burst; after link-up only on oneway frames, every one of them
-        ido = all(sum(x.idents[:k]) == 0 and sum(x.idents[k:]) == (st["tx"] if data["mode"] == "oneway" else 0)
+        ido = data["mode"] == "bcast" or all(sum(x.idents[:k]) == 0 and sum(x.idents[k:]) == (st["tx"] if data["mode"] in ("oneway", "stream", "arq") else 0)
                   and (full or len(x.idents) - k >= st["tx"]) for x, k, st in ((a, hs_bursts[0], sa), (b, hs_bursts[1], sb)))
         dok = dok and ido
         ok = ok and dok
-        dnote = (f"\n    data {data['mode']}{'/' + data.get('sender', '') if data['mode'] == 'oneway' else ''}: "
+        dnote += (f"\n    data {data['mode']}{'/' + data.get('sender', '') if data['mode'] != 'half' else ''}: "
                  f"{'ok' if dok else 'WRONG'}{'' if ido else ' (IDENT FLAGS)'} in {T - t_up if t_up else -1:.0f}s  A->B {len(b''.join(b.got))}/{len(b''.join(data['a']))} B "
                  f"B->A {len(b''.join(a.got))}/{len(b''.join(data['b']))} B  sent A {a.sent} B {b.sent}  A {sa}  B {sb}")
     print(f"{name:18s} {'PASS' if ok else 'FAIL'}  A({ak}) {'up' if A['up'] else 'down ' + A['why']} {A['t']:.0f}s tx {A['n_tx']}"

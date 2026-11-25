@@ -232,7 +232,7 @@ def test_dialog_has_the_pages_and_opens_on_the_requested_one(tmp_path):
     dlg = SettingsDialog(w.app, w, "diag", io=w.io)
     assert [dlg.tabs.tabText(i) for i in range(dlg.tabs.count())] == [
         "Output Device", "Modem", "CSS", "OFDM", "Mesh", "Hub && Spoke", "Broadcast", "Scheduled Carriers",
-        "Ident", "Serial Port", "Remote Control", "Debug && Logging"]
+        "Ident", "Serial Port", "Remote Control", "Debug && Logging", "RF / TX Rules"]
     assert dlg.tabs.tabText(dlg.tabs.currentIndex()) == "Debug && Logging"
     assert {"wav_rx", "wav_tx", "detail", "log_serial"} <= set(dlg.pages["diag"].w)
     assert "link_path" in dlg.pages["serial"].w
@@ -254,7 +254,7 @@ def test_every_setting_is_on_exactly_one_page_and_addresses_follow_the_modem_pag
     groups = lambda key: {d["group"] for _k, _t, parts in TABS if _k == key for s, g in parts
                           for d in tab_fields(SECTIONS[s], s, g)}
     assert groups("mode") == {"Mode", "Addressing", "Carrier sense"}
-    assert groups("mesh") == {"Mesh beacons", "Mesh channel access", "Blockout"}
+    assert groups("mesh") == {"Mesh beacons", "Mesh channel access", "Mesh tuning", "Blockout"}
     assert groups("sched") == {"Carrier schedule"} and "Carrier schedule" not in groups("ofdm")
     w = _window(tmp_path)
     dlg = SettingsDialog(w.app, w, io=w.io)
