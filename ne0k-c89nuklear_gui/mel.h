@@ -2,8 +2,11 @@
 /* Copyright (c) 2026 XP5-ORG */
 /* mel.h -- the Qt app's carrier-schedule OFDM (modemgui/engine/carrier_schedule.py), C89.
  *
- * A carrier score is a list of steps, each a set of MIDI notes (score JSON: {"steps": [{"notes": [midi, ...]}, ...]}).
- * On a link with ofdm.schedule_tx, every chunk of a DATA frame plays the next step: its bit table is cut down to the
+ * A carrier score is a list of steps, each a set of MIDI notes held for a number of beats, score JSON:
+ * {"bpm": 120, "steps": [{"notes": [midi, ...], "beats": 0.5}, ...]}, as carrier_schedule_score.py writes it.
+ * An arq DATA frame plays as one phrase frame, mel_phrase_tx below: the steps follow one another symbol by
+ * symbol.  The window path, ofdm.tx_window_chunks, still sends one chunk per step with mel_chunk.
+ * Either way a step's bit table is cut down to the
  * carriers consonant with that step's notes until they carry schedule_step_carriers typical carriers' bits per
  * symbol (CarrierScore._mask_of), and those carriers go out schedule_boost_db over the pilots, CE and SYNC boosted on
  * the same carriers (CarrierScore.audio's _Boosted).  The receiver holds the peer's score (schedule_rx) and decodes
@@ -41,5 +44,27 @@ int  mel_chunks_of(const mel *m, int n);
 long mel_chunk_len(mel *m, const int *bat);
 long mel_chunk(mel *m, const int *bat, unsigned seq, const unsigned char *chunk, double boost_db, double *out, long cap);
 int  mel_frame_gap(const mel *m);                    /* frame_gap_samples                                      */
+
+/* Phrase frames, the arq DATA path: one link frame of nch chunks is one OFDM frame, one preamble and CE, and then
+ * every data symbol on the table of the score step sounding at that time; mel.c says how it is laid out.  A step
+ * lasts its "beats" at the score's "bpm", default 1 beat at 120, rounded to whole symbols, a symbol at
+ * least.  "notes": [] is a rest, pilots only.  Every call takes the direction's link table as bat.
+ *   mel_phrase_len      samples of the frame from step0, [gap][frame][gap]; *steps gets the steps it plays
+ *   mel_phrase_syms     its data symbols
+ *   mel_phrase_max_len  the longest such frame from any step: the listener's window
+ *   mel_phrase_tx       the frame's audio, RAW, into out; *steps_out the steps it played.  Samples, or -1 / -2
+ *                       when cap is short
+ *   mel_phrase_rx       demodulates the frame at preamble `start` of x as a frame from step0 of up to kmax chunks
+ *                       of chunk_bytes, into body; returns the chunks that decoded in order from chunk 0, so the
+ *                       caller unpacks the shortest frame they hold.  -1 on bad arguments */
+long mel_phrase_len(mel *m, const int *bat, long step0, int nch, long *steps);
+long mel_phrase_syms(mel *m, const int *bat, long step0, int nch);
+long mel_phrase_max_len(mel *m, const int *bat, int nch);
+long mel_phrase_tx(mel *m, const int *bat, long step0, const unsigned char *body, int nch, double boost_db,
+                   double *out, long cap, long *steps_out);
+int  mel_phrase_rx(mel *m, const int *bat, long step0, const double *x, long n, long start, int kmax,
+                   unsigned char *body, long cap, double *evm_pct);
+int  mel_step_syms(const mel *m, long step);         /* the symbols step lasts                                 */
+double mel_symbol_s(const mel *m);                   /* one symbol with its prefix, s                          */
 
 #endif

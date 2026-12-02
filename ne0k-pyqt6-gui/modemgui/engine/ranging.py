@@ -14,7 +14,7 @@ two clocks' offsets enter the answer::
 
     rtt        = reply_rx - req_tx        (initiator clock)
     turnaround = reply_tx - req_rx        (responder clock)
-    distance   = (rtt - turnaround) / 2 * speed_of_sound
+    distance   = (rtt - turnaround) / 2 * speed_of_sound(air temperature)
 
 The fiducials sit on the DIRECT-path arrival (``leading_edge``): indoors the strongest matched-filter peak is often
 a reflection a few ms after the weaker direct path.  What remains:
@@ -42,7 +42,19 @@ import wave
 
 import numpy as np
 
-SPEED_OF_SOUND_M_S = 343.0          # dry air, ~20 C
+TEMP_C = 20.0                       # air temperature the speed of sound defaults to
+SPEED_0C_M_S = 331.3                # dry air at 0 C
+
+
+def speed_of_sound(temp_c: float = TEMP_C) -> float:
+    """Metres per second in dry air at ``temp_c``: 331.3 * sqrt(1 + T / 273.15), 343.2 at 20 C.  Humidity adds at
+    most 0.4 % at room temperature and is left out."""
+    if temp_c <= -273.15:
+        raise ValueError(f"temperature {temp_c} C is below absolute zero")
+    return SPEED_0C_M_S * math.sqrt(1.0 + temp_c / 273.15)
+
+
+SPEED_OF_SOUND_M_S = speed_of_sound(TEMP_C)
 BARKER_13 = (1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 1, 0, 1)
 GAP_FRAC = 0.05                     # silence after each chirp, as a fraction of the symbol
 LEAD_S = 0.5                        # silence before the burst
@@ -398,7 +410,8 @@ def main(argv=None) -> int:
     ap.add_argument("--f-min", type=float, default=800.0)
     ap.add_argument("--f-max", type=float, default=4000.0)
     ap.add_argument("--symbol-dur", type=float, default=0.3)
-    ap.add_argument("--speed", type=float, default=SPEED_OF_SOUND_M_S)
+    ap.add_argument("--temp", type=float, default=TEMP_C, help="air temperature in C, sets the speed of sound")
+    ap.add_argument("--speed", type=float, default=None, help="speed of sound in m/s, overrides --temp")
     ap.add_argument("--ppm", type=float, default=0.0, help="responder clock minus initiator clock")
     ap.add_argument("--bias", type=float, default=0.0, help="metres added (mean speaker-to-mic spacing)")
     ap.add_argument("--true-dist", type=float, default=None)
@@ -407,11 +420,13 @@ def main(argv=None) -> int:
     ini, fs = load_wav(a.initiator_wav)
     res, rfs = load_wav(a.responder_wav)
     r = analyse(ini, res, fs, p, rfs, ppm=a.ppm)
-    d = r.distance_m(speed=a.speed, ppm=a.ppm, bias_m=a.bias)
+    speed = a.speed if a.speed is not None else speed_of_sound(a.temp)
+    d = r.distance_m(speed=speed, ppm=a.ppm, bias_m=a.bias)
     print(f"CSS TWO-WAY RANGING  fs={fs}/{rfs}  burst {len(preamble(fs, p)) / fs:.2f} s")
     print(f"  initiator: req_tx={r.req_tx:.1f}  reply_rx={r.reply_rx:.1f}  ({r.scores_db[0]:.0f}/{r.scores_db[1]:.0f} dB)")
     print(f"  responder: req_rx={r.req_rx:.1f}  reply_tx={r.reply_tx:.1f}  ({r.scores_db[2]:.0f}/{r.scores_db[3]:.0f} dB)")
-    print(f"  rtt={r.rtt_s * 1000:.3f} ms  turnaround={r.turnaround_s * 1000:.3f} ms")
+    print(f"  rtt={r.rtt_s * 1000:.3f} ms  turnaround={r.turnaround_s * 1000:.3f} ms  "
+          f"speed={speed:.2f} m/s{'' if a.speed is not None else f' at {a.temp:g} C'}")
     print(f"  => distance = {d:.3f} m")
     if a.true_dist is not None:
         print(f"     true     = {a.true_dist:.3f} m   error = {abs(d - a.true_dist) * 100:.1f} cm")

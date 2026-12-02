@@ -1,6 +1,7 @@
 #!/bin/sh
-# gen_keys_read.sh -- the settings keys some c89 code reads: every table key (settings_tab.h + settings_c89.h) that
-# appears as the literal first argument of sf_num / sv / sf_bool / sf_find in a .c / .h of this directory.
+# gen_keys_read.sh -- the settings keys some c89 code reads: every table key of settings_tab.h that
+# appears as the literal first argument of sf_num / sv / sf_bool / sf_find in a .c / .h of this directory, or on a
+# KEYS_READ_BY: line, for keys a file builds at run time.
 #   sh gen_keys_read.sh [dir] > keys_read.h
 # main.c's is_implemented() is this list: SET replies "OK stored (not implemented in the c89 build)", and LIST /
 # DESCRIBE say apply=none, for every other key.  build.sh regenerates it and stops when the checked-in copy is stale,
@@ -9,9 +10,14 @@ D=${1:-.}
 cd "$D" || exit 1
 SRCS=$(ls *.c *.h | grep -v '^settings_' | grep -v '^keys_read\.h$')
 awk '
-FNR == 1 { tab = (FILENAME ~ /^settings_(tab|c89)\.h$/) }
+FNR == 1 { tab = (FILENAME == "settings_tab.h") }
 tab {
     if (match($0, /"[a-z_]+\.[a-z_0-9]+", \(char\)/)) { k = substr($0, RSTART + 1, RLENGTH - 10); if (!(k in seen)) { seen[k] = 1; ord[++n] = k } }
+    next
+}
+/KEYS_READ_BY:/ {                                          # keys a file builds at run time, listed by name
+    s = substr($0, index($0, "KEYS_READ_BY:") + 13)
+    while (match(s, /[a-z_]+\.[a-z_0-9]+/)) { rd[substr(s, RSTART, RLENGTH)] = 1; s = substr(s, RSTART + RLENGTH) }
     next
 }
 {
@@ -29,4 +35,4 @@ END {
     for (i = 1; i <= n; i++) if (ord[i] in rd) { printf "    \"%s\",\n", ord[i]; c++ }
     print "    0 };"
     printf "/* %d of %d table keys */\n", c, n
-}' settings_tab.h settings_c89.h $SRCS
+}' settings_tab.h $SRCS

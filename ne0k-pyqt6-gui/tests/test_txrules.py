@@ -21,6 +21,9 @@ class Clock:
         return self.t
 
 
+EU_AFA = (868.1e6, 868.3e6, 868.5e6)          # an agile set inside h1.3
+
+
 def st(fc, bw=200e3, eirp=0.0, **kw):
     return Station(fc, bw, eirp, **kw)
 
@@ -75,7 +78,7 @@ def test_eu868_lbt_needs_afa_so_duty_is_chosen():
     assert p.access.mode == "duty"
     with pytest.raises(RulesError, match="frequency agility"):
         plan("eu-srd", st(868.3e6, bw=100e3, eirp=10.0, can_sense=True), access="lbt")
-    assert plan("eu-srd", st(868.3e6, bw=100e3, eirp=10.0, can_sense=True, afa=True), access="lbt").access.lbt
+    assert plan("eu-srd", st(868.3e6, bw=100e3, eirp=10.0, can_sense=True, afa=True, channels=EU_AFA), access="lbt").access.lbt
 
 
 def test_en300328_access_follows_power():
@@ -328,7 +331,7 @@ def test_lbt_stale_rx_is_not_clear():
 def test_lbt_random_listen_drawn_once_per_burst():
     clk = Clock()
     sense = ChannelSense(0.0, clock=clk)
-    g = TxGate(plan("eu-srd", st(868.3e6, bw=100e3, eirp=10.0, can_sense=True, afa=True), access="lbt"),
+    g = TxGate(plan("eu-srd", st(868.3e6, bw=100e3, eirp=10.0, can_sense=True, afa=True, channels=EU_AFA), access="lbt"),
                clock=clk, sense=sense, rng=random.Random(7))
     listen(sense, clk, 0.0001, -100.0, block=0.0001)
     g.request(0.1)

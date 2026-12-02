@@ -53,6 +53,14 @@ struct ofdm_probe {
     double    *symbuf;        /* symbol_samples + 2*taper    */
     double    *metric;        /* acquisition candidates      */
     int        metric_cap;
+    float     *mraw;          /* metric_cap: the unaltered scan of a growing
+                               * capture; every metric value is a float32
+                               * widened, so the copy is exact             */
+    long       m_org;         /* stream index of that capture's sample 0     */
+    int        m_nc;          /* mraw[0..m_nc) valid; 0 = none               */
+    double    *hist;          /* the percentile estimator's per-symbol H, rows x n_occupied x 2, or NULL */
+    int        hist_rows, hist_blocks;
+    double     hist_pct;
     void      *isc;           /* isi scratch                 */
     size_t     isc_len;
 #ifdef PROBE_XCORR_FFT
@@ -74,12 +82,13 @@ static int coh_k(const ofdm_cfg *c)
     return OFDM_COH_CARRIERS < c->n_occupied ? OFDM_COH_CARRIERS : c->n_occupied;
 }
 
+/* _acq_grid_step(SYM, CP): the largest divisor of symbol_samples not above max(8, cp_len) */
 static int acq_step_for(const ofdm_cfg *c)
 {
-    int a = c->symbol_samples, b = c->cp_len / 2, g;
-    if (b < 8) b = 8;
-    while (b) { g = a % b; a = b; b = g; }
-    return a < 1 ? 1 : a;
+    int d = c->cp_len > 8 ? c->cp_len : 8;
+    if (d > c->symbol_samples) d = c->symbol_samples;
+    while (d > 1 && c->symbol_samples % d) d--;
+    return d < 1 ? 1 : d;
 }
 
 size_t ofdm_isi_scratch(int n_fft)
@@ -128,6 +137,7 @@ size_t ofdm_probe_workspace(const ofdm_cfg *c, int n_probe_syms,
          + al8((size_t)OFDM_COH_CARRIERS * sizeof(int))       /* strong */
          + al8((size_t)(c->symbol_samples + 2 * T) * sizeof(double))
          + al8((size_t)n_cand * sizeof(double))               /* metric */
+         + al8((size_t)n_cand * sizeof(float))                /* mraw   */
          + ofdm_isi_scratch(c->n_fft);
 }
 
@@ -198,6 +208,9 @@ int ofdm_probe_init(ofdm_probe **pp, void *mem, size_t memlen,
     p->symbuf = (double *)q;    q += al8((size_t)(c->symbol_samples + 2 * T)
                                          * sizeof(double));
     p->metric = (double *)q;    q += al8((size_t)n_cand * sizeof(double));
+    p->mraw   = (float *)q;     q += al8((size_t)n_cand * sizeof(float));
+    p->m_nc   = 0;
+    p->m_org  = 0;
     /* Advance past the ISI scratch before carving the acquisition workspace.
      * These two overlapped in the first version, so the first estimate()'s
      * isi_ratio call quietly demolished the acquisition plan and every
@@ -398,23 +411,46 @@ static int tonal_at(ofdm_probe *p, const double *rx, int n, int start)
 
 /* Linear-interpolated percentile of a[0..n), destroying a.  Matches numpy's
  * default: sort, then interpolate between the two straddling ranks. */
+/* a[k] of the ascending order, a[0..k) <= a[k] <= a[k+1..n) after; Hoare quickselect, median-of-three pivot */
+static double select_k(double *a, int n, int k)
+{
+    int lo = 0, hi = n - 1;
+    while (hi > lo) {
+        int i = lo, j = hi, mid = lo + (hi - lo) / 2;
+        double p, t;
+        if (a[mid] < a[lo]) { t = a[mid]; a[mid] = a[lo]; a[lo] = t; }
+        if (a[hi] < a[lo])  { t = a[hi];  a[hi]  = a[lo]; a[lo] = t; }
+        if (a[hi] < a[mid]) { t = a[hi];  a[hi]  = a[mid]; a[mid] = t; }
+        p = a[mid];
+        while (i <= j) {
+            while (a[i] < p) i++;
+            while (a[j] > p) j--;
+            if (i <= j) { t = a[i]; a[i] = a[j]; a[j] = t; i++; j--; }
+        }
+        if (k <= j) hi = j;
+        else if (k >= i) lo = i;
+        else break;
+    }
+    return a[k];
+}
+
+/* The q-th percentile with linear interpolation, numpy's default: two order statistics of a, which it reorders.
+ * The capture-length candidate list made the old insertion sort quadratic. */
 static double pctile(double *a, int n, double q)
 {
-    int i, j, lo, hi;
-    double pos, frac;
-    for (i = 1; i < n; i++) {                    /* insertion sort: n is small */
-        double v = a[i];
-        for (j = i - 1; j >= 0 && a[j] > v; j--) a[j + 1] = a[j];
-        a[j + 1] = v;
-    }
+    int i, lo, hi;
+    double pos, frac, vlo, vhi;
     if (n < 1) return 0.0;
     if (n == 1) return a[0];
     pos = (q / 100.0) * (double)(n - 1);
     lo  = (int)floor(pos);
     hi  = lo + 1;
-    if (hi >= n) return a[n - 1];
+    if (hi >= n) { vhi = a[0]; for (i = 1; i < n; i++) if (a[i] > vhi) vhi = a[i]; return vhi; }
+    vlo = select_k(a, n, lo);
+    vhi = a[hi];
+    for (i = hi + 1; i < n; i++) if (a[i] < vhi) vhi = a[i];
     frac = pos - (double)lo;
-    return a[lo] * (1.0 - frac) + a[hi] * frac;
+    return vlo * (1.0 - frac) + vhi * frac;
 }
 
 /* Indices of the k largest values of mag[0..n).  Order within the set does not
@@ -544,6 +580,70 @@ static void acc_push(ofdm_probe *p, int cnt)
     }
 }
 
+/* the row just measured into the percentile history, symbol cnt (1-based) */
+static void hist_put(ofdm_probe *p, int cnt)
+{
+    int i, n = p->c.n_occupied;
+    double *h;
+    if (!p->hist || cnt < 1 || cnt > p->hist_rows) return;
+    h = p->hist + (size_t)(cnt - 1) * (size_t)n * 2;
+    for (i = 0; i < n; i++) { h[2 * i] = p->hr[i]; h[2 * i + 1] = p->hi[i]; }
+}
+
+int ofdm_probe_set_history(ofdm_probe *p, double *hist, int rows, double pctile, int n_blocks)
+{
+    if (!p) return -1;
+    if (hist && rows < (p->n_probe_syms > p->n_meas_syms ? p->n_probe_syms : p->n_meas_syms)) return -1;
+    p->hist = hist; p->hist_rows = hist ? rows : 0;
+    p->hist_pct = pctile; p->hist_blocks = n_blocks < 2 ? 2 : n_blocks;
+    return 0;
+}
+
+/* _probe_snr_lin, estimator "percentile": the S rows split as np.array_split into K = max(2, min(n_blocks, S // 2))
+ * contiguous sub-blocks; the additive noise is the mean over the sub-blocks of 2 or more rows of their ddof-1
+ * variance; each sub-block's SNR is 2 |its mean H|^2 over that, and a carrier gets the pctile-th percentile of its K. */
+static void hist_snr(ofdm_probe *p, int S, double *snr_lin)
+{
+    int n = p->c.n_occupied, K, i, k, b0, nb_var;
+    double blk[64], pos, frac;
+    K = p->hist_blocks < S / 2 ? p->hist_blocks : S / 2;
+    if (K < 2) K = 2;
+    if (K > 64) K = 64;
+    for (i = 0; i < n; i++) {
+        double nv = 0.0, br[64], bi[64];
+        int lo;
+        nb_var = 0;
+        for (k = 0, b0 = 0; k < K; k++) {
+            int len = S / K + (k < S % K ? 1 : 0), j;
+            double mr = 0.0, mi = 0.0, vr = 0.0, vi = 0.0;
+            for (j = 0; j < len; j++) { const double *h = p->hist + ((size_t)(b0 + j) * (size_t)n + (size_t)i) * 2; mr += h[0]; mi += h[1]; }
+            mr /= len; mi /= len;
+            if (len >= 2) {
+                for (j = 0; j < len; j++) {
+                    const double *h = p->hist + ((size_t)(b0 + j) * (size_t)n + (size_t)i) * 2;
+                    vr += (h[0] - mr) * (h[0] - mr); vi += (h[1] - mi) * (h[1] - mi);
+                }
+                nv += (vr + vi) / (len - 1); nb_var++;
+            }
+            br[k] = mr; bi[k] = mi;
+            b0 += len;
+        }
+        nv = nb_var ? nv / nb_var : 1e-12;
+        if (nv < 1e-12) nv = 1e-12;
+        for (k = 0; k < K; k++) blk[k] = 2.0 * (br[k] * br[k] + bi[k] * bi[k]) / nv;
+        for (k = 1; k < K; k++) {                        /* sort the K values: numpy's linear percentile */
+            double t = blk[k];
+            int j = k;
+            while (j > 0 && blk[j - 1] > t) { blk[j] = blk[j - 1]; j--; }
+            blk[j] = t;
+        }
+        pos = p->hist_pct / 100.0 * (K - 1);
+        lo = (int)floor(pos); frac = pos - lo;
+        snr_lin[i] = lo + 1 < K ? blk[lo] * (1.0 - frac) + blk[lo + 1] * frac : blk[K - 1];
+        if (snr_lin[i] < 1e-10) snr_lin[i] = 1e-10;
+    }
+}
+
 /* snr = max(2*|mean H|^2 / max(var_re + var_im, 1e-12), 1e-10), ddof=1. */
 static void acc_snr(ofdm_probe *p, int cnt, double *snr_lin)
 {
@@ -556,6 +656,7 @@ static void acc_snr(ofdm_probe *p, int cnt, double *snr_lin)
         s = 2.0 * (p->mre[i] * p->mre[i] + p->mim[i] * p->mim[i]) / nv;
         snr_lin[i] = s < 1e-10 ? 1e-10 : s;
     }
+    if (p->hist && cnt >= 4 && cnt <= p->hist_rows) hist_snr(p, cnt, snr_lin);   /* estimator percentile */
 }
 
 /* Walk the periodic grid from lo_g upward, accumulating at most n_probe_syms
@@ -571,6 +672,7 @@ static int accumulate_periodic(ofdm_probe *p, const double *rx, int n,
             continue;
         cnt++;
         acc_push(p, cnt);
+        hist_put(p, cnt);
     }
     return cnt;
 }
@@ -673,8 +775,9 @@ int ofdm_allocate(const double *snr_db_occupied, int n_occupied,
                   int pilot_spacing, double snr_margin_db, int max_bits,
                   double isi_beta, int *bits_out, int cap)
 {
-    static const int    lv[5] = { 6, 4, 3, 2, 1 };
-    static const double fl[5] = { OFDM_FLOOR_64QAM, OFDM_FLOOR_16QAM,
+    static const int    lv[7] = { 10, 8, 6, 4, 3, 2, 1 };
+    static const double fl[7] = { OFDM_FLOOR_1024QAM, OFDM_FLOOR_256QAM,
+                                  OFDM_FLOOR_64QAM, OFDM_FLOOR_16QAM,
                                   OFDM_FLOOR_8PSK,  OFDM_FLOOR_QPSK,
                                   OFDM_FLOOR_BPSK };
     int    i, j, cnt = 0;
@@ -702,7 +805,7 @@ int ofdm_allocate(const double *snr_db_occupied, int n_occupied,
         if (isi_beta > 0.0) lin = lin / (1.0 + isi_beta * lin);
         usable = 10.0 * log10(lin < 1e-12 ? 1e-12 : lin);
 
-        for (j = 0; j < 5; j++) {
+        for (j = 0; j < 7; j++) {
             if (lv[j] > max_bits) continue;
             if (usable >= fl[j]) { assigned = lv[j]; break; }
         }
@@ -719,6 +822,43 @@ int ofdm_probe_estimate(ofdm_probe *p, const double *rx, int n,
                         double *snr_lin, double *snr_db,
                         double *snr_db_periodic,
                         ofdm_probe_info *info)
+{
+    return ofdm_probe_estimate_at(p, rx, n, -1L, threshold, H_re, H_im,
+                                  snr_lin, snr_db, snr_db_periodic, info);
+}
+
+/* The coarse scan, from mraw where an earlier scan of this capture on the
+ * same grid holds the candidates already: they read only their own samples. */
+static int coarse_scan(ofdm_probe *p, const double *rx, int n, long org,
+                       ofdm_acq_info *ai)
+{
+    int i, c0 = 0, rc, keep;
+    if (org >= 0 && p->m_nc > 0 && org >= p->m_org
+        && (org - p->m_org) % p->acq_step == 0) {
+        long sh = (org - p->m_org) / p->acq_step;
+        if (sh < p->m_nc) {
+            c0 = p->m_nc - (int)sh;
+            for (i = 0; i < c0; i++) p->mraw[i] = p->mraw[i + sh];
+        }
+    }
+    if (org >= 0) p->m_nc = 0;
+    for (i = 0; i < c0 && i < p->metric_cap; i++) p->metric[i] = (double)p->mraw[i];
+    rc = ofdm_acq_run_from(p->acq, rx, n, p->metric, p->metric_cap, ai, c0);
+    if (rc != 0 || org < 0) return rc;
+    for (i = c0; i < ai->n_cand; i++) p->mraw[i] = (float)p->metric[i];
+    keep = ai->n_cand > c0 ? ai->n_cand : c0;
+    p->m_org = org; p->m_nc = keep;
+    return rc;
+}
+
+int ofdm_probe_acq_step(const ofdm_probe *p) { return p ? p->acq_step : 1; }
+
+int ofdm_probe_estimate_at(ofdm_probe *p, const double *rx, int n, long org,
+                           double threshold,
+                           double *H_re, double *H_im,
+                           double *snr_lin, double *snr_db,
+                           double *snr_db_periodic,
+                           ofdm_probe_info *info)
 {
     const ofdm_cfg *c;
     ofdm_acq_info ai;
@@ -752,7 +892,7 @@ int ofdm_probe_estimate(ofdm_probe *p, const double *rx, int n,
      * the real preamble for a whole probe length.  Coherence separates probe
      * from noise by ~0.99 against ~0.36 on real captures, where SC managed
      * 0.3 against 0.5 -- the wrong way round. */
-    rc = ofdm_acq_run(p->acq, rx, n, p->metric, p->metric_cap, &ai);
+    rc = coarse_scan(p, rx, n, org, &ai);
     if (rc != 0 || ai.n_cand < 1) { info->error = OFDM_PROBE_TOO_SHORT; return 1; }
     n_cand = ai.n_cand;
     /* skip tone-like winners (the keyup tone; OFDM_TONE_FRAC in ofdm_probe.h) */
@@ -914,6 +1054,7 @@ int ofdm_probe_estimate(ofdm_probe *p, const double *rx, int n,
                 break;
             meas_cnt++;
             acc_push(p, meas_cnt);
+            hist_put(p, meas_cnt);
         }
         if (meas_cnt >= 4) {
             double med_p, med_m;

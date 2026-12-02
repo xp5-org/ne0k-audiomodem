@@ -1,7 +1,7 @@
 """hs_msg.c (handshake messages on RobustLink) vs the Qt app's Python (ofdm_handshake / ofdm_modem).
 
-    (from ne0k-c89nuklear_gui/)  O=../audiotestserver/tests/OFDM/c; gcc -std=c89 -DOFDM_C89_MATH -O2 -fPIC -shared -I$O -I../audiotestserver/tests/c -o /tmp/hs_msg.so hs_msg.c $O/ofdm_cfg.c $O/ofdm_fft.c $O/ofdm_sym.c $O/ofdm_acq.c $O/ofdm_rl.c ../audiotestserver/tests/c/rs255.c -lm
-    python3 regress/hs_msg_regress.py /tmp/hs_msg.so
+    (from ne0k-c89nuklear_gui/)  O=../audiotestserver/tests/OFDM/c; gcc -std=c89 -DOFDM_C89_MATH -O2 -fPIC -shared -I$O -I../audiotestserver/tests/c -o /tmp/hs_msg.so hs_msg.c hs_dec.c $O/ofdm_cfg.c $O/ofdm_fft.c $O/ofdm_sym.c $O/ofdm_acq.c $O/ofdm_rl.c ../audiotestserver/tests/c/rs255.c -lm
+    python3 regress/hs_msg_regress.py /tmp/hs_msg.so [dmax]
 
 Checks pack_msg / unpack_msg; the MSG_IDENT station ID: ident_body / ident_call, and a 12-character callsign
 C TX -> Python RX and Python TX -> C RX on the ham band at 6 dB of the channel's coloured noise; geometry_step_cap / bootstrap_groups / fast_groups_for / make_msg_audio's G
@@ -16,12 +16,15 @@ with contextlib.redirect_stdout(io.StringIO()):
 L = C.CDLL(sys.argv[1])
 FS = 48000
 class Cfg(C.Structure):
-    _fields_ = [("fs", C.c_int), ("pilot_spacing", C.c_int), ("cp_ratio", C.c_double), ("f_lo", C.c_double), ("f_hi", C.c_double)]
+    _fields_ = [("fs", C.c_int), ("pilot_spacing", C.c_int), ("cp_ratio", C.c_double), ("f_lo", C.c_double), ("f_hi", C.c_double),
+                ("robust_only", C.c_int)]
 class Inf(C.Structure):
     _fields_ = [("mtype", C.c_int), ("len", C.c_int), ("groups", C.c_int), ("n_sym", C.c_int), ("cluster", C.c_int),
                 ("proof", C.c_uint), ("start", C.c_long), ("coherence", C.c_double), ("evm_pct", C.c_double)]
 U8 = C.POINTER(C.c_ubyte); DP = C.POINTER(C.c_double)
-L.hsm_new.restype = C.c_void_p; L.hsm_new.argtypes = [C.POINTER(Cfg), C.c_long, C.c_char_p, C.c_int]
+DMAX = int(sys.argv[2]) if len(sys.argv) > 2 else 1   # receive decimation cap: 1 is the port at 48 kHz, 4 the 12 kHz receiver
+L.hsm_new_dec.restype = C.c_void_p; L.hsm_new_dec.argtypes = [C.POINTER(Cfg), C.c_long, C.c_int, C.c_char_p, C.c_int]
+L.hsm_rx_decim.argtypes = [C.c_void_p]
 L.hsm_free.argtypes = [C.c_void_p]
 for f in ("hsm_n_occupied", "hsm_step_cap", "hsm_bootstrap_groups"): getattr(L, f).argtypes = [C.c_void_p]
 L.hsm_fast_groups.argtypes = [C.c_void_p, U8, C.c_int]
@@ -87,8 +90,9 @@ for geo in GEOS:
     band = (float(lo), float(hi))
     cfg = H.hs_msg_cfg(FS, band)
     err = C.create_string_buffer(200)
-    h = L.hsm_new(C.byref(Cfg(FS, pil, cp, lo, hi)), 60 * FS, err, 200)
+    h = L.hsm_new_dec(C.byref(Cfg(FS, pil, cp, lo, hi)), 60 * FS, DMAX, err, 200)
     if not h: bad(f"hsm_new {geo}: {err.value}"); continue
+    print(f"  {geo}: receive decimation {L.hsm_rx_decim(h)}")
     handles[geo] = h
     if L.hsm_n_occupied(h) != cfg["n_occupied"]: bad(f"n_occ {geo}")
     if L.hsm_step_cap(h) != H.geometry_step_cap(cfg): bad(f"step_cap {geo} c={L.hsm_step_cap(h)} py={H.geometry_step_cap(cfg)}")
@@ -179,7 +183,7 @@ for geo, h in handles.items():
                         agree += 1
                         if c_ok:
                             both_ok += 1
-                            if inf.groups != G or abs(inf.start - st.get("frame_start", -99)) > 0:
+                            if inf.groups != G or abs(inf.start - st.get("frame_start", -99)) > (8 if DMAX > 1 else 0):
                                 bad(f"lock differs {geo} G{G} snr{snr}: C G{inf.groups} start {inf.start} py start {st.get('frame_start')}")
                     else:
                         if c_ok: c_only += 1

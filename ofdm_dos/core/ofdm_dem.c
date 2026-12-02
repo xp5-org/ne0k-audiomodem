@@ -500,6 +500,20 @@ int ofdm_dem_frame(ofdm_dem *d, const double *rx, int n, int frame_start,
                  * argmin(|eq - pts|**2); |.| is monotone in |.|**2 so the
                  * decision is the same, and ties break to the lowest index on
                  * both sides because the scan is ascending with a strict <. */
+                if (b_val >= 8) {
+                    /* 256 / 1024-QAM: the square grid's nearest point per axis, two roundings instead of 256 or 1024
+                     * distances a carrier, as the c89 GUI's ofdm_dem.c.  The scan's decision except on an exact
+                     * midpoint, where this rounds up. */
+                    const ofdm_cpx *P0 = d->pts + d->toff[ti];
+                    int side = 1 << (b_val / 2), ii, qq;
+                    double a0r = (double)P0[0].re, a0i = (double)P0[0].im;
+                    double str = (double)P0[side].re - a0r, sti = (double)P0[1].im - a0i;
+                    ii = (int)floor(((double)eqr - a0r) / str + 0.5);
+                    qq = (int)floor(((double)eqi - a0i) / sti + 0.5);
+                    if (ii < 0) ii = 0; else if (ii >= side) ii = side - 1;
+                    if (qq < 0) qq = 0; else if (qq >= side) qq = side - 1;
+                    best = ii * side + qq;
+                } else
                 for (k = 0; k < d->tn[ti]; k++) {
                     ofdm_cpx P = d->pts[d->toff[ti] + k];
                     double dr = (double)(eqr - P.re), di = (double)(eqi - P.im);

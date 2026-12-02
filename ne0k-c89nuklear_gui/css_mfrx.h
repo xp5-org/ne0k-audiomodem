@@ -45,6 +45,11 @@ typedef struct {
     int    lost_research;       /* a lost frame's window is searched for a real preamble (mf_lost_window_research) */
     double max_ppm;             /* clock rates beyond this are not clocks (fold / rate list); 500       */
     double min_snr_db;          /* strong-symbol threshold; 0 = the filter's measured noise p99 (mf_min_snr_db) */
+    unsigned long crc_xor;      /* this geometry's CRC mask, css_fec.SHORT_CRC_XOR; 0 = the plain CRC          */
+    int    alias_on;            /* mf_alias_info: alias is a shorter geometry this preamble also locks on, the */
+    css_enc_cfg alias;          /* header-only short frames.  A failed frame whose head passes alias_xor's     */
+    unsigned long alias_xor;    /* check is one of them: no tier 3 rescue.  Used only when alias_xor != crc_xor */
+    int    chase_hot;           /* tier 3: high-energy symbols chased first, mf_rescan_chase_hot: 0 = 5, < 0 = none */
 } cmf_cfg;
 
 void cmf_defaults(cmf_cfg *c);
@@ -92,7 +97,18 @@ typedef struct cmf cmf;
 cmf *cmf_new(const cmf_cfg *c, const cmf_cb *cb, char *err, int errlen);
 void cmf_free(cmf *d);
 void cmf_push(cmf *d, const float *x, long n);
+/* d gets the same pushes as lead, each right after lead's, from the first: d takes lead's whitened audio and, while
+   both search the same window, lead's acquisition scan, so the decisions are those d makes alone.  Same fs, symbol,
+   gap and band; before any push.  0 ok, -1 not twins.  Audio that differs ends it: d whitens its own from there */
+int  cmf_twin(cmf *d, const cmf *lead);
 void cmf_flush(cmf *d);          /* end of the audio: the last short block, then the decoder runs out */
+/* a time budget: once now() reaches t_end, a tier-3 rescan stops at its next safe point and resumes at a later push,
+   with the same decisions.  t_end <= 0 or now 0: none, the default.  cmf_flush always runs out */
+void cmf_deadline(cmf *d, double t_end, double (*now)(void));
+/* a rescan stopped at the deadline: push nothing more until cmf_resume, with the budget renewed, has finished it, so
+   the decoder never trails the pushes.  cmf_resume runs the decoder on the audio it has */
+int  cmf_yielded(const cmf *d);
+void cmf_resume(cmf *d);
 long cmf_fed(const cmf *d);      /* samples pushed */
 long cmf_read(const cmf *d);     /* samples the decoder has read (it trails the push by < one block) */
 int  cmf_acquired(const cmf *d);
@@ -100,5 +116,9 @@ int  cmf_sps_eff(const cmf *d);
 double cmf_grid_sps(const cmf *d);
 double cmf_strong_db(const cmf *d);   /* the noise-referenced strong-symbol threshold */
 size_t cmf_bytes(const cmf *d);
+/* the file noise-floor values are kept in between runs; "" keeps them in this process only */
+void cmf_nf_cache_file(const char *path);
+/* noise_floor_db measured, never looked up: for gen_css_nf.py.  seg_trim < 0 = the decoder's auto */
+double cmf_noise_floor_for(int fs, double dur, double f_min, double f_max, int seg_trim);
 
 #endif

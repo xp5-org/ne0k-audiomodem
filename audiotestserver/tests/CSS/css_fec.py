@@ -344,6 +344,25 @@ def seq_fields(raw: int) -> dict:
 
 CRC_CHOICES = (4, 2)
 
+# The header-only short geometry's own frame check: its CRC goes out XORed with this mask, info.json key
+# "crc_xor".  A short frame read through the main geometry is hdr|crc|00.. with a zero CRC field; with a plain
+# CRC its residue is 0 and the main check passes, so the two geometries could not be told apart.  With the mask
+# the main check fails on every short frame, since mask * x^k is never a multiple of the CRC polynomial.  The
+# main geometry keeps the plain CRC, so its frames and every recording of them read as before.
+SHORT_CRC_XOR = {2: 0x5A3C, 4: 0x5A3CC3A5}
+
+
+def crc_mask(raw, chunk_size, crc_bytes=CRC_BYTES, crc_xor=0):
+    """seq|data|crc|.. with the CRC field XORed with ``crc_xor``: the sender applies it after its plain CRC,
+    the receiver before its plain check.  Bytes past the CRC field are left alone; a frame too short to hold
+    the field comes back as it is and fails the check anyway."""
+    raw = bytes(raw)
+    lo = 1 + chunk_size
+    if not crc_xor or len(raw) < lo + crc_bytes:
+        return raw
+    m = int(crc_xor).to_bytes(crc_bytes, "big")
+    return raw[:lo] + bytes(a ^ b for a, b in zip(raw[lo:lo + crc_bytes], m)) + raw[lo + crc_bytes:]
+
 
 def frame_check(payload, crc_bytes=CRC_BYTES):
     """The frame check over seq|data: CRC-32 (zlib, crc_bytes=4) or CRC-16/CCITT-FALSE

@@ -47,4 +47,12 @@ int  cal_analyse(const cal_probe *p, const float *rec, long nrec, const float *f
 /* LISTEN: the noise-only stretch [*a, *b) of rec (before the probe, else after it).  0 ok, -1 why says why. */
 int  cal_split_floor(const cal_probe *p, const float *rec, long n, long *a, long *b, char *why, int whylen);
 
+/* calibrate.py's sync_chirp; tone_grid at seed 5, fill 0.4, the caller frees bins and empty; multitone with its seed;
+   xcorr_peak, 0 ok; seg_spectrum into out[n_seg / 2 + 1].  For volcal.c */
+double *cal_sync_chirp(int fs, double f0, double f1, double a, long *n);
+int     cal_tone_grid(int fs, double f0, double f1, int n_seg, int **bins, int *nbins, int **empty, int *nempty);
+double *cal_multitone(int fs, const int *bins, int nb, int n_seg, double secs, double peak, unsigned long seed, long *nout);
+int     cal_xcorr_peak(const double *x, long nx, const double *ref, long nref, double *lag, double *q);
+int     cal_seg_spectrum(const double *x, long nx, int n_seg, double *out);
+
 #endif

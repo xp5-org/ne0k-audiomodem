@@ -1,7 +1,32 @@
 # Frames sized in time, not bytes (design, 2026-11-22)
 
-Status: DESIGN, nothing implemented.  Reference first, Qt app + this Python modem, then the C ports --
-libofdm, c89 GUI, ofdm_dos -- and the I/Q engine, per the usual rule.
+Status: DESIGN.  Built so far, c89 only: `ofdm.frame_ms` sizing each direction's chunk from the agreed tables by the
+3.2 rule with frame_min_bytes and frame_max_ms, on every link type, again at every table change: stream, half,
+oneway and arq; the 3.3 header on half, oneway and arq, `qlf_pack2` in `ne0k-c89nuklear_gui/ql_frame.c`, the ACK
+still in it until 3.5; full duplex and bcast keep their frames, a full chunk packing as many as fit; an arq link with
+a carrier schedule or tx_window_chunks sizes its chunks once, at most 256 B; the complex link, `iq_link.c`, each
+table's frames.  The half re-probe of 3.7a, decision 1 below, is built in c89 behind `ofdm.half_reprobe`.  What is
+left is in that GUI's PARITY_AUDIT.md section 11.  The user put c89 first, then Qt, the Python modem, ofdm_dos and the I/Q engine.
+
+**Design gap, raised 2026-11-30.**  The modem was meant to have one setting for the frame or window LENGTH IN
+TIME -- say 4 ms on a fast I/Q link, 1 s on audio -- with the bytes per frame scaled to the link rate the BAT
+gives, section 3.2 `frame_ms`.  Neither app has it.  Both still size frames in bytes, `ofdm.chunk_bytes`, so
+a user who wants throughput has to work out a byte count per channel by hand, and the default is wrong for
+every good channel.  Measured on the c89 GUI through the GNU Radio PlutoSDR bridge,
+`prereqs/gnuradio/gr_pluto_bridge.py`, NBFM 10 kHz deviation, 300-3400 Hz, stream link, 4096 B sent, BAT
+56 of 57 carriers at 51 dB SNR, bytes that reached the receiver in the 5 s after its first byte:
+
+| chunk_bytes | max_bits_per_bin | kbit/s |
+|---|---|---|
+| 32, default | 2, default | 0.92 |
+| 255, the u8 cap | 2 | 2.85 |
+| 255 | 6 | 5.30 |
+
+The testlists `pluto-bridge-sim` and `pluto-bridge-air` set 255 and 6 as the stopgap.  What closes the gap is
+phase 1 of section 4 with the 3.2 rule: `frame_ms` / `frame_max_ms` / `frame_min_bytes` per profile, bytes
+derived at both ends from the table after the BAT exchange, the `len u8` and 255 B window caps gone, in Qt,
+c89 and the I/Q engine together.  A time below one symbol rounds up to whole symbols: 4 ms is a fraction of an
+audio n_fft 1024 symbol, 26.7 ms, so short frame times are for the I/Q and wide SDR profiles.
 
 ## 1. The problem
 
@@ -371,7 +396,11 @@ B1 done 2026-11-23; A / B2 done 2026-11-23 with the c89 full-duplex data plane, 
 **Open decisions:**
 1. Half and the re-probe: a 5 s probe plus the 2 s key-up lead does not fit a 5 s window's ~3 s, the same
    wall the RobustLink update hit.  Either the sender spends two of its windows on it, data waits ~2
-   windows, or half gets B1 only and zeroed carriers stay off there.
+   windows, or half gets B1 only and zeroed carriers stay off there.  -- Built in c89, 2026-11-30, the first
+   way with the split probe's parts: the receiver's PRQ1 takes a window's frame like TBL1; the sender plays
+   the probe in its next windows as parts that each fit one, as many as a whole probe's symbols need; the
+   receiver joins them, seg_join, without grading those windows, and merges as full duplex does.  Opt-in,
+   `ofdm.half_reprobe`, both ends c89: a Qt half peer would take PRQ1 for data.
 2. Ceiling on the way up: IqLink has none -- a carrier can climb past what the handshake gave it, up to 6 bits.
    Port as is, or cap at the handshake table? -- Built as IqLink, capped by max_bits_per_bin; see B status.
 3. `reprobe_s` 60 s as IqLink, for the audio link too? -- Built at 60 s, plus `reprobe_off_s` 15 s.

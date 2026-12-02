@@ -9,6 +9,10 @@ length on the host and writes the numbers out as C assignments, so the guest bin
 the configuration the host-side C decoder would use.  Encoder side: training symbols, preamble, gap and
 taper as css_encoder.encode() lays them out, plus the reference sample count for a self-check.
 
+The plan is the least audio that still runs the whole receiver once: one frame of one byte at 0.3 s symbols,
+so training, preamble, body and the CRC anchor all run, sampled at 12 kHz, which carries the 400-2700 Hz band.
+Decode cost scales with audio seconds times sample rate, so this keeps Help > Calibrate short on a P54C.
+
     gen_css_bench.py <ne0k-audiomodem checkout> [out.h]
 """
 import contextlib, io, json, os, sys, tempfile
@@ -19,13 +23,13 @@ T = os.path.join(SRC, "audiotestserver", "tests")
 sys.path[:0] = [T, os.path.join(T, "CSS")]
 import css_encoder, css_pll_c  # noqa: E402
 
-# The GUI's CssConfig defaults (crc 2, diff on, chunk 8, gap 0.05, 3-cycle taper), on the nuklear app's band
-# and the OFDM bench's sample rate.
-FS, F_MIN, F_MAX = 22050, 400.0, 2700.0
-DURS = (0.15, 0.3, 0.5)
-ENC = dict(fs=FS, f_min=F_MIN, f_max=F_MAX, chunk_size=8, crc_bytes=2, diff_encode=True, rs_t=0,
+# The GUI's CssConfig framing: crc 2, diff on, gap 0.05, 3-cycle taper; a chunk of 1 byte so the one frame is
+# as short as the format allows.  12 kHz is the lowest common rate above twice F_MAX.
+FS, F_MIN, F_MAX = 12000, 400.0, 2700.0
+DURS = (0.3,)
+ENC = dict(fs=FS, f_min=F_MIN, f_max=F_MAX, chunk_size=1, crc_bytes=2, diff_encode=True, rs_t=0,
            symbol_gap_frac=0.05, edge_taper_cycles=3.0, amplitude=0.8, lead_silence_syms=4)
-MSG = "ne0k CSS P54C test"          # 18 bytes -> 3 frames of 8
+MSG = "n"                           # 1 byte -> 1 frame of 1
 
 
 def one(dur, tmp):

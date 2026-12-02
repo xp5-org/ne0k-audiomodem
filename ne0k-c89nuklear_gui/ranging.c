@@ -236,6 +236,11 @@ int rng_busy(void) { return R.st != S_IDLE && R.st != S_DONE; }
 void rng_cancel(void) { R.st = S_IDLE; strcpy(R.state, "idle"); }
 const char *rng_state(void) { return R.state[0] ? R.state : "idle"; }
 
+double rng_speed(double temp_c)
+{
+    return temp_c <= -273.15 ? -1.0 : 331.3 * sqrt(1.0 + temp_c / 273.15);
+}
+
 double rng_distance(double rtt, double turn, double speed, double ppm, double bias)
 {
     return (rtt - turn / (1.0 + ppm * 1e-6)) / 2.0 * speed + bias;

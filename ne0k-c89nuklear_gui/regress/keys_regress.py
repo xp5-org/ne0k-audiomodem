@@ -37,6 +37,67 @@ NOT_PROBED = {
     "ofdm.isi_derate": "scales by the ISI the probe measures; the loop and hs_air2 channels have none to speak of, so the BAT is the same",
     "ofdm.table_adapt": "acts only when carriers drop out mid-link; hs_air2 has no notch: qt_interop_live.py jam=audio,notch=... checks it",
 }
+# the announce round, the mesh node's tuning and the CSS control plane of css_promote_ofdm
+for _k in ("general.announce_round", "general.announce_bat_mode", "general.announce_cycle_s"):
+    NOT_PROBED[_k] = ("mesh_regress.py announce2-c-c / announce3-c-c-c / announce-bcast3-c-c-c: the round, the pair turns, the "
+                      "broadcast BAT round on confirmed tables, TEXT in the data turns across cycles of 180 s")
+NOT_PROBED["general.announce_bat_turn_s"] = ("mesh_regress.py announce-* run at 60 s, every turn ending on its GO or pass; "
+                                             "NOT COVERED YET: no test lets a turn time out")
+NOT_PROBED["general.link_idle_s"] = ("mesh_regress.py idle-reap-c-c: with auto_link off the link closes after 30 s quiet; "
+                                     "css_promote_ofdm reads it the same way, no test varies it there")
+NOT_PROBED["general.tx_tail_s"] = ("mesh_regress.py bcast-tail-c-c: the quiet between two own frames grows with it on the "
+                                   "broadcast plane; css_promote_ofdm's outbox runs it at the default")
+for _k in ("general.req_retries", "general.data_retries", "general.mesh_ack_wait_s"):
+    NOT_PROBED[_k] = "gaps_regress.py promote runs the CSS control plane at the defaults; no test varies it"
+NOT_PROBED["general.hold_s"] = ("NOT COVERED YET: css_promote_ofdm holds off after a REQ between two other nodes; the promote "
+                                "probes run two nodes only")
+NOT_PROBED["general.cw_id_hold_s"] = ("NOT COVERED YET: carrier sense stays busy ham.cw_gap_s + it after a burst with a ham CW "
+                                      "ID on; no test runs a mesh or promote link with a CW ID")
+NOT_PROBED["ofdm.hear_own"] = ("NOT COVERED YET: the OFDM link decodes its own TX too, for a self-loop through a null sink; "
+                               "the loop: device needs two ends to show it")
+# the voice channel: voc_regress.py checks the codec, voice_live.py two nodes; the probes below the rest
+for _k in ("voice.enabled", "voice.mode", "voice.codebook", "voice.mic_device", "voice.phones_device", "voice.playout_ms",
+           "voice.mode_byte"):
+    NOT_PROBED[_k] = ("voice_live.py: A's file: microphone through two nodes on hs_air2.py to B's file: headphones, matched "
+                      "against voctool's decode; --bare with mode_byte off")
+NOT_PROBED["voice.lost"] = ("voc_regress.py V4: repeat_fade and silence on a lost superframe; voice_live.py counts the ones "
+                            "the channel played as lost")
+NOT_PROBED["voice.ptt_key"] = "a key held in the window: the GUI only; VOICE TALK ON is the same switch, the voice probe uses it"
+NOT_PROBED["voice.mic_gain_db"] = "NOT COVERED YET: scales the microphone before the encoder and the VOX level"
+NOT_PROBED.update({"ports.p%d_%s" % (k, f): "NOT COVERED YET: port %d of ports.c, a second OFDM station on its own "
+                   "devices; no port test runs yet" % k
+                   for k in (1, 2, 3) for f in ("enabled", "rx", "tx", "topology", "link_type", "role", "node_id", "peer_id",
+                                                "hub_id")})
+NOT_PROBED.update({"ports.iso_%s" % p: "NOT COVERED YET: TX between ports, mute or turns; no port test runs yet"
+                   for p in ("01", "02", "03", "12", "13", "23")})
+_probed_slot = {"input.i2_" + f for f in ("on", "use", "type", "device", "level_db", "filter", "lo_hz", "hi_hz", "agc", "agc_db")} | \
+               {"output.o2_" + f for f in ("on", "use", "type", "device", "level_db")}
+NOT_PROBED.update({"%s.%s%d_%s" % (sec, pre, k, f): "NOT COVERED YET: Settings > I/O slot %d, devslot.c; only Input 2 and "
+                   "Output 2 as the vocoder's files are probed" % k
+                   for sec, pre, fs in (("input", "i", ("on", "use", "type", "device", "rate", "bits", "channel", "level_db",
+                                                        "filter", "lo_hz", "hi_hz", "compressor", "agc", "agc_db", "ptt_key")),
+                                        ("output", "o", ("on", "use", "type", "device", "rate", "bits", "channel", "level_db",
+                                                         "filter", "lo_hz", "hi_hz", "compressor", "agc", "agc_db", "key_line",
+                                                         "key_device")))
+                   for k in (1, 2, 3, 4) for f in fs if "%s.%s%d_%s" % (sec, pre, k, f) not in _probed_slot})
+_probed_r1 = {"on", "role", "type", "gr_signal", "gr_medium", "host", "port", "gr_nodes", "gr_base_port", "gr_node",
+              "gr_format", "gr_noise_amp", "rx_mhz", "gain_db", "rtl_ppm", "rtl_index", "bw_khz"}
+NOT_PROBED.update({"radio.r%d_%s" % (k, f): "NOT COVERED YET: Settings > I/O > Radios, devslot.c's sdr: and iq: addresses"
+                   for k in (1, 2, 3, 4) for f in ("on", "role", "type", "direction", "device", "host", "port", "gr_signal",
+                                                   "gr_medium", "gr_format", "gr_nodes", "gr_base_port", "gr_node",
+                                                   "gr_noise_amp", "rx_mhz", "tx_mhz", "rx_chain", "tx_chain", "rate_ksps",
+                                                   "bw_khz", "gain_db", "atten_db", "rtl_ppm", "rtl_index")
+                   if not (k == 1 and f in _probed_r1)})
+NOT_PROBED["ports.bridge"] = "NOT COVERED YET: repeat, mesh relay and hub backbone across ports; no port test runs yet"
+NOT_PROBED["ports.backbone_port"] = "NOT COVERED YET: with ports.bridge hub_backbone"
+NOT_PROBED["ofdm.frame_ms"] = ("chunks sized in time on stream, half, oneway and arq links: pluto-bridge-sim "
+                               "speed_fill_frame_ms runs two nodes with it set and checks the chunk size and rate in the log")
+NOT_PROBED["ofdm.frame_max_ms"] = ("with frame_ms: the ceiling a chunk grows to for frame_min_bytes, read at the link's "
+                                   "sizing and logged there")
+NOT_PROBED["ofdm.frame_min_bytes"] = ("with frame_ms: the payload floor of a chunk, read at the link's sizing and logged "
+                                      "there")
+NOT_PROBED["ofdm.half_reprobe"] = ("c89 only, both ends: PRQ1 and the probe in window-sized parts on a half link; "
+                                   "it acts once a carrier is graded out, no probe here grades one")
 # keys a link data plane reads, from the 1e / 1f ports
 for _k in ("ofdm.duplex", "ofdm.ec_taps"):
     NOT_PROBED[_k] = "hs_link_regress.py full-fdd-* / full-ec-c-c set it and check the full-duplex data plane"
@@ -63,15 +124,24 @@ for _k in ("udp.role", "udp.chunk_bytes", "udp.sender_id", "udp.bat_file"):
                       "at udp.dest_port, both ways with Qt; hs_link_regress.py bcast-* the carrier and hsl_preset")
 NOT_PROBED["ofdm.tx_window_chunks"] = ("gaps_regress.py arqwin: 600 B in reserved windows, both ways with Qt; "
                                        "hs_link_regress.py arqwin-c-c / arqwin-drop-c-c")
-NOT_PROBED["udp.autostart"] = "NOT COVERED YET: main.c opens the UDP port at POWER ON with it, no test sets it"
+NOT_PROBED["udp.autostart"] = "gaps_regress.py udpauto: POWER ON on a CSS p2p link takes udp.listen_port; c89 only"
 # the CSS broadcast port and css_promote_ofdm: two-node probes against the Qt app on the GNU Radio medium
 for _k in ("cssbcast.autostart", "cssbcast.role", "cssbcast.link_path", "cssbcast.sender_id"):
     NOT_PROBED[_k] = "gaps_regress.py cssbcast: autostart opens the pty at link_path, send -> receive of sender_id, TIME lock"
 for _k in ("cssbcast.text_bytes", "cssbcast.time_every", "cssbcast.gap_s", "cssbcast.tx_latency_s"):
     NOT_PROBED[_k] = "gaps_regress.py cssbcast runs at the defaults (DATA / TIME packets on the air); no test varies it"
 NOT_PROBED["general.auto_link"] = "gaps_regress.py promote: on (the default), the initiator trains the link at POWER ON"
-for _k in ("general.slot_s", "general.cw_slots", "general.cw_max_slots", "general.ack_stagger_s", "general.blockout_role"):
+for _k in ("general.slot_s", "general.cw_slots", "general.cw_max_slots", "general.ack_stagger_s"):
     NOT_PROBED[_k] = "gaps_regress.py promote runs the CSS outbox at the defaults; no test varies it"
+# blockout on the ofdm_only mesh node: three virtual-time nodes, and the REQ / END audio against Qt's codec
+for _k in ("general.blockout_role", "general.blockout_peer", "general.blockout_at_s", "general.blockout_duration_s",
+           "general.blockout_payload"):
+    NOT_PROBED[_k] = ("mesh_regress.py blockout-*: announce and reply legs, a muted bystander, BLOCKOUT_REQ / END "
+                      "decoded by Qt's try_decode_msg and Qt's REQ muting a c89 node")
+for _k in ("output.sample_rate", "output.tx_channels"):
+    NOT_PROBED[_k] = ("audio_out_regress.py: a file: sink at 44100 that a 44100 node decodes, a gr: device kept at "
+                      "48000, tx_channels both / left / right / an I/Q sink in the WAV it writes")
+NOT_PROBED["general.blockout_go_file"] = "mesh_regress.py blockout-gofile-c-c: the announce waits for the file, not the timer"
 # the ofdm_only mesh node (mesh.c): two-node probes against the Qt app, and the virtual-time node
 NOT_PROBED["general.beacon"] = ("gaps_regress.py mesh: on (the default), 'heard OFDM beacon from N' both ways with Qt; "
                                 "mesh_regress.py beacon-*")
@@ -79,9 +149,27 @@ NOT_PROBED["general.first_beacon_s"] = ("mesh_regress.py beacon-c-qt runs it at 
                                         "the default 20 s")
 for _k in ("general.beacon_min_s", "general.beacon_max_s"):
     NOT_PROBED[_k] = "gaps_regress.py mesh runs at the defaults: one beacon per node inside the probe, no test varies it"
-NOT_PROBED["general.mesh_dst"] = ("gaps_regress.py mesh runs at 0 (the best neighbour: link.neighbors, then the link to it); "
-                                  "no test pins a peer")
+NOT_PROBED["remote.console_mode"] = "console_tty_regress.py: NE0K_SERIAL on a pty, both modes, echo, editing, the prompt, RX lines"
 NOT_PROBED["serial.rx_host"] = "the mesh node listens for it before any beacon is heard; no test sets it"
+# airtime windows, the passive OFDM detector and the broadcast plane: virtual-time nodes in mesh_regress.py / ofdmdet_regress.py
+for _k in ("general.airtime_windows", "general.hs_window_s", "general.hs_slots", "general.hs_guard_s",
+           "general.hs_init_offset_s"):
+    NOT_PROBED[_k] = ("mesh_regress.py airtime-math against Qt's Airtime, airtime-c-c, airtime-gate-c-c, mesh3-air-c-c-c; "
+                      "the windows run on the wall clock, which one node over the control port cannot show")
+for _k in ("general.ofdm_detect", "general.ofdm_detect_period_s", "general.ofdm_detect_thr"):
+    NOT_PROBED[_k] = ("ofdmdet_regress.py: twelve captures through C and Qt's detect_ofdm_activity; the re-arm needs a "
+                      "given-up OFDM upgrade, which one node cannot show")
+for _k in ("serial.ack", "serial.retries"):
+    NOT_PROBED[_k] = ("gaps_regress.py serialack: CSS p2p, the buffer ACKed and TXDONE, the receiver off and TXFAIL after "
+                      "RETRY 1 and RETRY 2, c89 and Qt both ways; the port's retries on a p2p ofdm_only link are not probed")
+NOT_PROBED["ofdm.fallback_bits"] = ("hs_link_regress.py arq-auto-*: rate cap auto keeps the tables on a clear path, falls back "
+                                    "to RobustLink on thin ones; the choice needs a trained link, which one node cannot show")
+NOT_PROBED["ofdm.fade_misses"] = ("hs_link_regress.py arq-fade-*: a path that fades after link up moves both ends to "
+                                   "RobustLink mid-link; the move needs a trained link, which one node cannot show")
+NOT_PROBED["general.id_slot_s"] ="mesh_regress.py bcast15-c / bcast15-nohop-c run the broadcast plane at the default 0.1 s"
+for _k in ("general.mesh_plane", "general.hop_limit", "general.mesh_retries"):
+    NOT_PROBED[_k] = ("mesh_regress.py bcast-*: 2, 3 and 15 nodes that all hear each other and a 4-node line that needs "
+                      "two relays; the plane only shows between nodes")
 # the hub MAC (hub.c): what one node cannot show
 NOT_PROBED["general.hub_turn_s"] = ("only a POLL to a trained client carries it: hub_regress.py relay3 runs the hub at 20 s and "
                                     "looks for 'tx POLL to=2 00c8'; hub_interop_live.py runs the default with Qt on the air")
@@ -167,6 +255,202 @@ if want("honest"):
         n.ctl(f"SET {k} {old}")
     n.stop()
     print(f"2. SET / DESCRIBE: {n_ok} of {len(keys)} keys reply as the sources say ({len(keys) - len(READ)} stored only)")
+
+# -- 2b. a combination the engine rejects is reported on every path that applies it ----------------------------------
+if want("reject"):
+    n = node("reject")
+    lo = float(n.ctl("GET ofdm.freq_lo")[0].split("=", 1)[1])
+    BAD = f"ofdm.freq_hi {lo + 10:g}"                   # under one carrier above freq_lo: rk_reopen fails
+
+    def rej(r, what):
+        # the reply names the key put back, and only that key: the others already match the running engine
+        if not (r[-1].startswith("ERR rejected") and f"{BAD} put back to" in r[-1]) or \
+                any(k in r[-1] for k in ("ofdm.freq_lo", "ofdm.n_fft", "ofdm.pilot_spacing", "ofdm.cp_ratio")):
+            fail(f"reject: {what} replied {r[-1]!r}, not ERR rejected naming {BAD} alone")
+
+    def hi():
+        return n.ctl("GET ofdm.freq_hi")[0].split("=", 1)[1]
+
+    good = hi()
+    rej(n.ctl("SET " + BAD), "SET with the modem off")
+    n.ok("AUDIO OPEN loop: loop:")
+    n.ok("POWER ON")
+    r = n.ctl("SET " + BAD)
+    if r[-1] != "OK pending-restart":
+        fail(f"reject: SET while on replied {r[-1]!r}, not OK pending-restart")
+    rej(n.ctl("RESTART"), "RESTART")
+    if hi() != good:
+        fail(f"reject: ofdm.freq_hi reads {hi()} after the rejected RESTART, not {good}")
+    n.ok("SET " + BAD)
+    n.ok("POWER OFF")
+    rej(n.ctl("POWER ON"), "POWER ON with a pending bad SET")
+    if n.info().get("modem") != "on":
+        fail(f"reject: modem={n.info().get('modem')} after the rejected POWER ON, not on: it runs on the old settings")
+    if hi() != good:
+        fail(f"reject: ofdm.freq_hi reads {hi()} after the rejected POWER ON, not {good}")
+    n.ok("POWER OFF")
+    r = n.ctl("POWER ON")
+    if not r[-1].startswith("OK"):
+        fail(f"reject: a clean POWER ON after the rejection replied {r[-1]!r}")
+    n.ok("SET ofdm.max_bits_per_bin 10")                # 1024-QAM: the engine's ofdm_dx must take it
+    r = n.ctl("RESTART")
+    if r[-1] != "OK restarted" or n.ctl("GET ofdm.max_bits_per_bin")[0] != "ofdm.max_bits_per_bin=10":
+        fail(f"reject: max_bits_per_bin 10 on RESTART replied {r[-1]!r}, reads {n.ctl('GET ofdm.max_bits_per_bin')[0]}")
+    n.stop()
+    print("2b. rejected OFDM combination: SET off, RESTART and POWER ON each reply ERR naming the key put back")
+
+# -- 2c. the voice channel and the diagnostics on one node on loop: ---------------------------------------------------
+VQ = os.environ.get("NE0K_VQ", os.path.join(os.path.dirname(BIN), "ne0k_vq_v1.bin"))
+if want("voice") and os.path.exists(VQ):
+    print("2c. the voice channel on one node")
+    n = node("voice")
+    vd = os.path.join(D, "voice"); os.makedirs(vd, exist_ok=True)
+    mic = os.path.join(vd, "mic.wav")
+    t = np.arange(4 * 8000) / 8000.0
+    tone = (0.3 * np.sin(2 * np.pi * 140 * t) * (0.6 + 0.4 * np.sin(2 * np.pi * 2.0 * t))).astype(np.float64)
+    import wave as _w
+    with _w.open(mic, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000); w.writeframes(np.round(tone * 32767).astype("<i2").tobytes())
+
+    def vstat():
+        line = next((l for l in n.ctl("VOICE") if l.startswith("voice=")), "")
+        return dict(kv.split("=", 1) for kv in line.split() if "=" in kv)
+
+    def vrun(kv, secs=5.0):
+        out = os.path.join(vd, "out_%d.wav" % len(os.listdir(vd)))
+        sets(n, dict({"voice.enabled": "True", "voice.codebook": VQ, "voice.mic_device": "file:" + mic,
+                      "voice.phones_device": "file:" + out}, **kv))
+        time.sleep(secs)
+        st = vstat()
+        n.ok("SET voice.enabled False")
+        time.sleep(1.0)
+        with _w.open(out, "rb") as w:
+            y = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(np.float64) / 32768.0
+        return st, float(np.sqrt(np.mean(y ** 2))) if len(y) else 0.0
+
+    n.ok("SET general.modem ofdm_only")
+    n.ok("AUDIO OPEN loop: loop:")
+    n.ok("POWER ON")
+    st1, r1 = vrun({"voice.talk": "open", "voice.sidetone": "True", "voice.phones_level": 0.8})
+    st2, r2 = vrun({"voice.talk": "open", "voice.sidetone": "True", "voice.phones_level": 0.4})
+    check(r1 > 0.01 and 0.4 < r2 / max(r1, 1e-9) < 0.6, "voice.sidetone on -> our coded voice in the headphones; "
+          "voice.phones_level 0.4 against 0.8 -> half the level", f"rms {r1:.4f} / {r2:.4f}", ["voice.sidetone", "voice.phones_level"])
+    st3, r3 = vrun({"voice.talk": "open", "voice.sidetone": "False", "voice.phones_level": 0.8})
+    check(r3 < 0.002 and int(st3.get("sent", 0)) > 0, "voice.sidetone off -> nothing of ours in the headphones, the link still "
+          "gets the superframes", f"rms {r3:.4f}, sent {st3.get('sent')}", ["voice.talk"])
+    st4, _ = vrun({"voice.talk": "vox", "voice.vox_db": -60, "voice.vox_hang_s": 0.5})
+    st5, _ = vrun({"voice.talk": "vox", "voice.vox_db": -3})
+    check(int(st4.get("sent", 0)) > 0 and int(st5.get("sent", 0)) == 0, "voice.talk vox: over voice.vox_db -60 -> sent, under "
+          "-3 dBFS -> nothing", f"sent {st4.get('sent')} / {st5.get('sent')}", ["voice.vox_db"])
+    sets(n, {"voice.enabled": "True", "voice.codebook": VQ, "voice.mic_device": "file:" + mic, "voice.phones_device": "null:",
+             "voice.talk": "ptt"})
+    time.sleep(2.0)
+    quiet0 = int(vstat().get("sent", 0))
+    n.ok("VOICE TALK ON"); time.sleep(3.0); n.ok("VOICE TALK OFF"); time.sleep(1.0)
+    talked = int(vstat().get("sent", 0))
+    m = n.mark()
+    sets(n, {"voice.talk": "vox", "voice.vox_db": -60, "voice.vox_hang_s": 3.0, "voice.mic_device": "file:" + mic})
+    on_at = n.wait_log(r"voice: talking", 10, m)
+    end_at = n.wait_log(r"voice: over", 20, m)
+    n.ok("SET voice.enabled False")
+    check(quiet0 == 0 and talked > 0, "voice.talk ptt: nothing until VOICE TALK ON, superframes while it is on",
+          f"before {quiet0}, after {talked}")
+    span = end_at[0] - on_at[0] if on_at and end_at else None
+    check(span is not None and 6.0 <= span <= 8.5, "voice.vox_hang_s 3 -> the spurt of a 4 s tone ends 3 s after it",
+          f"talking for {span if span is None else round(span, 1)} s", ["voice.vox_hang_s"])
+
+    # VOCODER > Talk: the PTT key's delays, from VOICE TALK ON and OFF to the talk spurt's log lines
+    sets(n, {"voice.enabled": "True", "voice.codebook": VQ, "voice.mic_device": "file:" + mic, "voice.phones_device": "null:",
+             "voice.talk": "ptt", "voice.ptt_delay_on_ms": 1500, "voice.ptt_delay_off_ms": 1000})
+    time.sleep(2.0)
+    t_on = n.mark(); n.ok("VOICE TALK ON")
+    a = n.wait_log(r"voice: talking", 6, t_on)
+    time.sleep(2.5)
+    t_off = n.mark(); n.ok("VOICE TALK OFF")
+    b = n.wait_log(r"voice: over", 6, t_off)
+    n.ok("SET voice.enabled False")
+    d_on = a[0] - t_on if a else None
+    d_off = b[0] - t_off if b else None
+    check(d_on is not None and 1.3 <= d_on <= 2.2 and d_off is not None and 0.8 <= d_off <= 1.7,
+          "voice.ptt_delay_on_ms 1500 -> talking 1.5 s after the key; voice.ptt_delay_off_ms 1000 -> over 1 s after it",
+          f"on after {d_on if d_on is None else round(d_on, 2)} s, over after {d_off if d_off is None else round(d_off, 2)} s",
+          ["voice.ptt_delay_on_ms", "voice.ptt_delay_off_ms"])
+
+    # Settings > I/O: the microphone and headset as Input 2 and Output 2, the old voice.* devices pointed elsewhere
+    def srun(i2, o2, secs=5.0):
+        out = os.path.join(vd, "slot_%d.wav" % len(os.listdir(vd)))
+        kv = {"voice.mic_device": "null:", "voice.phones_device": "null:", "voice.talk": "open", "voice.sidetone": "True",
+              "input.i2_on": "True", "input.i2_use": "voice_mic", "input.i2_type": "file", "input.i2_device": mic,
+              "input.i2_level_db": 0, "input.i2_filter": "off", "input.i2_agc": "False", "input.i2_compressor": "off",
+              "output.o2_on": "True", "output.o2_use": "voice_phones", "output.o2_type": "file", "output.o2_device": out,
+              "output.o2_level_db": 0, "output.o2_filter": "off", "output.o2_compressor": "off", "output.o2_agc": "False"}
+        kv.update({"input.i2_" + k: v for k, v in i2.items()}); kv.update({"output.o2_" + k: v for k, v in o2.items()})
+        sets(n, dict({"voice.enabled": "True", "voice.codebook": VQ}, **kv))
+        time.sleep(secs)
+        n.ok("SET voice.enabled False")
+        time.sleep(1.0)
+        if not os.path.exists(out):
+            return 0.0
+        with _w.open(out, "rb") as w:
+            y = np.frombuffer(w.readframes(w.getnframes()), "<i2").astype(np.float64) / 32768.0
+        return float(np.sqrt(np.mean(y ** 2))) if len(y) else 0.0
+
+    s0 = srun({}, {})
+    s1 = srun({}, {"level_db": -6.02})
+    check(s0 > 0.01 and 0.4 < s1 / max(s0, 1e-9) < 0.6, "input.i2 and output.o2 used for the vocoder -> the slots' files carry "
+          "the speech, not voice.mic_device; output.o2_level_db -6 -> half the level",
+          f"rms {s0:.4f} / {s1:.4f}", ["input.i2_on", "input.i2_use", "input.i2_type", "input.i2_device", "output.o2_on",
+                                       "output.o2_use", "output.o2_type", "output.o2_device", "output.o2_level_db"])
+    s2 = srun({"filter": "custom", "lo_hz": 1000, "hi_hz": 3000}, {})
+    check(s2 < 0.3 * s0, "input.i2_filter custom 1000 to 3000 Hz -> the 140 Hz tone is gone before the encoder",
+          f"rms {s2:.4f} against {s0:.4f}", ["input.i2_filter", "input.i2_lo_hz", "input.i2_hi_hz"])
+    s3 = srun({"level_db": -20}, {})
+    s4 = srun({"level_db": -20, "agc": "True", "agc_db": -12}, {})
+    check(s4 > 2.0 * s3, "input.i2_agc on, target -12 dBFS -> a microphone 20 dB down comes back up",
+          f"rms {s3:.4f} without, {s4:.4f} with", ["input.i2_level_db", "input.i2_agc", "input.i2_agc_db"])
+    sets(n, {"input.i2_on": "False", "output.o2_on": "False"})
+    n.stop()
+
+if want("diag"):
+    print("2d. the event log, the log detail and the serial lines on one node")
+    n = node("diag")
+    dd = os.path.join(D, "diagcap")
+    sets(n, {"diag.out_dir": dd, "diag.event_db": "True", "general.modem": "ofdm_only"})
+    n.ok("AUDIO OPEN loop: loop:")
+    n.ok("POWER ON")
+    n.ok("SEND event log probe")
+    time.sleep(4.0)
+    n.ok("SET diag.event_db False")
+    time.sleep(0.5)
+    import sqlite3 as _sq
+    dbs = sorted(glob.glob(os.path.join(dd, "*", "events_*.sqlite")))
+    rows = logs = 0
+    if dbs:
+        con = _sq.connect(dbs[-1])
+        rows = con.execute("select count(*) from events where type='LinkEvent'").fetchone()[0]
+        logs = con.execute("select count(*) from log where line like '%event log probe%' or line like 'TX%'").fetchone()[0]
+        meta = dict(con.execute("select key, value from meta").fetchall())
+        con.close()
+    check(bool(dbs) and rows > 0 and logs > 0 and "wav_rx_start" in (meta if dbs else {}),
+          "diag.event_db on -> events_*.sqlite in diag.out_dir with log and LinkEvent rows, as engine/eventdb.py's",
+          f"{dbs[-1] if dbs else 'no file'}: {rows} events, {logs} log lines", ["diag.event_db"])
+    for flag in ("False", "True"):
+        n.ok(f"SET diag.log_serial {flag}")
+        m = n.mark()
+        r = n.ctl("PORT OPEN")
+        hit = n.wait_log(r"^serial: ready", 3, m)
+        n.ctl("PORT CLOSE")
+        check((hit is not None) == (flag == "True"), f"diag.log_serial {flag} -> the serial bridge's lines "
+              f"{'in' if flag == 'True' else 'not in'} the log", f"{r[-1]}; {hit[1] if hit else 'no serial: line'}", ["diag.log_serial"])
+    n.ok("POWER OFF")
+    sets(n, {"general.modem": "css", "diag.detail": "basic"})
+    n.ok("POWER ON")
+    m = n.mark()
+    n.ok("SEND det")
+    hit = n.wait_log(r"^RX ok \(CSS\)", 40, m)
+    check(hit is not None and hit[1].startswith('RX ok (CSS): 3 B "det"'), "diag.detail basic -> one short line per CSS packet",
+          hit[1] if hit else "no CSS RX line", ["diag.detail"])
+    n.stop()
 
 # -- 3. behaviour probes on one node ---------------------------------------------------------------------------------
 print("3. behaviour probes (one node, loop:)")
@@ -263,9 +547,9 @@ if want("grid"):
     grid_probe({"css.chunk_size": 8, "css.crc_bytes": 4}, lambda i, l: "CRC-32" in i["css.geometry"], "css.crc_bytes 4 -> css.geometry", ["css.crc_bytes"])
     grid_probe({"css.crc_bytes": 2, "general.role": "responder"}, lambda i, l: any(x.startswith("hs: responder") for x in l),
                "general.role responder -> hs: responder", ["general.role"])
-    grid_probe({"general.role": "auto", "general.node_id": 2, "general.peer_id": 1}, lambda i, l: any(x.startswith("hs: responder") for x in l),
-               "general.role auto, node 2 / peer 1 -> responder (hsl_role_auto)", ["general.node_id", "general.peer_id"])
-    grid_probe({"general.node_id": 1, "general.peer_id": 15, "general.link_type": "bcast"},
+    grid_probe({"general.role": "auto", "general.node_id": 2}, lambda i, l: any(x.startswith("hs: responder") for x in l),
+               "general.role auto, nothing to send -> responder: point to point waits for a message", ["general.node_id"])
+    grid_probe({"general.node_id": 1, "general.link_type": "bcast"},
                lambda i, l: any("link_type bcast has no data plane" in x for x in l), "general.link_type bcast -> 'no data plane' line", ["general.link_type"])
     grid_probe({"general.link_type": "half", "general.topology": "mesh"},
                lambda i, l: i.get("link") == "mesh node 1" and any(x.startswith("mesh node 1 started") for x in l),
@@ -289,10 +573,10 @@ if want("grid"):
     sets(n, {"general.link_type": "half"})
     grid_probe({"general.topology": "p2p", "ofdm.snr_estimator": "percentile"}, lambda i, l: any("snr_estimator percentile" in x for x in l),
                "ofdm.snr_estimator percentile -> 'graded with mean' line", ["ofdm.snr_estimator"])
-    grid_probe({"ofdm.snr_estimator": "mean", "ofdm.power_save": "True", "ofdm.carrier_db": -30},
-               lambda i, l: any("power save on: decoding only above -30.0 dBFS" in x for x in l), "ofdm.power_save + ofdm.carrier_db -30 -> gated receiver",
-               ["ofdm.power_save"])
-    grid_probe({"ofdm.power_save": "False", "ofdm.carrier_db": -55, "general.modem": "robustlink"}, lambda i, l: i.get("modulation") == "robustlink",
+    grid_probe({"ofdm.snr_estimator": "mean", "general.power_save": "True", "general.carrier_db": -30},
+               lambda i, l: any("power save on: decoding only above -30.0 dBFS" in x for x in l), "general.power_save + general.carrier_db -30 -> gated receiver",
+               ["general.power_save"])
+    grid_probe({"general.power_save": "False", "general.carrier_db": -55, "general.modem": "robustlink"}, lambda i, l: i.get("modulation") == "robustlink",
                "general.modem robustlink -> INFO modulation", ["general.modem"])
     n.stop()
 
@@ -357,7 +641,7 @@ if want("css"):
     # power save: the gate's receiver-on / -off lines.  hang_s: how long the receiver stays on after our packet
     hold = {}
     for hang in (0.5, 4.0):
-        restart(n, {"css.power_save": "True", "css.hear_own": "True", "css.hang_s": hang, "css.carrier_db": -55, "css.carrier_margin_db": 10})
+        restart(n, {"general.power_save": "True", "css.hear_own": "True", "css.hang_s": hang, "general.carrier_db": -55, "general.carrier_margin_db": 10})
         m = n.mark()
         air, _ = tx_line(n, "CSS packet")
         # the receiver stays on while it decodes our packet (~10 s), then for hang_s of quiet
@@ -365,21 +649,21 @@ if want("css"):
         hold[hang] = (off[0] - on[0] - air) if on and off and air else None
     check(None not in hold.values() and hold[4.0] - hold[0.5] > 2.0, "css.hang_s 0.5 -> 4 -> the gate holds the receiver ~3.5 s longer",
           f"held {hold}", ["css.hang_s"])
-    check(hold.get(0.5) is not None, "css.power_save True -> receiver gated on our packet", "", ["css.power_save"])
+    check(hold.get(0.5) is not None, "general.power_save True -> receiver gated on our packet", "", ["general.power_save"])
     n.stop()
     # threshold and margin: a -30 dBFS noise floor on the loop; where does the gate settle?
     n = node("cssnoise")
     n.ok("AUDIO OPEN loop: loop:-30"); n.ok("SET general.modem css"); n.ok("POWER ON"); time.sleep(1)
 
     def gate_end(kv):
-        m = restart(n, dict({"css.power_save": "True", "css.hear_own": "True", "css.hang_s": 0.5}, **kv), settle=12)
+        m = restart(n, dict({"general.power_save": "True", "css.hear_own": "True", "css.hang_s": 0.5}, **kv), settle=12)
         st = [l for _, l in n.lines_since(m) if "power save: " in l and "receiver o" in l]
         return "on" if st and st[-1].endswith("receiver on") else "off"
 
-    g = {(c, mg): gate_end({"css.carrier_db": c, "css.carrier_margin_db": mg}) for c, mg in ((-60, 0), (-10, 0), (-100, 0), (-100, 25))}
-    check(g[(-60, 0)] == "on" and g[(-10, 0)] == "off", "css.carrier_db -60 / -10 over -30 dBFS noise -> gate on / off", str(g), ["css.carrier_db"])
-    check(g[(-100, 0)] == "on" and g[(-100, 25)] == "off", "css.carrier_margin_db 0 / 25 over the room floor -> gate on / off", str(g),
-          ["css.carrier_margin_db"])
+    g = {(c, mg): gate_end({"general.carrier_db": c, "general.carrier_margin_db": mg}) for c, mg in ((-60, 0), (-10, 0), (-100, 0), (-100, 25))}
+    check(g[(-60, 0)] == "on" and g[(-10, 0)] == "off", "general.carrier_db -60 / -10 over -30 dBFS noise -> gate on / off", str(g), ["general.carrier_db"])
+    check(g[(-100, 0)] == "on" and g[(-100, 25)] == "off", "general.carrier_margin_db 0 / 25 over the room floor -> gate on / off", str(g),
+          ["general.carrier_margin_db"])
     n.stop()
 
 # 3c. RobustLink: the receiver's build line, TX airtime / peak
@@ -419,8 +703,8 @@ if want("rl"):
     a0, p0 = tx_line(n, "RobustLink")
     restart(n, {"rl.n_lead": 2}); a1, _ = tx_line(n, "RobustLink")
     check(a0 and a1 and a1 < a0, "rl.n_lead 6 -> 2 -> shorter TX", f"{a0} -> {a1} s", ["rl.n_lead"])
-    restart(n, {"rl.amplitude": 0.2}); _, p1 = tx_line(n, "RobustLink")
-    check(p1 is not None and abs(p1 - 0.2) < 0.02, "rl.amplitude 0.2 -> TX peak 0.2", f"{p0} -> {p1}", ["rl.amplitude"])
+    restart(n, {"ofdm.amplitude": 0.2}); _, p1 = tx_line(n, "RobustLink")
+    check(p1 is not None and abs(p1 - 0.2) < 0.02, "ofdm.amplitude 0.2 -> TX peak 0.2", f"{p0} -> {p1}", ["ofdm.amplitude"])
     n.stop()
 
 # 3d. station ID: when it is sent, its airtime, its level and pitch on air
@@ -447,7 +731,7 @@ if want("ham"):
     check(air is not None and abs(peak_hz(b, fs) - 1200) < 20, "ham.cw_tone_hz 1200 -> CW at 1200 Hz on air", f"{peak_hz(b, fs):.0f} Hz", ["ham.cw_tone_hz"])
     sets(n, {"ham.id_amplitude": 0.3, "ham.cw_tone_hz": 800})
 
-    HAM0 = {"ham.callsign": "N0CALL", "ham.id_mode": "cw", "ham.enabled": "True", "ham.ident_mode": "ham", "ham.id_interval_s": 600}
+    HAM0 = {"ham.callsign": "N0CALL", "ham.id_mode": "cw", "ham.enabled": "True", "ham.ident_mode": "ascii", "ham.id_interval_s": 600}
 
     def send_ids(kv, two=False, wait=0.0):
         """A fresh node (no ID sent yet: the 10-minute timer has not started), CSS SEND with ham settings kv: the ident lines
@@ -499,13 +783,13 @@ if want("hs"):
         time.sleep(max(0.0, hit[0] + air + 0.5 - n.now()))       # let it play out: the next RESTART would wait for our own TX
         return air, hit[0] - t_start[0], hs
 
-    p0, d0, hs0 = first_probe({})
+    p0, d0, hs0 = first_probe({"general.keyup_tone": "True"})
     print(f"   (base: probe {p0} s on air incl. key-up, {d0:.1f} s after the start)" if p0 else "   (base probe not seen)")
     p, _, _ = first_probe({"general.keyup_tone": "False"})
     check(p0 and p and abs(p0 - p - 2.0) < 0.15, "general.keyup_tone False -> probe 2 s shorter (no key-up lead)", f"{p0} -> {p} s", ["general.keyup_tone"])
     p, _, _ = first_probe({"general.keyup_tone": "True", "general.keyup_lead_s": 1.0})
     check(p0 and p and abs(p0 - p - 1.0) < 0.15, "general.keyup_lead_s 1 -> probe 1 s shorter", f"{p0} -> {p} s", ["general.keyup_lead_s"])
-    p, _, hs = first_probe({"general.keyup_lead_s": 2.0, "ofdm.probe_duration_s": 8})
+    p, _, hs = first_probe({"general.keyup_tone": "True", "general.keyup_lead_s": 2.0, "ofdm.probe_duration_s": 8})
     check(p0 and p and p > p0 + 2.5 and "8.0 s probe" in hs, "ofdm.probe_duration_s 8 -> longer probe", f"{p0} -> {p} s", ["ofdm.probe_duration_s"])
     # measurement symbols are carved out of the same probe length: the probe audio changes, not its length
     def probe_audio(kv):
@@ -538,31 +822,31 @@ if want("hs"):
     # carrier sense: -20 dBFS noise on the loop holds the first probe back (up to 15 s) unless ignored or under the threshold
     n.ok("AUDIO OPEN loop: loop:-20"); n.ok("POWER ON")
     time.sleep(2)
-    # steady noise is the room once carrier sense follows the room floor (ofdm.carrier_margin_db, 2026-11-23): the
+    # steady noise is the room once carrier sense follows the room floor (general.carrier_margin_db, 2026-11-23): the
     # busy channel of these probes is the old fixed threshold, margin 0.  They are level sense: with
     # general.carrier_sense symbol, the default, noise is never one of our symbols and nothing here would hold
     sets(n, {"general.carrier_sense": "level"})
     _, droom, _ = first_probe({})
-    _, dbusy, _ = first_probe({"ofdm.carrier_margin_db": 0})
+    _, dbusy, _ = first_probe({"general.carrier_margin_db": 0})
     _, dign, _ = first_probe({"general.ignore_busy": "True"})
-    _, dthr, _ = first_probe({"general.ignore_busy": "False", "ofdm.carrier_db": -10})
-    restart(n, {"ofdm.carrier_db": -55, "ofdm.carrier_margin_db": 10}, settle=0)
-    _, dsym, _ = first_probe({"general.carrier_sense": "symbol", "ofdm.carrier_margin_db": 0})
-    restart(n, {"ofdm.carrier_margin_db": 10}, settle=0)
+    _, dthr, _ = first_probe({"general.ignore_busy": "False", "general.carrier_db": -10})
+    restart(n, {"general.carrier_db": -55, "general.carrier_margin_db": 10}, settle=0)
+    _, dsym, _ = first_probe({"general.carrier_sense": "symbol", "general.carrier_margin_db": 0})
+    restart(n, {"general.carrier_margin_db": 10}, settle=0)
     check(None not in (dbusy, dsym) and dbusy > 10 and dsym < 5,
           "general.carrier_sense symbol -> the -20 dBFS noise is not one of our symbols: the probe goes at once, margin 0 too (level: held)",
           f"level {dbusy} s, symbol {dsym} s", ["general.carrier_sense"])
     check(None not in (dbusy, droom) and dbusy > 10 and droom < 5,
-          "ofdm.carrier_margin_db 10 -> steady -20 dBFS noise is the room, the probe goes at once (0: held as busy)",
-          f"margin 0 {dbusy} s, margin 10 {droom} s", ["ofdm.carrier_margin_db"])
+          "general.carrier_margin_db 10 -> steady -20 dBFS noise is the room, the probe goes at once (0: held as busy)",
+          f"margin 0 {dbusy} s, margin 10 {droom} s", ["general.carrier_margin_db"])
     check(None not in (dbusy, dign) and dbusy > 10 and dign < 5, "general.ignore_busy True -> probe at once over a busy channel",
           f"busy {dbusy}, ignored {dign} s", ["general.ignore_busy"])
-    check(None not in (dbusy, dthr) and dthr < 5, "ofdm.carrier_db -10 -> the -20 dBFS noise no longer counts as busy",
-          f"busy {dbusy}, -10 dB threshold {dthr} s", ["ofdm.carrier_db"])
+    check(None not in (dbusy, dthr) and dthr < 5, "general.carrier_db -10 -> the -20 dBFS noise no longer counts as busy",
+          f"busy {dbusy}, -10 dB threshold {dthr} s", ["general.carrier_db"])
     # receive polling: decode attempts over 15 s of noise (a quiet line gives the receiver nothing to try)
     dec = {}
     for ps in (0.5, 5.0):
-        restart(n, {"ofdm.carrier_db": -55, "general.ignore_busy": "True", "ofdm.poll_s": ps}, settle=25)   # probe at once, then listen
+        restart(n, {"general.carrier_db": -55, "general.ignore_busy": "True", "ofdm.poll_s": ps}, settle=25)   # probe at once, then listen
         mm = re.search(r"decodes=(\d+)", n.info().get("ofdm.link.tx", ""))
         dec[ps] = int(mm.group(1)) if mm else None
     check(None not in dec.values() and dec[5.0] <= 6 and dec[0.5] >= 2 * dec[5.0] + 2, "ofdm.poll_s 0.5 -> 5 -> fewer receive attempts in 25 s", str(dec), ["ofdm.poll_s"])
@@ -577,40 +861,74 @@ if want("io"):
         f.write(f'#!/bin/sh\necho "$@" > {argf}\nwhile :; do head -c 9600 /dev/zero; sleep 0.1; done\n')
     os.chmod(os.path.join(fake, "rtl_fm"), 0o755)
     n = node("io", env={"PATH": fake + os.pathsep + os.environ["PATH"]})
-    sets(n, {"output.io_type": "gnuradio", "output.location": "remote", "output.host": "127.0.0.9", "output.port": 6123})
+
+    def getv(k):
+        return next((l.split("=", 1)[1] for l in n.ctl(f"GET {k}") if l.startswith(k + "=")), "")
+
+    # Radio 1, GNU Radio connecting to a node: AUDIO OPEN with no address goes to its host and port
+    sets(n, {"radio.r1_on": "True", "radio.r1_role": "modem", "radio.r1_type": "gnuradio", "radio.r1_gr_signal": "audio",
+             "radio.r1_gr_medium": "connect", "radio.r1_host": "127.0.0.9", "radio.r1_port": 6123})
     r = n.ctl("AUDIO OPEN")
-    check("127.0.0.9:6123" in r[-1], "output.io_type gnuradio + location remote + host / port -> connects to host:port", r[-1][:90],
-          ["output.io_type", "output.location", "output.host", "output.port"])
-    sets(n, {"output.location": "local", "output.gr_nodes": 3, "output.gr_base_port": 7300, "output.gr_node": 2, "output.gr_format": "sc16",
-             "output.gr_noise_amp": 0.05})
+    check("127.0.0.9:6123" in r[-1], "radio.r1_type gnuradio + gr_medium connect + host / port -> connects to host:port", r[-1][:90],
+          ["radio.r1_on", "radio.r1_role", "radio.r1_type", "radio.r1_gr_signal", "radio.r1_gr_medium", "radio.r1_host", "radio.r1_port"])
+    sets(n, {"radio.r1_gr_medium": "start", "radio.r1_gr_nodes": 3, "radio.r1_gr_base_port": 7300, "radio.r1_gr_node": 2,
+             "radio.r1_gr_format": "sc16", "radio.r1_gr_noise_amp": 0.05})
     r = n.ctl("AUDIO OPEN")
     ok = r[-1].startswith("OK") and "gr:127.0.0.1:7302/sc16" in r[-1]
     if r[-1].startswith("ERR") and ("GNU Radio" in r[-1] or "gr_rf_medium" in r[-1]):
         print(f"   skip GNU Radio local medium: {r[-1][:100]}")
-        NOT_PROBED.update({k: "no GNU Radio on this host" for k in ("output.gr_nodes", "output.gr_base_port", "output.gr_node", "output.gr_format",
-                                                                   "output.gr_noise_amp")})
+        NOT_PROBED.update({k: "no GNU Radio on this host" for k in ("radio.r1_gr_nodes", "radio.r1_gr_base_port", "radio.r1_gr_node",
+                                                                   "radio.r1_gr_format", "radio.r1_gr_noise_amp")})
     else:
-        check(ok, "output.gr_base_port 7300 + gr_node 2 + gr_format sc16 -> gr:127.0.0.1:7302/sc16", r[-1][:90],
-              ["output.gr_base_port", "output.gr_node", "output.gr_format"])
+        check(ok, "radio.r1_gr_medium start + gr_base_port 7300 + gr_node 2 + gr_format sc16 -> gr:127.0.0.1:7302/sc16", r[-1][:90],
+              ["radio.r1_gr_base_port", "radio.r1_gr_node", "radio.r1_gr_format"])
         ps = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
         med = next((l for l in ps.splitlines() if "gr_rf_medium" in l and "--base-port 7300" in l), "")
         check("--nodes 3" in med and "--noise-amp 0.05" in med and "--format sc16" in med,
-              "output.gr_nodes 3 + gr_noise_amp 0.05 -> the medium runs 3 nodes with that noise", med[-120:], ["output.gr_nodes", "output.gr_noise_amp"])
+              "radio.r1_gr_nodes 3 + gr_noise_amp 0.05 -> the medium runs 3 nodes with that noise", med[-120:],
+              ["radio.r1_gr_nodes", "radio.r1_gr_noise_amp"])
         n.ctl("AUDIO CLOSE")
         for l in ps.splitlines():
             if "gr_rf_medium" in l and "--base-port 7300" in l:
                 subprocess.run(["pkill", "-f", "gr_rf_medium.*--base-port 7300"])
-    sets(n, {"output.io_type": "libsdr", "output.sdr_freq_mhz": 99.5, "output.sdr_gain_db": 20, "output.sdr_ppm": 5, "output.sdr_device": 1})
+    # Radio 1, an RTL-SDR: receive only, rtl_fm's arguments from its fields; transmit stays on the dock
+    sets(n, {"radio.r1_type": "rtlsdr", "radio.r1_rx_mhz": 99.5, "radio.r1_gain_db": 20, "radio.r1_rtl_ppm": 5, "radio.r1_rtl_index": 1})
     r = n.ctl("AUDIO OPEN")
     time.sleep(1.0)
     a = open(argf).read().split() if os.path.exists(argf) else []
     kv = dict(zip(a[::2], a[1::2]))
     check(r[-1].startswith("OK") and kv.get("-f") == "99500000" and kv.get("-g") == "20" and kv.get("-p") == "5" and kv.get("-d") == "1",
-          "output.sdr_freq_mhz / sdr_gain_db / sdr_ppm / sdr_device -> rtl_fm -f 99500000 -g 20 -p 5 -d 1", " ".join(a)[:100],
-          ["output.sdr_freq_mhz", "output.sdr_gain_db", "output.sdr_ppm", "output.sdr_device"])
+          "radio.r1_type rtlsdr + rx_mhz / gain_db / rtl_ppm / rtl_index -> rtl_fm -f 99500000 -g 20 -p 5 -d 1", " ".join(a)[:100],
+          ["radio.r1_rx_mhz", "radio.r1_gain_db", "radio.r1_rtl_ppm", "radio.r1_rtl_index"])
     n.ctl("AUDIO CLOSE")
+    # Channel bandwidth: the complex modem's I/Q rate, @RATE = kHz / 0.84
+    sets(n, {"radio.r1_type": "gnuradio", "radio.r1_gr_signal": "iq", "radio.r1_gr_medium": "connect", "radio.r1_gr_format": "cf32",
+             "radio.r1_bw_khz": 150})
+    r = n.ctl("AUDIO OPEN")
+    check("iq:127.0.0.9:6123@178571" in r[-1], "radio.r1_bw_khz 150 -> iq:...@178571, the I/Q rate the carriers fill 0.84 of",
+          r[-1][:90], ["radio.r1_bw_khz"])
+    n.ctl("AUDIO CLOSE")
+    # an old dock of gnuradio or libsdr: moved onto the first radio that is off, the dock back to sound cards
+    sets(n, {"radio.r1_on": "False", "radio.r1_bw_khz": 0, "output.location": "remote", "output.host": "127.0.0.8",
+             "output.port": 6124, "output.gr_format": "sc16"})
+    sets(n, {"output.io_type": "gnuradio"})
+    got = {k: getv(k) for k in ("output.io_type", "radio.r1_on", "radio.r1_type", "radio.r1_gr_medium", "radio.r1_host",
+                                "radio.r1_port", "radio.r1_gr_format")}
+    check(got == {"output.io_type": "audio", "radio.r1_on": "True", "radio.r1_type": "gnuradio", "radio.r1_gr_medium": "connect",
+                  "radio.r1_host": "127.0.0.8", "radio.r1_port": "6124", "radio.r1_gr_format": "sc16"},
+          "output.io_type gnuradio, the old dock -> Radio 1 with its location / host / port / gr_format; the dock back to audio",
+          str(got)[:140], ["output.io_type", "output.location", "output.host", "output.port", "output.gr_format"])
+    sets(n, {"radio.r1_on": "False", "output.sdr_freq_mhz": 88.1, "output.sdr_gain_db": 30, "output.sdr_ppm": 2, "output.sdr_device": 0})
+    sets(n, {"output.io_type": "libsdr"})
+    got = {k: getv(k) for k in ("output.io_type", "radio.r1_on", "radio.r1_type", "radio.r1_rx_mhz", "radio.r1_gain_db", "radio.r1_rtl_ppm")}
+    check(got.get("output.io_type") == "audio" and got.get("radio.r1_type") == "rtlsdr" and float(got.get("radio.r1_rx_mhz") or 0) == 88.1
+          and float(got.get("radio.r1_gain_db") or 0) == 30 and got.get("radio.r1_rtl_ppm") == "2",
+          "output.io_type libsdr, the old dock -> Radio 1 an RTL-SDR with sdr_freq_mhz / sdr_gain_db / sdr_ppm", str(got)[:140],
+          ["output.sdr_freq_mhz", "output.sdr_gain_db", "output.sdr_ppm", "output.sdr_device"])
+    NOT_PROBED.update({k: "the old dock's local medium: moved onto a radio's gr_nodes / gr_base_port / gr_node / gr_noise_amp, "
+                       "probed there" for k in ("output.gr_nodes", "output.gr_base_port", "output.gr_node", "output.gr_noise_amp")})
+    sets(n, {"radio.r1_on": "False"})
     # UDP data port, listen side: a datagram to listen_host:listen_port goes on the air
-    sets(n, {"output.io_type": "audio"})
     n.ok("AUDIO OPEN loop: loop:"); n.ok("SET general.modem css"); n.ok("POWER ON")
     sets(n, {"udp.listen_host": "127.0.0.2", "udp.listen_port": 7411})
     n.ok("UDP OPEN")
@@ -746,7 +1064,8 @@ if AIR and want("air"):
         for nm, nid, peer, kv in (("A", 1, 2, a_kv or {}), ("B", 2, 1, b_kv or {})):
             nd = Node(BIN, AD, free_port())
             nd.name = nm
-            sets(nd, dict({"general.modem": "ofdm_only", "general.node_id": nid, "general.peer_id": peer}, **common, **kv))
+            sets(nd, dict({"general.modem": "ofdm_only", "general.node_id": nid,
+                           "general.role": "initiator" if nm == "A" else "responder"}, **common, **kv))
             nd.ok(f'AUDIO OPEN "cmd:cat rx{nm}" "cmd:python3 air.py --copy tx{nm}"')
             nodes[nm] = nd
         for nd in nodes.values():
@@ -796,7 +1115,7 @@ if AIR and want("air"):
     # R1: half duplex with a window that holds no frame
     air, nodes, st = link("R1 half", {"general.link_type": "half", "ofdm.window_s": 2, "ofdm.guard_s": 1, "ofdm.chunk_bytes": 40})
     room = [l for nd in nodes.values() for _, l in nd.lines_since(0) if "leaves no room" in l]
-    check(any("window_s=2 guard_s=1 keyup_lead_s=2 leaves no room for one 40-byte frame" in l for l in room),
+    check(any("window_s=2 guard_s=1 keyup_lead_s=0 leaves no room for one 40-byte frame" in l for l in room),
           "ofdm.window_s 2 + guard_s 1 + chunk_bytes 40 -> the half-duplex window is refused", (room or ["no such line"])[0][:100],
           ["ofdm.window_s", "ofdm.guard_s", "ofdm.chunk_bytes"])
     unlink(air, nodes)

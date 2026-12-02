@@ -19,6 +19,7 @@
 #include <sys/time.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <linux/fb.h>
 #include <linux/input.h>
 #include <linux/kd.h>
@@ -92,6 +93,7 @@ int plat_open(int w, int h, int min_w, int min_h, const char *title)
     struct fb_fix_screeninfo f;
     const char *dev = getenv("NE0K_FB");
     (void)w; (void)h; (void)title;
+    if (getpid() == 1) mount("proc", "/proc", "proc", 0, 0);   /* the program is init: /proc for INFO's memory lines */
     fbfd = open(dev && *dev ? dev : "/dev/fb0", O_RDWR);
     if (fbfd < 0) { fprintf(stderr, "cannot open framebuffer: %s (CONFIG_FB, vesafb/vga16fb?).  Try: --selftest\n", strerror(errno)); return 2; }
     if (ioctl(fbfd, FBIOGET_VSCREENINFO, &v) < 0 || ioctl(fbfd, FBIOGET_FSCREENINFO, &f) < 0) {
@@ -132,7 +134,10 @@ static int key_of(int code)
     case KEY_END: return PK_END;
     case KEY_LEFTSHIFT: case KEY_RIGHTSHIFT: return PK_SHIFT;
     case KEY_ESC: return PK_ESC;
-    default: return PK_NONE;
+    case KEY_LEFTCTRL: case KEY_RIGHTCTRL: return PK_CTRL;
+    case KEY_F11: return PK_F11;
+    case KEY_F12: return PK_F12;
+    default: return code >= KEY_F1 && code <= KEY_F10 ? PK_F1 + (code - KEY_F1) : PK_NONE;
     }
 }
 

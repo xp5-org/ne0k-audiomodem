@@ -2,8 +2,8 @@
 # Copyright (c) 2026 XP5-ORG
 """A CSS receiver never ACKs, and never delivers, a packet its sender is still transmitting.
 
-css_modem frames carry no length field and no last-chunk flag, so when the receiver loses the sender after a
-frame (a fade right after chunk 0) it ends the transmission there and hands chunk 0 up as a whole packet while the
+css_modem packets carry no length field, and the last-chunk mark is set only with css.last_flag, so without it a
+receiver that loses the sender after a frame (a fade right after chunk 0) ends the transmission there and hands chunk 0 up as a whole packet while the
 rest is still on the air.  ACKs skip carrier sense, so that ACK keys over the sender's remaining frames.  The serial
 bridge's own length byte tells a cut packet from a whole one; the ACK also waits while the receiver is inside a
 transmission."""

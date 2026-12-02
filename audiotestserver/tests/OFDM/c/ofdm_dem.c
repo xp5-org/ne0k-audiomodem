@@ -25,7 +25,7 @@
  * must all use this one constant: when 8PSK raised the check to 5 but the block
  * stayed 4 * 4, table 4 overwrote table 0's entries and ran off the block
  * (wrong BPSK/64QAM bytes, a heap overrun that crashed the float32 build). */
-#define DEM_MAX_TABS   5
+#define DEM_MAX_TABS   7          /* widths 1, 2, 3, 4, 6, 8, 10 */
 
 struct ofdm_dem {
     int n_fft, cp_len, bin_lo, n_occupied, sym;
@@ -51,6 +51,8 @@ struct ofdm_dem {
     unsigned char *tbits; /* n_bits_total                            */
     unsigned char *bits;  /* payload_bytes*8 scratch                 */
     double    *q_err, *q_ref;  /* caller's n_data_carriers arrays, or NULL (ofdm_dem_set_quality) */
+    const int *const *sym_bpb; /* ofdm_dem_set_sym_bpb: one table per data symbol, or NULL */
+    int        sym_n;
 };
 
 static size_t al8(size_t v) { return (v + 7u) & ~(size_t)7u; }
@@ -178,6 +180,7 @@ int ofdm_dem_init(ofdm_dem **dp, void *mem, size_t memlen,
     d->pilot_re = (ofdm_real)pilot_re; d->pilot_im = (ofdm_real)pilot_im;
     d->n_tabs = n_tabs;
     d->q_err = d->q_ref = 0;
+    d->sym_bpb = 0; d->sym_n = 0;
 
     /* SYNC count is ceil(data/period), NOT an integer divide -- a SYNC is
      * inserted BEFORE every period-th data symbol, so 5 data at period 32 is
@@ -217,6 +220,13 @@ int ofdm_dem_init(ofdm_dem **dp, void *mem, size_t memlen,
 
     *dp = d;
     return 0;
+}
+
+void ofdm_dem_set_sym_bpb(ofdm_dem *d, const int *const *rows, int n_rows)
+{
+    if (!d) return;
+    d->sym_bpb = rows && n_rows > 0 ? rows : 0;
+    d->sym_n = d->sym_bpb ? n_rows : 0;
 }
 
 void ofdm_dem_set_quality(ofdm_dem *d, double *err, double *ref)
@@ -384,7 +394,8 @@ int ofdm_dem_frame(ofdm_dem *d, const double *rx, int n, int frame_start,
 
     if (!d || !rx || !out || !info || frame_start < 0) return -1;
     if (out_cap < d->payload_bytes) return -4;
-    if (frame_start + d->sym * (d->total_body + 1) > n) return -2;
+    /* per-symbol tables decode whatever part of the body the capture holds: the caller reads the bits it got */
+    if (d->sym_bpb ? frame_start + d->sym * 3 > n : frame_start + d->sym * (d->total_body + 1) > n) return -2;
     scale = (ofdm_real)(1.0 / sqrt((double)d->n_fft));
 
     if (d->q_err)
@@ -399,6 +410,7 @@ int ofdm_dem_frame(ofdm_dem *d, const double *rx, int n, int frame_start,
     for (s = 0; s < d->data_syms + d->n_syncs; s++) {
         int is_sync;
         if (pos + d->cp_len + d->n_fft > n) break;
+        if (d->sym_bpb && data_cnt >= d->sym_n) break;     /* the rows end the frame */
         sym_fft(d, rx, pos);
         pos += d->sym;
 
@@ -440,7 +452,7 @@ int ofdm_dem_frame(ofdm_dem *d, const double *rx, int n, int frame_start,
                 double bestd = 0.0;
 
                 if (d->pilot_mask[i]) continue;
-                b_val = d->bpb[data_i];
+                b_val = d->sym_bpb ? d->sym_bpb[data_cnt][data_i] : d->bpb[data_i];
                 data_i++;
                 if (b_val == 0) continue;
 
@@ -469,6 +481,20 @@ int ofdm_dem_frame(ofdm_dem *d, const double *rx, int n, int frame_start,
                  * argmin(|eq - pts|**2); |.| is monotone in |.|**2 so the
                  * decision is the same, and ties break to the lowest index on
                  * both sides because the scan is ascending with a strict <. */
+                if (b_val >= 8) {
+                    /* 256 / 1024-QAM: the square grid's nearest point per axis, two roundings instead of 256 or 1024
+                     * distances a carrier.  Same decision as the scan below except on an exact midpoint, where the
+                     * scan keeps the lower index and this rounds up.  64-QAM keeps the scan, the graded reference. */
+                    const ofdm_cpx *P0 = d->pts + d->toff[ti];
+                    int side = 1 << (b_val / 2), ii, qq;
+                    double a0r = (double)P0[0].re, a0i = (double)P0[0].im;
+                    double str = (double)P0[side].re - a0r, sti = (double)P0[1].im - a0i;
+                    ii = (int)floor(((double)eqr - a0r) / str + 0.5);
+                    qq = (int)floor(((double)eqi - a0i) / sti + 0.5);
+                    if (ii < 0) ii = 0; else if (ii >= side) ii = side - 1;
+                    if (qq < 0) qq = 0; else if (qq >= side) qq = side - 1;
+                    best = ii * side + qq;
+                } else
                 for (k = 0; k < d->tn[ti]; k++) {
                     ofdm_cpx P = d->pts[d->toff[ti] + k];
                     double dr = (double)(eqr - P.re), di = (double)(eqi - P.im);

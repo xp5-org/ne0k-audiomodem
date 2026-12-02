@@ -884,3 +884,27 @@ done:
     free(rec); free(fl_x); free(fl); free(one); free(sp); free(tx_sp); free(G); free(S); free(ref_step); free(heard); free(lin); free(sws);
     return rb.len;
 }
+
+/* ---- the calibrate.py helpers volcal.c shares: the same functions, nothing added ---- */
+double *cal_sync_chirp(int fs, double f0, double f1, double a, long *n) { return sync_chirp(fs, f0, f1, a, n); }
+
+int cal_tone_grid(int fs, double f0, double f1, int n_seg, int **bins, int *nbins, int **empty, int *nempty)
+{
+    cal_probe p;
+    memset(&p, 0, sizeof p);
+    if (tone_grid(fs, f0, f1, n_seg, &p) != 0) { free(p.bins); free(p.empty); return -1; }
+    *bins = p.bins; *nbins = p.nbins; *empty = p.empty; *nempty = p.nempty;
+    return 0;
+}
+
+double *cal_multitone(int fs, const int *bins, int nb, int n_seg, double secs, double peak, unsigned long seed, long *nout)
+{
+    return multitone(fs, bins, nb, n_seg, secs, peak, seed, nout);
+}
+
+int cal_xcorr_peak(const double *x, long nx, const double *ref, long nref, double *lag, double *q)
+{
+    return xcorr_peak(x, nx, ref, nref, lag, q);
+}
+
+int cal_seg_spectrum(const double *x, long nx, int n_seg, double *out) { return seg_spectrum(x, nx, n_seg, out); }

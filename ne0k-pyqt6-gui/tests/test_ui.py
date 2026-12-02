@@ -63,6 +63,44 @@ def test_open_file_source_and_close(win, qtbot, tmp_path):
     assert win.spectro._buf is None
 
 
+def test_calibrate_link_button(win, qtbot, monkeypatch):
+    """Calibrate link: enabled with audio open and the modem off, Stop while it runs, the modem cannot start
+    meanwhile, and the result box shows the verdict, the clock offset and the device rates."""
+    import threading
+    from PySide6.QtWidgets import QMessageBox
+    from modemgui.engine import linkcal
+    P, D = linkcal.Probe, linkcal.Direction
+    gate, seen = threading.Event(), {}
+
+    def fake_run_pair(session, base, role=None, nffts=None, *a, log=None, stop=None, **k):
+        seen["n_fft"] = base.n_fft
+        gate.wait(10)
+        dirs = [linkcal.judge(D("rx", [P(60, 67, 20.0, None, -12.5)] * 2, sent=8, got=8)),
+                linkcal.judge(D("tx", [P(58, 67, 19.0, None, 12.25)] * 2, sent=8, got=8))]
+        return [linkcal.LinkCalResult(base.n_fft, base.cp_ratio, base.fs, dirs, 1.0, [], (48000, 48000, 44100, None))]
+    monkeypatch.setattr(linkcal, "run_pair", fake_run_pair)
+    assert not win.io.cal_btn.isEnabled()                          # no audio yet
+    win.session.open("loop:lcui", "loop:lcui")
+    qtbot.waitUntil(lambda: win.io.open_btn.text() == "Close audio", timeout=3000)
+    assert win.io.cal_btn.isEnabled()
+    win.io.cal_btn.click()
+    assert win.io.cal_btn.text() == "Stop calibration" and not win.io.power_btn.isEnabled()
+    win._power_on()
+    assert not win.modem_on                                        # refused while calibrating
+    gate.set()
+    qtbot.waitUntil(lambda: win.io.cal_btn.text() == "Calibrate link", timeout=5000)
+    box = win.findChild(QMessageBox, "link_cal_result")
+    assert box is not None and box.text().startswith("PASS")
+    assert "rx=-12.5 tx=+12.2" in box.text() and "peer_rx=44100 peer_tx=?" in box.text()
+    assert seen["n_fft"] == win.app.ofdm.n_fft and win.io.power_btn.isEnabled()
+    box.close()
+    win.io.power_btn.click()
+    assert win.modem_on and not win.io.cal_btn.isEnabled()         # the modem on: no link calibration
+    win.io.power_btn.click()
+    assert win.io.cal_btn.isEnabled()
+    win.io.toggle_open()
+
+
 def test_selection_persists_by_name(win, tmp_path, qtbot):
     win.io.settings.setValue("io/rx_addr", "sd:99"); win.io.settings.setValue("io/rx_name", "")
     win.io.refresh()                      # stale address that no longer exists -> falls back

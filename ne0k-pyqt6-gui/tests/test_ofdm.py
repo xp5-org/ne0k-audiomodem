@@ -118,6 +118,34 @@ def test_ham_id_takes_a_window_slot_and_the_peer_hears_it(pair):
         sa.ident.cfg = HamConfig()
 
 
+@pytest.mark.parametrize("call,added", [("N0CALL", 1), ("VK2ABC/P1234", 2)])
+def test_ham_ofdm_id_gets_an_extended_slot_and_the_turns_hold(pair, call, added):
+    """An OFDM ID is longer than a 5 s window's 3 s slot: an IDX1 frame grows the slot by whole windows, the peer skips
+    them and hears the ID, and the frame after it lands with no retry on either side.  A 6-character callsign takes a
+    10 s slot, one added window, so the sender keeps the next window; 12 characters take 15 s and the turn passes."""
+    from modemgui.engine.modemcfg import HamConfig
+    a, b, sa, sb = pair
+    sa.ident.cfg = HamConfig(enabled=True, callsign=call, id_mode="ofdm", id_interval_s=3600, id_end_delay_s=0)
+    sa.ident.reset()
+    sb.ident.heard.clear()
+    n0 = len(sa.ident.sent)
+    r0 = (a.retry_count, b.retry_count)
+    try:
+        assert a.send(b"after the ofdm id")
+        assert b.got[-1] == b"after the ofdm id"
+        sent = [r for _, _, r in sa.ident.sent[n0:]]
+        assert sent == [f"window slot, {added} window{'s' * (added != 1)} added"]
+        t0 = time.monotonic()
+        while not sb.ident.heard and time.monotonic() - t0 < 10:
+            time.sleep(0.2)
+        assert sb.ident.heard and sb.ident.heard[0][1:] == ("ofdm", f"DE {call}")
+        assert b.send(b"and back")
+        assert a.got[-1] == b"and back"
+        assert (a.retry_count, b.retry_count) == r0
+    finally:
+        sa.ident.cfg = HamConfig()
+
+
 @pytest.mark.parametrize("mode", ["oneway", "half"])
 def test_ham_id_on_from_the_start_does_not_break_the_handshake(made, mode):
     """Ham ID on before the link starts, timer defaults (interval 600 s, end-of-transmission delay 5 s).  Each node

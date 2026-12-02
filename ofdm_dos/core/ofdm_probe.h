@@ -106,6 +106,10 @@ extern "C" {
 #define OFDM_FLOOR_8PSK  12.5   /* QPSK + 20log(d_qpsk/d_8psk)=5.3 dB, +0.2 */
 #define OFDM_FLOOR_16QAM 14.0
 #define OFDM_FLOOR_64QAM 21.0
+/* 256 / 1024-QAM: 64-QAM's 6 dB over its AWGN threshold carried up, about 6 dB a level.  Not measured yet; the BAT
+ * reaches them only when max_bits allows 8 or 10. */
+#define OFDM_FLOOR_256QAM  27.0
+#define OFDM_FLOOR_1024QAM 33.0
 
 typedef struct ofdm_probe ofdm_probe;
 

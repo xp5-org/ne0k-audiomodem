@@ -33,7 +33,7 @@
 
 /* ---- frame layout ------------------------------------------------------
  * header : magic(8) | n_entries(8) | crc16(16)          = 32 bits
- * body   : n_entries * 3 bits, MSB first
+ * body   : n_entries * 3 bits, MSB first: the bit count, 5 = 8 bits and 7 = 10
  * The CRC covers the body only; magic and count are checked first so a
  * mis-synced frame is rejected before its length is ever trusted as a
  * buffer bound. Getting that order wrong is how a bad decode becomes a
@@ -236,7 +236,9 @@ long bat_encode(const ofdm_cfg *c, void *mem, size_t memlen,
     for (i = 0; i < n_entries; i++) {
         int v = bits[i];
         if (v < 0) v = 0;
-        if (v > 7) v = 7;
+        if (v == 8) v = 5;                       /* 3-bit entries: the bit count, 5 = 256-QAM and 7 = 1024-QAM */
+        else if (v == 10) v = 7;
+        else if (v > 7) v = 0;
         bat_put_bits(framebits + BAT_HDR_BITS, &pos, (unsigned long)v,
                      BAT_BITS_PER_ENTRY);
     }
@@ -383,8 +385,11 @@ static int bat_try(struct bat_ws *w, const ofdm_cfg *c, const double *rx, long n
     if (bat_crc16(body, nb) != crc_rx) return -4;
 
     pos = BAT_HDR_BITS;
-    for (i = 0; i < n_entries; i++)
+    for (i = 0; i < n_entries; i++) {
         bits_out[i] = (int)bat_get_bits(framebits, &pos, BAT_BITS_PER_ENTRY);
+        if (bits_out[i] == 5) bits_out[i] = 8;
+        else if (bits_out[i] == 7) bits_out[i] = 10;
+    }
     return n_entries;
 }
 

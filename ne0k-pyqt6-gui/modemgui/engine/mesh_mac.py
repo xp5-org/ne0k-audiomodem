@@ -128,10 +128,12 @@ class Csma:
             return ready[0]
         return None
 
-    def poll(self, now: float, channel_busy: bool):
-        """The (job, tag) to transmit now, or None."""
+    def poll(self, now: float, channel_busy: bool, held: bool = False):
+        """The (job, tag) to transmit now, or None.  ``held``: the ISM TX rules hold our next burst, the session's
+        tx_hold_s.  A hold counts as a busy channel: the countdown freezes and nothing is released, so the frame
+        keys up only once the rules let it and the ACK timer after it measures real air."""
         last, self._last = self._last, now
-        busy = channel_busy or now < self._tail_until
+        busy = channel_busy or held or now < self._tail_until
         if busy:
             self._idle_since = None
         elif self._idle_since is None:

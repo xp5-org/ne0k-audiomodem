@@ -274,7 +274,7 @@ w("")
 w("Built when the dialog opens from `txrules/rf_params.json`, not from a config dataclass, and stored as the "
   "free-form settings section rf.  A parameter added to that file appears here, parses in the ;rf: address suffix "
   "and is saved, with no rebuild of either GUI; the rows below are the shipped file's.  Keys are written without "
-  "a section prefix so gen_settings.sh never compiles them into the C89 table.")
+  "a section prefix, and ui_params.json leaves them out, so they never reach the C89 table.")
 w("")
 w("Above the groups: **Describe the TX device here** check box; below them the transmitter description the "
   "session gets, as an ;rf: suffix, and the problems that keep OK from closing the dialog.")

@@ -106,8 +106,8 @@ def _find_menu(win, title):
 
 
 def test_no_stale_entries(win):
-    """Every ui.* / menu.* entry still points at something in the window."""
-    used = {ch.topic_for(x) for x in _widgets(win)}
+    """Every ui.* / menu.* entry still points at something in the window, shown or hidden until it applies."""
+    used = {ch.topic_for(x) for x in win.findChildren(QWidget) if not isinstance(x, QMenu)}
     for top in win.menuBar().actions():
         used.add(ch.menu_key(top.menu()))
         used |= {ch.menu_key(m, a) for m, a in _menu_actions(top.menu(), [])}

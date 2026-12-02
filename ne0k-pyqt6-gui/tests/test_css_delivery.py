@@ -129,11 +129,7 @@ def _end_s(rx):
 
 # -- T2 (D2): a header-only frame after silence is read live and handed up at once ----------------------------------
 
-_D2 = pytest.mark.xfail(strict=True, reason="D2 open: after exact digital silence the short scanner's live lock lands "
-                                            "in the run-in and only a tier 3 refit (mf_refit_off+20) reads the frame")
-
-
-@pytest.mark.parametrize("before", [pytest.param("silence", marks=_D2), "noise", "own_tx"])
+@pytest.mark.parametrize("before", ["silence", "noise", "own_tx"])
 def test_a_header_only_frame_after_silence_is_read_live_and_handed_up_at_once(before):
     """A REQ after exact digital silence, after 1e-3 noise, and right after this node's own transmission (the RX
     path zeroes its own TX, but the chirp tracker still hears it): decoded LIVE by the short scanner (source mf, no tier 3
@@ -249,14 +245,16 @@ def test_the_data_after_an_ack_and_a_wideband_burst_comes_out_end_syms_after_it_
     "zeros",
     "noise"])     # after a strong frame the whitener makes noise read strong; css_longrx.END_DROP_DB counts it weak
 def test_after_a_refit_frame_each_scanner_closes_end_syms_after_the_frame_really_ended(after):
-    """A REQ after exact digital silence (D2: tier 3 refits it, end_sym carries the refit's offset), then silence
-    or weak noise.  Each scanner must close its transmission end_syms weak symbols after the frame really ended,
-    by its own frame length, not a whole frame period later (2026-11-19: short frames after digital silence,
-    refit_off+20, left the burst open ~7 s and the REQ/ACK late).  If D2 is fixed this frame reads live: find
-    another way to make a refit frame."""
+    """A REQ with four up-chirps in front of it, then silence or weak noise.  Four 1s and the training run-in spell
+    11/13 of Barker-13 inside the run-in, so the live lock is early and a tier 3 refit reads the frame, end_sym
+    carrying the refit's offset; exact digital silence did the same before D2 was fixed.  Each scanner must close
+    its transmission end_syms weak symbols after the frame really ended, by its own frame length, not a whole frame
+    period later (2026-11-19: refit_off+20 left the burst open ~7 s and the REQ/ACK late)."""
     req = _chirps(_pkt(_cm().TYPE_OFDM_HS_REQ, 2)[0])
+    eff = int(FS * C.symbol_dur) + int(round(int(FS * C.symbol_dur) * C.symbol_gap_frac))
     lead = 2 * FS
-    x = np.concatenate([np.zeros(lead, np.float32), req, np.zeros(10 * FS, np.float32)])
+    up = np.concatenate([req[:eff - (eff - int(FS * C.symbol_dur))], np.zeros(eff - int(FS * C.symbol_dur), np.float32)])
+    x = np.concatenate([np.zeros(lead - 4 * eff, np.float32), np.tile(up, 4), req, np.zeros(10 * FS, np.float32)])
     if after == "noise":
         e = lead + len(req)
         x[e:] += np.random.default_rng(4).standard_normal(len(x) - e).astype(np.float32) * 2e-3

@@ -1,6 +1,6 @@
 """hub.c (the c89 hub & spoke MAC) in virtual time: C nodes on one shared simulated channel.
 
-    (from ne0k-c89nuklear_gui/)  O=../audiotestserver/tests/OFDM/c; gcc -std=c89 -DOFDM_C89_MATH -DOFDM_HS_BAT_MAX=1544 -O2 -fPIC -shared -I$O -I../audiotestserver/tests/c -I. -o $SP/hub.so hub.c mel.c hs_link.c batstore.c cca.c fftc.c hs_msg.c hs_probe.c hs_wire.c ql_frame.c dx_filt.c dx_ec.c $O/ofdm_fdd.c $O/ofdm_hs.c $O/ofdm_cfg.c $O/ofdm_fft.c $O/ofdm_sym.c $O/ofdm_acq.c $O/ofdm_rl.c $O/ofdm_probe.c $O/ofdm_mod.c $O/ofdm_dem.c $O/ofdm_sync.c $O/ofdm_frame.c ../audiotestserver/tests/c/rs255.c -lm
+    (from ne0k-c89nuklear_gui/)  O=../audiotestserver/tests/OFDM/c; gcc -std=c89 -DOFDM_C89_MATH -DOFDM_HS_BAT_MAX=1544 -O2 -fPIC -shared -I$O -I../audiotestserver/tests/c -I. -o $SP/hub.so hub.c mel.c hs_link.c batstore.c cca.c fftc.c hs_msg.c hs_dec.c hs_probe.c hs_wire.c ql_frame.c dx_filt.c dx_ec.c $O/ofdm_fdd.c $O/ofdm_hs.c $O/ofdm_cfg.c $O/ofdm_fft.c $O/ofdm_sym.c $O/ofdm_acq.c $O/ofdm_rl.c $O/ofdm_probe.c $O/ofdm_mod.c $O/ofdm_dem.c $O/ofdm_sync.c $O/ofdm_frame.c ../audiotestserver/tests/c/rs255.c -lm
     /usr/bin/python3 regress/hub_regress.py $SP/hub.so [scenario ...]
 
 Every node hears the sum of the others (gain, room reverb, room noise each); a node's capture is muted while it
@@ -13,6 +13,10 @@ transmits.  Scenarios:
   norelay3   topology hub, 3 nodes: a client page to another station is refused at once
   sched2     topology hub, 2 nodes, both ends holding the same carrier score (schedule_tx = schedule_rx): a client page
              and a hub page to the client (unicast) ride score steps and are decoded on them
+  rlcap2     hub2 with rl_cap on both ends, ofdm.rate_cap robustlink: every message at G = 1, both links report the
+             robustlink plane, and the client page and hub broadcast arrive as RobustLink frames of chunk_bytes
+  hub2-quiet hub2 with every path 45 dB down, about -65 dBFS, under carrier_db -55: ofdm.power_save off finds the
+             messages and frames by their preambles at any level
 Exit 0 = every scenario passed."""
 import sys, os, time, json, tempfile, ctypes as C, numpy as np
 from scipy.signal import lfilter
@@ -48,7 +52,10 @@ class Cfg(C.Structure):
                 ("reprobe_off_s", C.c_double), ("reprobe_bits", C.c_int),
                 ("cs_symbol", C.c_int), ("sense_signal", C.c_int), ("sense", CcaSpec), ("tx_window_chunks", C.c_int),
                 ("schedule_tx", C.c_char * 260), ("schedule_rx", C.c_char * 260), ("schedule_step_carriers", C.c_int),
-                ("schedule_boost_db", C.c_double), ("bcast_rx", C.c_int)]
+                ("schedule_boost_db", C.c_double), ("bcast_rx", C.c_int), ("rl_cap", C.c_int), ("power_save", C.c_int),
+                ("rl_auto", C.c_int), ("rl_auto_bits", C.c_int), ("fade_misses", C.c_int), ("frame_ms", C.c_double),
+                ("frame_max_ms", C.c_double), ("frame_min_bytes", C.c_int),
+                ("probe_burst_s", C.c_double), ("half_reprobe", C.c_int)]
 
 
 class HCfg(C.Structure):
@@ -70,7 +77,7 @@ PAGE = C.CFUNCTYPE(None, C.c_void_p, C.c_int, C.POINTER(C.c_ubyte), C.c_int)
 
 class Io(C.Structure):
     _fields_ = [("play", PLAY), ("tx_busy", BUSY), ("log", LOG), ("deliver", DELIVER), ("sent", SENT), ("u", C.c_void_p),
-                ("stream", STREAM), ("tx_pending", PENDING), ("bcast", BCAST)]
+                ("stream", STREAM), ("tx_pending", PENDING), ("bcast", BCAST), ("ident", C.c_void_p)]
 
 
 class HIo(C.Structure):
@@ -83,7 +90,8 @@ class HSt(C.Structure):
                 ("pending", C.c_int), ("cycle", C.c_int), ("bcast_bits", C.c_int), ("phase", C.c_char * 16),
                 ("tx_msgs", C.c_long), ("rx_msgs", C.c_long), ("page_ok", C.c_long), ("page_fail", C.c_long),
                 ("page_rx", C.c_long), ("relay_in", C.c_long), ("relay_ok", C.c_long), ("relay_fail", C.c_long),
-                ("bcast_tx", C.c_long), ("overheard", C.c_long), ("msg_air_s", C.c_double), ("slot_s", C.c_double)]
+                ("bcast_tx", C.c_long), ("overheard", C.c_long), ("msg_air_s", C.c_double), ("slot_s", C.c_double),
+                ("origin_refused_rx", C.c_long), ("origin_refused_tx", C.c_long)]
 
 
 L.hub_defaults.argtypes = [C.POINTER(HCfg)]
@@ -125,9 +133,14 @@ class Path:
         return y
 
 
+IDN_DUE = C.CFUNCTYPE(C.c_int, C.c_void_p, C.POINTER(C.c_char), C.c_int)
+IDN_HEARD = C.CFUNCTYPE(None, C.c_void_p, C.c_char_p)
+IDN_CALL = {"H1": b"VK2ABC/P1234", "C2": b"N0CALL", "C3": b"K1ABC/MM"}
+
 class CHub:
-    def __init__(self, name, me, hub_id, n_nodes, relay, turn_s=60.0, **link):
+    def __init__(self, name, me, hub_id, n_nodes, relay, turn_s=60.0, idn=None, **link):
         self.name, self.me, self.radio, self.logs, self.pages, self.sent = name, me, Radio(), [], [], []
+        self.idn_sent, self.idn_heard = 0, []           # in-frame station IDs framed / heard
         c = HCfg(); L.hub_defaults(C.byref(c))
         for k, v in PHY.items(): setattr(c.link.probe, k, v)
         c.link.amplitude = 0.3; c.link.keyup_tone = 1; c.link.keyup_lead_s = 2.0
@@ -146,6 +159,16 @@ class CHub:
         err = C.create_string_buffer(200)
         self.h = L.hub_new(C.byref(c), C.byref(self.io), err, 200)
         if not self.h: raise RuntimeError(err.value.decode())
+        if idn:                                        # main.c hs_id_frame: an in-frame ID every idn s, on every hub link
+            self.idn_next = 0.0
+            def due(u, call, take):
+                if T < self.idn_next: return 0
+                cs = IDN_CALL[self.name]; C.memmove(call, cs + b"\0", len(cs) + 1)
+                if take: self.idn_next = T + idn; self.idn_sent += 1
+                return len(cs)
+            def heard(u, call): self.idn_heard.append(call.decode())
+            self._cb3 = (IDN_DUE(due), IDN_HEARD(heard))
+            L.hub_set_ident_frame(self.h, self._cb3[0], self._cb3[1], None)
         L.hub_start(self.h, T)
     def feed(self, x, muted):
         x = np.ascontiguousarray(x, np.float32); L.hub_feed(self.h, x.ctypes.data_as(C.POINTER(C.c_float)), len(x), int(muted))
@@ -160,16 +183,20 @@ class CHub:
     def logged(self, pat): return any(pat in l for l in self.logs)
 
 
+PATH_KW = {}            # hub2-quiet: every path 45 dB down, about -65 dBFS, under carrier_db -55
+NOISE = [-70.0]
+
+
 def run(nodes, rng, until, tmax):
     """Step the shared channel until until() is true or tmax; returns the time it took"""
     global T
     n = int(DT * FS)
-    paths = {(a.name, b.name): Path(rng) for a in nodes for b in nodes if a is not b}
+    paths = {(a.name, b.name): Path(rng, **PATH_KW) for a in nodes for b in nodes if a is not b}
     t0 = T
     while T - t0 < tmax:
         out = {x.name: x.radio.tick(n) for x in nodes}
         for b in nodes:
-            y = rng.standard_normal(n) * 10 ** (-70 / 20)
+            y = rng.standard_normal(n) * 10 ** (NOISE[0] / 20)
             for a in nodes:
                 if a is not b: y = y + paths[(a.name, b.name)].run(out[a.name])
             b.feed(np.zeros(n, np.float32) if b.radio.active else y.astype(np.float32), b.radio.active)
@@ -201,6 +228,26 @@ def s_hub2(rng, link={}, hub_dst=15):
         return False, f"hub broadcast: sent {a.sent} client pages {b.pages}", nodes
     ok = b.sent == [True] and a.sent == [True] and (hub_dst != 15 or (a.logged("hub: broadcast id=") and b.logged("-> broadcast")))
     return ok, f"client page and hub {'broadcast' if hub_dst == 15 else 'unicast'} delivered (sent C2 {b.sent} H1 {a.sent})", nodes
+
+
+def s_hub2_idn(rng):
+    """hub2 with in-frame station IDs: the client's page carries its IDN1 frame to the hub on their link, and the hub's
+    broadcast carries the hub's IDN1 frame to the client on the broadcast link"""
+    a = CHub("H1", 1, 1, 2, False, idn=2.0); b = CHub("C2", 2, 1, 2, False, idn=2.0)
+    nodes = [a, b]
+    if not run(nodes, rng, lambda: trained(b) and a.logged("hub: broadcast table over"), 400):
+        return False, "client never trained", nodes
+    up = b"hub up " + b"u" * 40
+    b.send(1, up)
+    if not run(nodes, rng, lambda: b.sent and (2, up) in a.pages, 300):
+        return False, f"client page: sent {b.sent} hub pages {a.pages}", nodes
+    down = b"hub down " + b"d" * 40
+    a.send(15, down)
+    if not run(nodes, rng, lambda: a.sent and (1, down) in b.pages and "VK2ABC/P1234" in b.idn_heard, 300):
+        return False, f"hub broadcast: sent {a.sent} client pages {b.pages} client heard {b.idn_heard}", nodes
+    ok = "N0CALL" in a.idn_heard and "VK2ABC/P1234" in b.idn_heard and b.sent == [True] and a.sent == [True]
+    return ok, (f"pages delivered; hub framed {a.idn_sent} heard {a.idn_heard[:2]}, client framed {b.idn_sent} "
+                f"heard {b.idn_heard[:2]}"), nodes
 
 
 def s_relay3(rng):
@@ -236,7 +283,23 @@ def s_sched2(rng):
     return ok and played, note + ("" if played else " -- no frame played score steps"), nodes
 
 
-SCEN = {"hub2": s_hub2, "relay3": s_relay3, "norelay3": s_norelay3, "sched2": s_sched2}
+def s_rlcap2(rng):
+    ok, note, nodes = s_hub2(rng, dict(rl_cap=1))
+    a, b = nodes
+    plane = a.logged("robustlink G=1") and b.logged("robustlink G=1")
+    ladder = [l for x in nodes for l in x.logs if (" G=" in l and " G=1" not in l)]
+    return ok and plane and not ladder, note + ("" if plane else " -- a link did not report the robustlink plane") + \
+        (f" -- message above G=1: {ladder[0]}" if ladder else ""), nodes
+
+
+def s_hub2_quiet(rng):
+    PATH_KW.update(gain_db=-45, noise_dbfs=-90); NOISE[0] = -90.0
+    try: return s_hub2(rng)
+    finally: PATH_KW.clear(); NOISE[0] = -70.0
+
+
+SCEN = {"hub2": s_hub2, "relay3": s_relay3, "norelay3": s_norelay3, "sched2": s_sched2, "rlcap2": s_rlcap2, "hub2-quiet": s_hub2_quiet,
+        "hub2-idn": s_hub2_idn}
 fails = 0
 for name in sys.argv[2:] or list(SCEN):
     T = 0.0

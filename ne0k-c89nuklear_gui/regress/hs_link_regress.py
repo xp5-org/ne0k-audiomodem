@@ -1,6 +1,6 @@
 """hs_link.c (the c89 OFDM handshake driver) against itself and against the Qt app's handshake, in virtual time.
 
-    (from ne0k-c89nuklear_gui/)  O=../audiotestserver/tests/OFDM/c; gcc -std=c89 -DOFDM_C89_MATH -DOFDM_HS_BAT_MAX=1544 -O2 -fPIC -shared -I$O -I../audiotestserver/tests/c -o /tmp/hs_link.so hs_link.c batstore.c cca.c fftc.c hs_msg.c hs_probe.c hs_wire.c ql_frame.c dx_filt.c dx_ec.c $O/ofdm_fdd.c $O/ofdm_hs.c $O/ofdm_cfg.c $O/ofdm_fft.c $O/ofdm_sym.c $O/ofdm_acq.c $O/ofdm_rl.c $O/ofdm_probe.c $O/ofdm_mod.c $O/ofdm_dem.c $O/ofdm_sync.c $O/ofdm_frame.c ../audiotestserver/tests/c/rs255.c -lm
+    (from ne0k-c89nuklear_gui/)  O=../audiotestserver/tests/OFDM/c; gcc -std=c89 -DOFDM_C89_MATH -DOFDM_HS_BAT_MAX=1544 -O2 -fPIC -shared -I$O -I../audiotestserver/tests/c -o /tmp/hs_link.so hs_link.c mel.c batstore.c cca.c fftc.c hs_msg.c hs_dec.c hs_probe.c hs_wire.c ql_frame.c dx_filt.c dx_ec.c $O/ofdm_fdd.c $O/ofdm_hs.c $O/ofdm_cfg.c $O/ofdm_fft.c $O/ofdm_sym.c $O/ofdm_acq.c $O/ofdm_rl.c $O/ofdm_probe.c $O/ofdm_mod.c $O/ofdm_dem.c $O/ofdm_sync.c $O/ofdm_frame.c ../audiotestserver/tests/c/rs255.c -lm
     python3 regress/hs_link_regress.py /tmp/hs_link.so [scenario ...]
 
 Two nodes share a simulated half-duplex channel (per-direction gain, room reverb, room noise; each node's capture is
@@ -46,7 +46,10 @@ class Cfg(C.Structure):
                 ("reprobe_off_s", C.c_double), ("reprobe_bits", C.c_int),
                 ("cs_symbol", C.c_int), ("sense_signal", C.c_int), ("sense", CcaSpec), ("tx_window_chunks", C.c_int),
                 ("schedule_tx", C.c_char * 260), ("schedule_rx", C.c_char * 260), ("schedule_step_carriers", C.c_int),
-                ("schedule_boost_db", C.c_double), ("bcast_rx", C.c_int)]
+                ("schedule_boost_db", C.c_double), ("bcast_rx", C.c_int), ("rl_cap", C.c_int), ("power_save", C.c_int),
+                ("rl_auto", C.c_int), ("rl_auto_bits", C.c_int), ("fade_misses", C.c_int), ("frame_ms", C.c_double),
+                ("frame_max_ms", C.c_double), ("frame_min_bytes", C.c_int),
+                ("probe_burst_s", C.c_double), ("half_reprobe", C.c_int)]
 PLAY = C.CFUNCTYPE(C.c_int, C.c_void_p, C.POINTER(C.c_float), C.c_long, C.c_int)
 BUSY = C.CFUNCTYPE(C.c_int, C.c_void_p)
 LOG = C.CFUNCTYPE(None, C.c_void_p, C.c_char_p)
@@ -57,7 +60,7 @@ PENDING = C.CFUNCTYPE(C.c_long, C.c_void_p)
 BCAST = C.CFUNCTYPE(None, C.c_void_p, C.c_int, C.c_int, C.POINTER(C.c_ubyte), C.c_int)
 class Io(C.Structure):
     _fields_ = [("play", PLAY), ("tx_busy", BUSY), ("log", LOG), ("deliver", DELIVER), ("sent", SENT), ("u", C.c_void_p),
-                ("stream", STREAM), ("tx_pending", PENDING), ("bcast", BCAST)]
+                ("stream", STREAM), ("tx_pending", PENDING), ("bcast", BCAST), ("ident", C.c_void_p)]
 NB = 4096 * 3 // 8 + 8
 class St(C.Structure):
     _fields_ = [("state", C.c_int), ("sm_state", C.c_int), ("retries", C.c_int), ("n_tx", C.c_int), ("n_probe_rx", C.c_int),
@@ -74,10 +77,17 @@ class St(C.Structure):
                 ("dx_rx_bytes", C.c_long), ("dx_refilled", C.c_long), ("dx_probes", C.c_long),
                 ("tx_lo", C.c_double), ("tx_hi", C.c_double), ("rx_lo", C.c_double), ("rx_hi", C.c_double),
                 ("bcast_chunks", C.c_long), ("bcast_bytes", C.c_long), ("bcast_dropped", C.c_long),
+                ("bcast_backlog", C.c_long), ("bcast_chunk", C.c_int),
                 ("rsv_windows", C.c_long), ("rsv_resent", C.c_long),
                 ("mel_tx_on", C.c_int), ("mel_rx_on", C.c_int), ("mel_tx_len", C.c_int), ("mel_rx_len", C.c_int),
                 ("mel_tx_n", C.c_long), ("mel_rx_n", C.c_long), ("mel_rx_frames", C.c_long),
-                ("last_activity", C.c_double)]
+                ("last_activity", C.c_double), ("rl_plane", C.c_int), ("peer_frames", C.c_long),
+                ("probe_n", C.c_int), ("probe_active", C.c_int), ("probe_data", C.c_int),
+                ("probe_snr_db", C.c_double), ("probe_isi_db", C.c_double), ("probe_has_ppm", C.c_int),
+                ("probe_ppm", C.c_double), ("tx_active", C.c_int), ("rx_active", C.c_int), ("capture_s", C.c_double),
+                ("reprobe_asks", C.c_long), ("reprobe_heard", C.c_long), ("reprobe_lost", C.c_long),
+                ("reprobe_back", C.c_long), ("reprobe_answered", C.c_long), ("reprobe_parts_tx", C.c_long),
+                ("reprobe_out", C.c_int), ("reprobe_tx_left", C.c_int)]
 L.hsl_defaults.argtypes = [C.POINTER(Cfg)]
 L.hsl_new.restype = C.c_void_p; L.hsl_new.argtypes = [C.POINTER(Cfg), C.POINTER(Io), C.c_char_p, C.c_int]
 L.hsl_free.argtypes = [C.c_void_p]
@@ -130,14 +140,19 @@ class Radio:
         self.rx_n += n
         return out
 
+IDN_DUE = C.CFUNCTYPE(C.c_int, C.c_void_p, C.POINTER(C.c_char), C.c_int)
+IDN_HEARD = C.CFUNCTYPE(None, C.c_void_p, C.c_char_p)
+IDN_CALL = {"A": b"VK2ABC/P1234", "B": b"N0CALL"}
+
 class CNode:
     def __init__(self, name, phy, initiator, opts):
         self.name, self.radio, self.logs = name, Radio(), []
         self.got, self.sent, self.idents = [], [], []       # idents: session.play's ident flag per burst
+        self.idn_sent, self.idn_heard = 0, []               # in-frame station IDs framed / heard
         c = Cfg(); L.hsl_defaults(C.byref(c))
         for k, v in phy.items(): setattr(c.probe, k, v)
         c.initiator = int(initiator)
-        opts = dict(opts); preset = opts.pop("preset", None)
+        opts = dict(opts); preset = opts.pop("preset", None); idn = opts.pop("idn", None)
         for k, v in opts.items():
             setattr(c, k, MODES[v] if k == "mode" else SENDERS[v] if k == "sender" else DUPLEX[v] if k == "duplex" else v)
         if c.cs_symbol or c.sense_signal:              # main.c: cca.spec_from_config(ofdm, tones=(KEYUP_TONE_HZ,))
@@ -165,6 +180,16 @@ class CNode:
         self.h = L.hsl_new(C.byref(c), C.byref(self.io), err, 200)
         if not self.h: raise RuntimeError(err.value.decode())
         if self.ec: L.hsl_set_ec(self.h, self.ec)
+        if idn:                                        # main.c hs_id_frame: an in-frame ID every idn s of virtual time
+            self.idn_next = 0.0
+            def due(u, call, take):
+                if T < self.idn_next: return 0
+                cs = IDN_CALL[self.name]; C.memmove(call, cs + b"\0", len(cs) + 1)
+                if take: self.idn_next = T + idn; self.idn_sent += 1
+                return len(cs)
+            def heard(u, call): self.idn_heard.append(call.decode())
+            self._cb3 = (IDN_DUE(due), IDN_HEARD(heard))
+            L.hsl_set_ident_frame(self.h, self._cb3[0], self._cb3[1], None)
         if preset:                                     # udpbridge: up on a saved BAT, no handshake (flat 2-bit tables)
             st = St(); L.hsl_get(self.h, C.byref(st))
             wire = M.bat_to_bytes(np.full(st.n_data, 2))
@@ -192,6 +217,7 @@ class CNode:
         s = St(); L.hsl_get(self.h, C.byref(s))
         d = dict(capacity=s.capacity, tx=s.tx_frames, rx=s.rx_frames, err=s.rx_errors, lost=s.lost_frames, retry=s.retry_count, fail=s.fail_count)
         if s.tx_gen or s.rx_gen: d.update(gen=(s.tx_gen, s.rx_gen))
+        if s.rl_plane: d.update(plane="robustlink")
         if s.bcast_chunks: d.update(bcast=s.bcast_chunks, bcast_bytes=s.bcast_bytes, dropped=s.bcast_dropped)
         if s.rsv_windows: d.update(rsv=s.rsv_windows, rsv_resent=s.rsv_resent)
         if s.mel_tx_on or s.mel_rx_on: d.update(mel_rx=s.mel_rx_frames, mel_steps=(s.mel_tx_n, s.mel_rx_n))
@@ -777,6 +803,12 @@ SCEN["full-fdd-drop-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), {"duplex": "fdd"}
 # chunk.  bcast-drop: a span of chunks lost mid-stream counts as lost frames, the rest arrives (data judged as a
 # subsequence: what got through is in order and nothing else).
 BC_A = [bytes((j * 17 + i) & 0xFF for j in range(n)) for i, n in enumerate((500, 300, 1))]
+# in-frame station IDs, ham.link_id frame: an IDN1 frame every 8 s of the up link, on the link's own tables
+SCEN["half-idn-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), {"idn": 8.0}, dict(mode="half", a=MSG_A, b=MSG_B, idn=True))
+SCEN["full-idn-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), {"duplex": "fdd", "idn": 8.0},
+                        dict(mode="full", own=(0.0, 0.05, 0.0), a=FULL_A, b=FULL_B, idn=True))
+SCEN["arq-idn-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), {"idn": 8.0},
+                       dict(mode="arq", sender="both", a=MSG_A, b=MSG_B, idn=True))
 SCEN["bcast-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), {"chunk_bytes": 64}, dict(mode="bcast", sender="initiator", a=BC_A, b=[]))
 SCEN["bcast-preset-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), {"chunk_bytes": 64, "preset": True},
                             dict(mode="bcast", sender="initiator", a=BC_A, b=[]))
@@ -784,6 +816,8 @@ SCEN["bcast-drop-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), {"chunk_bytes": 64, 
                           dict(mode="bcast", sender="initiator", a=[bytes((j * 7) & 0xFF for j in range(1500))], b=[],
                                drop_ab=(6.0, 9.0), lossy=True, tmax=120.0))
 # arq with ofdm.tx_window_chunks (RSV1 / STA1 windows, item 2 of the parity list): the sender must reserve windows
+SCEN["bcast-idn-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), {"chunk_bytes": 64, "preset": True, "idn": 8.0},
+                         dict(mode="bcast", sender="initiator", a=BC_A, b=[], idn=True))
 SCEN["arqwin-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), {"tx_window_chunks": 4},
                       dict(mode="arq", sender="initiator", a=LONG_A, b=[], rsv=True))
 SCEN["arqwin-drop-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), {"tx_window_chunks": 4},
@@ -804,6 +838,46 @@ SCEN["mel-drop-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), dict(MEL), dict(mode="
 SCEN["melwin-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), dict(MEL, tx_window_chunks=4),
                       dict(mode="arq", sender="initiator", a=LONG_A, b=[], rsv=True, mel=True))
 
+# receive under the squelch: the peer's signal 45 dB down, about -65 dBFS RMS, 10 dB under carrier_db -55 at 25 dB SNR,
+# as the 2026-11-27 laptop link heard it.  ofdm.power_save off, the default, finds frames by their preamble at any
+# level, so each pair passes; with power_save 1 the level squelch hears nothing of the data plane.  rl: ofdm.rate_cap
+# robustlink, each arq frame one RobustLink message at G = 1
+GQ = (-45, 0.12, -90)
+QUIET_A = [b"under the squelch", bytes((j * 5) & 0xFF for j in range(40))]
+SCEN["arq-quiet-c-c"] = ("c", "c", PHY_HS, GQ, GQ, (), (), {}, dict(mode="arq", sender="initiator", a=LONG_A[:1], b=[]))
+SCEN["half-quiet-c-c"] = ("c", "c", PHY_HS, GQ, GQ, (), (), {}, dict(mode="half", a=MSG_A, b=MSG_B))
+SCEN["oneway-quiet-c-c"] = ("c", "c", PHY_HS, GQ, GQ, (), (), {}, dict(mode="oneway", sender="initiator", a=LONG_A, b=[]))
+SCEN["stream-quiet-c-c"] = ("c", "c", PHY_HS, GQ, GQ, (), (), {}, dict(mode="stream", sender="initiator", a=STREAM_A, b=[]))
+SCEN["arq-rl-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), {"rl_cap": 1}, dict(mode="arq", sender="initiator", a=QUIET_A, b=[]))
+SCEN["arq-rl-quiet-c-c"] = ("c", "c", PHY_HS, GQ, GQ, (), (), {"rl_cap": 1}, dict(mode="arq", sender="initiator", a=QUIET_A, b=[]))
+SCEN["arq-rl-both-quiet-c-c"] = ("c", "c", PHY_HS, GQ, GQ, (), (), {"rl_cap": 1},
+                                 dict(mode="arq", sender="both", a=QUIET_A[:1], b=[b"and back"]))
+
+# rate cap auto: an arq link falls back to the RobustLink plane when the weaker table carries fewer than rl_auto_bits bits
+# a data symbol.  rich: a clear channel keeps the tables at the default 32; thin: a threshold over any table forces it;
+# weak: a noisy path whose tables come out thin by themselves
+AUTO = {"rl_auto": 1}
+SCEN["arq-auto-rich-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), AUTO, dict(mode="arq", sender="initiator", a=QUIET_A, b=[], plane="table"))
+SCEN["arq-auto-thin-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), dict(AUTO, rl_auto_bits=2000),
+                             dict(mode="arq", sender="both", a=QUIET_A[:1], b=[b"and back"], plane="robustlink"))
+GW = (-20, 0.12, -48)
+SCEN["arq-auto-weak-c-c"] = ("c", "c", PHY_HS, GW, GW, (), (), AUTO, dict(mode="arq", sender="initiator", a=QUIET_A, b=[], plane="robustlink"))
+# fade fallback: the path fades once the link is up on rich tables.  both: noise on both directions, the frame in flight
+# is longer than a RobustLink frame, the receiver never got it: the poll, then the frame again in RobustLink frames.
+# acks: only B->A fades, so B holds the frame and its ACKs are lost: the poll, and B's answer says it holds it, so no
+# byte arrives twice
+FADE_A = [bytes((j * 11 + 3) & 0xFF for j in range(60)), b"after the fade"]
+FADE_NZ = float(os.environ.get("HSL_FADE_NZ", "-45"))
+SCEN["arq-fade-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), AUTO,
+                        dict(mode="arq", sender="initiator", a=FADE_A, b=[], plane="robustlink", noise_up=FADE_NZ,
+                             log_a=("fade fallback: no ACK", "the peer lacks seq="), log_b=("fade fallback: heard the peer",)))
+SCEN["arq-fade-acks-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), AUTO,
+                             dict(mode="arq", sender="initiator", a=FADE_A, b=[], plane="robustlink", noise_ba=FADE_NZ,
+                                  log_a=("fade fallback: no ACK", "the peer holds seq="), log_b=("rx fallback poll",)))
+SCEN["arq-fade-both-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), AUTO,
+                             dict(mode="arq", sender="both", a=FADE_A, b=[b"and back after the fade, longer than one frame"],
+                                  plane="robustlink", noise_up=FADE_NZ))
+SCEN["half-auto-thin-c-c"] = ("c", "c", PHY_HS, G0, G0, (), (), dict(AUTO, rl_auto_bits=2000), dict(mode="half", a=MSG_A, b=MSG_B))
 
 def subseq(got, want):
     """got is want with whole chunks missing: every byte of got appears in want in order"""
@@ -860,6 +934,8 @@ def run(name):
             if "drop_ab" in data: pab.drops = [(t_up + data["drop_ab"][0], t_up + data["drop_ab"][1])]
             if "drop_ba" in data: pba.drops = [(t_up + data["drop_ba"][0], t_up + data["drop_ba"][1])]
             if "noise_up" in data: pab.nz = pba.nz = 10 ** (data["noise_up"] / 20)
+            if "noise_ab" in data: pab.nz = 10 ** (data["noise_ab"] / 20)
+            if "noise_ba" in data: pba.nz = 10 ** (data["noise_ba"] / 20)
         if t_up is not None:
             for x, q, nm in ((a, qa, "A"), (b, qb, "B")):
                 if q and len(x.sent) == issued[nm]: x.send(q.pop(0)); issued[nm] += 1
@@ -888,13 +964,23 @@ def run(name):
         else:
             dok = (b"".join(b.got) == b"".join(data["a"]) and b"".join(a.got) == b"".join(data["b"])
                    and all(a.sent) and all(b.sent) and len(a.sent) == len(data["a"]) and len(b.sent) == len(data["b"]))
+        if "plane" in data:                               # rate cap auto: both ends on the plane the tables call for
+            dok = dok and sa.get("plane", "table") == data["plane"] and sb.get("plane", "table") == data["plane"]
+        for k, x in (("log_a", a), ("log_b", b)):         # lines each end must have logged
+            dok = dok and all(any(w in l for l in x.logs) for w in data.get(k, ()))
+        if data.get("idn"):                               # in-frame IDs: each listening end heard the other's callsign
+            ears = ((b, "A"),) if data["mode"] == "bcast" else ((b, "A"), (a, "B"))
+            idok = all(IDN_CALL[src].decode() in x.idn_heard for x, src in ears)
+            dnote += f"\n    in-frame IDs: A framed {a.idn_sent} heard {a.idn_heard[:2]}  B framed {b.idn_sent} heard {b.idn_heard[:2]}"
+            dok = dok and idok
         if data.get("rsv"):                               # the window path: the sender reserved windows
             dok = dok and sa.get("rsv", 0) > 0
         if data.get("mel"):                               # frames played score steps and were taken on them
             dok = dok and sb.get("mel_rx", 0) > 0 and any("schedule steps" in l for l in a.logs) \
                 and (not data["b"] or sa.get("mel_rx", 0) > 0)
-        # station ID (session.play's ident flag): never on a handshake burst; after link-up only on oneway frames, every one of them
-        ido = data["mode"] == "bcast" or all(sum(x.idents[:k]) == 0 and sum(x.idents[k:]) == (st["tx"] if data["mode"] in ("oneway", "stream", "arq") else 0)
+        # station ID (session.play's ident flag): never on a handshake burst; after link-up only on oneway frames, every one
+        # of them but the in-frame IDN1 frames, which carry the ID themselves
+        ido = data["mode"] == "bcast" or all(sum(x.idents[:k]) == 0 and sum(x.idents[k:]) == (st["tx"] - getattr(x, "idn_sent", 0) if data["mode"] in ("oneway", "stream", "arq") else 0)
                   and (full or len(x.idents) - k >= st["tx"]) for x, k, st in ((a, hs_bursts[0], sa), (b, hs_bursts[1], sb)))
         dok = dok and ido
         ok = ok and dok

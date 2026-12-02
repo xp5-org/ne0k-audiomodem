@@ -13,8 +13,11 @@
 #include "ofdm_dx.h"
 
 #define RK_MAX_SAMPLES 400000L
-#define RK_SPEC_COLS   160
-#define RK_SPEC_ROWS   64          /* 0 .. 6 kHz at fs=48000, nfft=512 */
+#define RK_SPEC_COLS     160       /* spectrogram columns unless spec_want_cols says otherwise */
+#define RK_SPEC_COLS_MAX 1280
+#define RK_SPEC_NFFT     512       /* spectrogram FFT size unless spec_want_nfft says otherwise */
+#define RK_SPEC_NFFT_MAX 4096
+#define RK_SPEC_HZ       6000.0    /* the rows run from 0 Hz to this, or to fs / 2 */
 #define RK_MAX_MSG     200
 #define RK_MAX_BINS    2048        /* data carriers: 8192 points reach 9 kHz */
 
@@ -51,8 +54,14 @@ typedef struct {
     double    air_s;
     double    net_bps;            /* payload bits / airtime */
     int       tx_msgs, rx_msgs, retries;
-    unsigned char spec[RK_SPEC_COLS][RK_SPEC_ROWS];
-    int       spec_cols;
+    /* the spectrogram: spec_cols columns of spec_rows rows, column c row r at spec[c * spec_rows + r], 0..255.
+       spec_want_cols and spec_want_nfft are the caller's (0: RK_SPEC_COLS, RK_SPEC_NFFT); rk_open clears them */
+    unsigned char *spec;
+    long      spec_cap;
+    int       spec_cols, spec_rows, spec_nfft, spec_want_cols, spec_want_nfft;
+    long      spec_n;             /* the samples the spectrogram columns span */
+    long      spec_hop;           /* samples from one column to the next */
+    double    spec_hz;            /* the frequency at the top edge of the last row */
 } rk_engine;
 
 void rk_defaults(rk_params *p);                      /* 1024, 0.25, 200..2700 Hz, pilot 6, chunk 32, QPSK */
@@ -65,9 +74,18 @@ int  rk_ofdm_transfer(rk_engine *e, const char *msg);
 /* CSS: one chirp symbol burst only (the demo has no CSS receiver). Returns samples. */
 long rk_css_burst(rk_engine *e);
 void rk_spectrogram(rk_engine *e);                   /* fills e->spec from e->ch */
+void rk_spectrogram_f(rk_engine *e, const float *x, long n);   /* fills e->spec from n samples of x */
+/* fills e->spec over the span samples before stream index end, through get: aio_history_at's contract.  Columns are
+   kept between calls, so a call transforms only the columns new since the last */
+void rk_spectrogram_at(rk_engine *e, long end, long span, long (*get)(long start, long n, float *out));
 /* bench.c: probe -> BAT generate -> want_air_s of encode+decode loopback, CPU time per stage via out() */
 int  rk_bench(int fs, double lo, double hi, double snr_db, double want_air_s, int nfft, int pilot, void (*out)(const char *));
-/* bench_css.c: C CSS encode -> AWGN -> css_pll decode, streamed; dur 0.15 / 0.3 / 0.5 s, frames 1..16, trace = symbols to print */
+/* bench.c: the p2p link's data plane, ql_frame.c: TX, decode and the idle sync search, time per stage via out() */
+int  rk_link_bench(int fs, double lo, double hi, double snr_db, double want_air_s, int nfft, int bits, int chunk,
+                   int payload, void (*out)(const char *));
+/* bench_css.c: C CSS encode -> AWGN -> css_pll decode, streamed; dur picks the nearest css_bench_tab.h geometry, frames
+ * 1..16 or 0 for the table's count, trace = symbols to print; rk_css_bench_desc writes the table's plan in words */
 int  rk_css_bench(double dur_s, int frames, double snr_db, int trace, void (*out)(const char *));
+void rk_css_bench_desc(char *s);
 
 #endif

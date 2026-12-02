@@ -34,10 +34,12 @@
  * be found by walking outward from the winner instead of scoring the whole grid
  * first.  Working set here is O(n_occupied) plus the acquisition scan's ring.
  *
- * NOT PORTED: the "percentile" SNR estimator.  It needs the full S x n_occupied
- * block history, which is the allocation this design exists to avoid, and the
- * configuration comments record it as an opt-in that is NOT better here.
- * ofdm_probe_init REJECTS it rather than silently substituting the mean.
+ * The "percentile" SNR estimator needs the full S x n_occupied block history,
+ * the allocation this design avoids, so it is opt-in and the caller owns that
+ * memory: ofdm_probe_set_history hands the probe a buffer of rows x n_occupied
+ * complex values, and from then on each block's SNR is _probe_snr_lin's
+ * percentile grade, each carrier on a low percentile of its per-sub-block SNR
+ * over the additive noise of the sub-blocks.  A NULL buffer is the mean again.
  */
 #ifndef OFDM_PROBE_H
 #define OFDM_PROBE_H
@@ -85,6 +87,10 @@ extern "C" {
 #define OFDM_FLOOR_8PSK  12.5   /* QPSK + 20log(d_qpsk/d_8psk)=5.3 dB, +0.2 */
 #define OFDM_FLOOR_16QAM 14.0
 #define OFDM_FLOOR_64QAM 21.0
+/* 256 / 1024-QAM: 64-QAM's 6 dB over its AWGN threshold carried up, about 6 dB a level: thresholds 21 and 27 dB.
+ * Not yet measured over the GNU Radio medium or on air; the BAT reaches them only when max_bits allows 8 or 10. */
+#define OFDM_FLOOR_256QAM  27.0
+#define OFDM_FLOOR_1024QAM 33.0
 
 typedef struct ofdm_probe ofdm_probe;
 
@@ -122,6 +128,11 @@ int ofdm_probe_init(ofdm_probe **p, void *mem, size_t memlen,
 
 long ofdm_probe_build_samples(const ofdm_probe *p);
 
+/* The percentile estimator, opt-in: hist holds rows x n_occupied x 2 doubles, rows at least the larger of
+ * n_probe_syms and n_meas_syms; pctile is the low percentile, 15 in the reference, n_blocks the sub-block count, 8.
+ * NULL hist is the mean estimator.  Returns 0, or -1 when rows is too small. */
+int ofdm_probe_set_history(ofdm_probe *p, double *hist, int rows, double pctile, int n_blocks);
+
 /* SC preamble, CE, the periodic block, then the measurement block.
  * Returns samples written, or -1 bad args, -2 cap too small. */
 long ofdm_probe_build(ofdm_probe *p, double *out, long cap);
@@ -139,6 +150,19 @@ int ofdm_probe_estimate(ofdm_probe *p, const double *rx, int n,
                         double *snr_lin, double *snr_db,
                         double *snr_db_periodic,
                         ofdm_probe_info *info);
+
+/* ofdm_probe_estimate on a capture that grows: org is the stream index of
+ * rx[0].  When the last call with an org was on the same acquisition grid, at
+ * or before this one, the coarse-scan candidates it computed are reused and
+ * only the new audio is scanned; the result is ofdm_probe_estimate's.
+ * org < 0 is ofdm_probe_estimate, which leaves the kept scan alone. */
+int ofdm_probe_acq_step(const ofdm_probe *p);   /* the coarse-scan grid, samples */
+int ofdm_probe_estimate_at(ofdm_probe *p, const double *rx, int n, long org,
+                           double threshold,
+                           double *H_re, double *H_im,
+                           double *snr_lin, double *snr_db,
+                           double *snr_db_periodic,
+                           ofdm_probe_info *info);
 
 /* Fraction of channel energy arriving too late to be covered by the guard:
  * beta = E_late / E_covered, an interference-to-signal ratio that sets a hard

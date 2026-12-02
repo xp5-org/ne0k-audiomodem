@@ -8,6 +8,7 @@
  *     initiator:  rtt        = reply_rx - req_tx      (own request heard back, then the reply)
  *     responder:  turnaround = reply_tx - req_rx      (the request, then its own reply heard back)
  *     distance   = (rtt - turnaround / (1 + ppm 1e-6)) / 2 * speed_of_sound
+ *     speed_of_sound = 331.3 * sqrt(1 + T / 273.15) m/s in dry air at T C, rng_speed()
  * Fiducials sit on the DIRECT-path arrival (leading edge of the analytic matched-filter envelope).
  *
  * Runs as a state machine: rng_start() arms it, rng_poll() advances it (call it every ~0.1 s from the main
@@ -15,7 +16,7 @@
 #ifndef NE0K_RANGING_H
 #define NE0K_RANGING_H
 
-#define RNG_SPEED 343.0
+#define RNG_TEMP_C 20.0                                 /* air temperature the speed of sound defaults to */
 
 typedef struct {
     long (*now)(void *u);                                    /* absolute index of the next RX sample */
@@ -40,6 +41,7 @@ int    rng_busy(void);
 void   rng_cancel(void);
 const char *rng_state(void);                            /* what it is doing, for the GUI */
 double rng_distance(double rtt_s, double turn_s, double speed, double ppm, double bias_m);
+double rng_speed(double temp_c);                        /* m/s in dry air; -1 below absolute zero */
 double rng_burst_s(int fs, double sym);                 /* the preamble's length */
 
 #endif

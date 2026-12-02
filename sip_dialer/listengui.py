@@ -8,6 +8,10 @@ Works on Windows/macOS/Linux; needs numpy, sounddevice and tkinte.
 
     python listengui.py                                   # mesh conference 3000 on the external SIP server
     python listengui.py --to HOST[:PORT] --number 3000
+    python listengui.py --to HOST:5060 --number 1000 --keypad      # dial an IVR and press its options
+
+--keypad adds the numberpad to the window and makes the call sendrecv with telephone-event, because a receive-only
+call cannot press keys. Keys reach the call through sipbridge's --dtmf-file.
 
 Monitor audio OFF/ON flips sipbridge's --mute-file; the call and the audio device stay open.
 meshgui.py is the one in prereqs/meshsip; it is not copied.
@@ -45,10 +49,27 @@ class Listener:
         open(self.mute, "w").close()                         # start muted, like meshgui's OFF button
         self.mod = None                                      # truthy while audio is ON: meshgui's button reads this
         self.source = f"conference {a.number} @ {a.to}"
-        argv = [sys.executable, BRIDGE, "listen", "--to", a.to, "--number", a.number,
-                "--player", a.player, "--mute-file", self.mute, "--stats-file", stats]
+        self.dtmf = os.path.join(os.path.dirname(stats), "dtmf") if a.keypad else None
+        self.argv = [sys.executable, BRIDGE, "listen", "--to", a.to, "--number", a.number,
+                     "--player", a.player, "--mute-file", self.mute, "--stats-file", stats,
+                     *(["--dtmf-file", self.dtmf] if self.dtmf else [])]
         self.errlog = os.path.join(os.path.dirname(stats), "sipbridge.err")
-        self.proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=open(self.errlog, "w"))
+        self.start()
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self):
+        """Place the call. Also redials after the far end hung up, which an IVR does when no option is keyed."""
+        if self.alive():
+            return
+        if self.dtmf:
+            open(self.dtmf, "w").close()
+        try:
+            os.remove(self.stats)                            # a dead call must not look fresh
+        except OSError:
+            pass
+        self.proc = subprocess.Popen(self.argv, stdout=subprocess.DEVNULL, stderr=open(self.errlog, "w"))
 
     def stop(self):
         if self.proc and self.proc.poll() is None:
@@ -82,6 +103,7 @@ def main():
     ap.add_argument("--number", default="3000", help="conference number (default 3000)")
     ap.add_argument("--player", default="auto", help="sipbridge --player when Monitor audio is ON")
     ap.add_argument("--meshgui", help="directory containing meshgui.py")
+    ap.add_argument("--keypad", action="store_true", help="show a numberpad that sends DTMF into the call")
     a = ap.parse_args()
     if ":" not in a.to:
         a.to += ":15064"                                     # sipbridge splits HOST:PORT and dies on a bare host
@@ -106,9 +128,24 @@ def main():
     lis = Listener(a, os.path.join(stats_dir, "listen-conference_call.json"))
     atexit.register(lis.close)
     g = argparse.Namespace(stats_dir=stats_dir, node="listen", role="", prefix="mesh", direction="rx",
-                           ping_host=a.to.rsplit(":", 1)[0])
+                           ping_host=a.to.rsplit(":", 1)[0], dtmf_file=lis.dtmf)
     app = meshgui.App(g)
     app.mon = lis
+    if a.keypad:
+        import tkinter as tk
+        row = tk.Frame(app.root)
+        row.grid(row=5, column=0, sticky="ew", pady=(6, 0))
+        btn = tk.Button(row, font=("Helvetica", 13), pady=6)
+        btn.pack(fill="x")
+
+        def sync():
+            btn.config(text="Hang up" if lis.alive() else "Call", bg="#e8a09a" if lis.alive() else "#9fe39f")
+            app.root.after(400, sync)
+
+        def hang_or_call():
+            lis.stop() if lis.alive() else lis.start()
+        btn.config(command=hang_or_call)
+        sync()
     app.root.title(f"SIP call monitor - listening to conference {a.number}")
     app.note.config(text=app.mon.source)
     app.root.mainloop()

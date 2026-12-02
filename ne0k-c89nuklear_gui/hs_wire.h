@@ -3,8 +3,9 @@
 /* hs_wire.h -- the Qt handshake's bit-allocation-table wire format, C89.
  *
  * Port of ofdm_handshake.py / ofdm_modem.py, byte for byte:
- *   bat_to_bytes / bytes_to_bat   per-carrier bits {0,1,2,4,6} <-> 3-bit codes {0,1,2,3,4}, MSB first,
- *                                 zero-padded to a byte (any other bit count packs as code 0, as in Python)
+ *   bat_to_bytes / bytes_to_bat   per-carrier bits {0,1,2,4,6,8,10,3} <-> 3-bit codes 0..7, MSB first,
+ *                                 zero-padded to a byte; any other bit count packs as code 0.  Python has codes
+ *                                 0..4 only: 8, 10 and 3 bits, 8-PSK at code 7, read as 0 there
  *   bat_group_for / bat_coarsen   per-group level = the group's SECOND-LOWEST value
  *   bat_fit_wire                  coarsest grouping that keeps 90 % of the deliverable bits inside the
  *                                 128-byte packed budget, else the finest that fits, else the coarsest

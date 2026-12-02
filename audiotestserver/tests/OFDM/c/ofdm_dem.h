@@ -90,6 +90,13 @@ int ofdm_dem_frame(ofdm_dem *d, const double *rx, int n, int frame_start,
  * turns it off (the default).  Read by the p2p link to grade the peer's table while the link runs. */
 void ofdm_dem_set_quality(ofdm_dem *d, double *err, double *ref);
 
+/* One bit table per data symbol, for a frame whose carriers change symbol by symbol: data symbol j demaps on
+ * rows[j], n_data_carriers entries each, and the frame ends after the last row.  Every width a row uses must have
+ * a table from init.  While set, a capture shorter than the whole body is not an error: the frame decodes the
+ * symbols the capture holds and info->n_bytes says how many bytes that gave.  The rows stay the caller's and
+ * must outlive every ofdm_dem_frame call; NULL turns it off, the default. */
+void ofdm_dem_set_sym_bpb(ofdm_dem *d, const int *const *rows, int n_rows);
+
 /* Introspection for sizing reports. 0 on NULL. */
 int ofdm_dem_total_body_syms(const ofdm_dem *d);
 

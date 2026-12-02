@@ -28,6 +28,16 @@ def test_distance_math():
     assert ranging.distance_m(rtt, turn, bias_m=0.2) == pytest.approx(5.2)
 
 
+def test_speed_of_sound_follows_temperature():
+    assert ranging.speed_of_sound(0.0) == pytest.approx(331.3)
+    assert ranging.speed_of_sound(20.0) == pytest.approx(343.21, abs=0.01)
+    assert ranging.speed_of_sound(-10.0) == pytest.approx(325.2, abs=0.1)
+    assert ranging.speed_of_sound(35.0) == pytest.approx(351.9, abs=0.1)
+    assert ranging.SPEED_OF_SOUND_M_S == ranging.speed_of_sound(ranging.TEMP_C)
+    with pytest.raises(ValueError):
+        ranging.speed_of_sound(-300.0)
+
+
 def test_burst_matches_the_reference_script():
     """A GUI node and the audiotestserver script send the same ranging waveform, so either can be either side."""
     tests = Path(__file__).resolve().parents[2] / "audiotestserver" / "tests"

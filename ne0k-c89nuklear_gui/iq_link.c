@@ -30,9 +30,10 @@
 #define ARQ_MARGIN_DB 3.0
 #define HOP_S     0.05       /* CxReceiver hop_s */
 #define PROBE_CAP_S 4.0      /* CxProber max_capture_s */
+#define DIV_LAG_S   1.0      /* chain 2 this far behind chain 1 is not waited for */
+#define DIV_DROP_RUN 8       /* combined frames in a row without chain 2 before its line-up is checked again */
 #define RETRY_S   3.0        /* negotiate retry_s */
 #define KEEPER_S  2.0        /* mesh_node._keeper: a failed peer link is replaced this often */
-#define IQL_CAPACITY 65536L  /* largest message iql_send takes */
 #define NEVER     1e300
 
 static const unsigned char M_MSG[4] = { 'I', 'Q', 'M', '1' }, M_BAT[4] = { 'I', 'Q', 'B', '1' },
@@ -126,12 +127,19 @@ void iql_cfg_default(iql_cfg *c, int rate, int node_id, int peer_id)
     c->tx_rms = 0.2;
 }
 
-static int build_cfg(ofdm_cxcfg *x, const iql_cfg *c, int chunk)  /* ofdm_cx.build_cfg */
+/* ofdm_cx.build_cfg.  The taper is set in time, so at a wide rate it may be more samples than the CP allows: it then
+   shrinks to a quarter of the CP, the same on both ends since both derive it from the same geometry */
+static int build_cfg(ofdm_cxcfg *x, const iql_cfg *c, int chunk)
 {
-    if (ofdm_cxcfg_build(x, c->n_fft, c->cp_ratio, c->band_lo, c->band_hi, c->pilot_spacing, c->fs, c->ecc_bytes,
-                         chunk, c->seq_bytes, c->taper_ms, c->frame_gap_ms, c->sync_period, c->dc_null)) return -1;
-    if (x->c.taper_samples * 4 > x->c.cp_len) return -2;
-    return 0;
+    double tap = c->taper_ms;
+    int pass;
+    for (pass = 0; pass < 2; pass++) {
+        if (ofdm_cxcfg_build(x, c->n_fft, c->cp_ratio, c->band_lo, c->band_hi, c->pilot_spacing, c->fs, c->ecc_bytes,
+                             chunk, c->seq_bytes, tap, c->frame_gap_ms, c->sync_period, c->dc_null)) return -1;
+        if (x->c.taper_samples * 4 <= x->c.cp_len) return 0;
+        tap = 1000.0 * (double)(x->c.cp_len / 4) / (double)c->fs;
+    }
+    return -2;
 }
 
 static const double FEC_GAIN_DB[4] = { 0.0, 4.0, 3.0, 2.5 };
@@ -158,20 +166,26 @@ static int cxm_open(cxm *m, const iql_cfg *c, int chunk, const int *bat)
     m->bat = (int *)malloc(sizeof(int) * (size_t)m->nd);
     if (!m->bat) return -1;
     for (k = 0; k < m->nd; k++) m->bat[k] = bat ? bat[k] : c->default_bits;
-    need = ofdm_cxmod_workspace_fec(&m->x, m->bat, c->fec);
-    if (!need || !(m->mem = malloc(need)) || ofdm_cxmod_init_fec(&m->m, m->mem, need, &m->x, m->bat, c->fec)) { cxm_close(m); return -1; }
+    need = ofdm_cxmod_workspace_tx(&m->x, m->bat, c->fec, c->tx_div ? 2 : 1);
+    if (!need || !(m->mem = malloc(need)) || ofdm_cxmod_init_tx(&m->m, m->mem, need, &m->x, m->bat, c->fec, c->tx_div ? 2 : 1)) { cxm_close(m); return -1; }
     m->frame_samples = ofdm_cxmod_frame_samples(m->m);
     return 0;
 }
 
-/* unscaled samples, interleaved; *n gets the complex count.  NULL on failure. */
-static double *cxm_encode(cxm *m, const unsigned char *d, int n, unsigned long seq0, int gap, long *nout)
+/* unscaled samples, interleaved; *n gets the complex count.  NULL on failure.  With two TX chains, *x2 gets chain 2's
+   samples, the same length, else 0; x2 may be 0 for one chain. */
+static double *cxm_encode2(cxm *m, const unsigned char *d, int n, unsigned long seq0, int gap, long *nout, double **x2)
 {
     long ns = ofdm_cxmod_signal_samples_ex(m->m, n, gap);
-    double *o;
+    double *o, *o2 = 0;
+    int two = ofdm_cxmod_ntx(m->m) == 2;
+    if (x2) *x2 = 0;
+    if (two && !x2) return 0;
     if (ns <= 0 || !(o = (double *)calloc((size_t)(2 * ns), sizeof(double)))) return 0;
-    if (ofdm_cxmod_encode_ex(m->m, d, n, seq0, gap, o, ns) != ns) { free(o); return 0; }
+    if (two && !(o2 = (double *)calloc((size_t)(2 * ns), sizeof(double)))) { free(o); return 0; }
+    if (ofdm_cxmod_encode_tx(m->m, d, n, seq0, gap, o, o2, ns) != ns) { free(o); free(o2); return 0; }
     *nout = ns;
+    if (x2) *x2 = o2;
     return o;
 }
 
@@ -184,14 +198,14 @@ typedef struct {
     int *bat;
     ofdm_cxcfg x;
     ofdm_cxdem *d;
-    void *mem;
+    void *mem, *dmem;             /* dmem: the receive-diversity workspace, div_mode on */
     int body_syms;
     long frame_samples;
 } cxd;
 
 static int dem_serial;
 
-static void cxd_free(cxd *d) { if (!d) return; free(d->mem); free(d->bat); free(d); }
+static void cxd_free(cxd *d) { if (!d) return; free(d->mem); free(d->dmem); free(d->bat); free(d); }
 
 static cxd *cxd_new(const iql_cfg *c, int chunk, const int *bat)
 {
@@ -204,13 +218,17 @@ static cxd *cxd_new(const iql_cfg *c, int chunk, const int *bat)
     if (!(d->bat = (int *)malloc(sizeof(int) * (size_t)d->nd))) { free(d); return 0; }
     for (k = 0; k < d->nd; k++) d->bat[k] = bat[k];
     d->id = table_id(d->bat, d->nd); d->bits = bsum(d->bat, d->nd);
-    need = ofdm_cxdem_workspace_fec(&d->x, d->bat, c->fec);
-    if (!need || !(d->mem = malloc(need)) || ofdm_cxdem_init_fec(&d->d, d->mem, need, &d->x, d->bat, c->fec)) { cxd_free(d); return 0; }
+    need = ofdm_cxdem_workspace_tx(&d->x, d->bat, c->fec, c->tx_div ? 2 : 1);
+    if (!need || !(d->mem = malloc(need)) || ofdm_cxdem_init_tx(&d->d, d->mem, need, &d->x, d->bat, c->fec, c->tx_div ? 2 : 1)) { cxd_free(d); return 0; }
     ofdm_cxdem_set_erasures(d->d, c->erasures ? 1 : 0);
     ofdm_cxdem_set_tracking(d->d, c->track ? 3 : 0);
     w0 = c->window_late ? (d->x.c.cp_len - 2 > 0 ? d->x.c.cp_len - 2 : 0) : -1;     /* ofdm_cx.window_offset */
     if (ofdm_cxdem_set_window(d->d, w0) < 0) { cxd_free(d); return 0; }
     ofdm_cxdem_set_iterate(d->d, c->fec ? c->iterate : 0, c->iterate_win > 0 ? c->iterate_win : 2);
+    if (c->div_mode) {
+        size_t dn = ofdm_cxdem_div_workspace(&d->x);
+        if (!dn || !(d->dmem = malloc(dn)) || ofdm_cxdem_set_diversity(d->d, c->div_mode == 2 ? OFDM_CXDEM_DIV_SELECT : OFDM_CXDEM_DIV_MRC, d->dmem, dn)) { cxd_free(d); return 0; }
+    }
     d->body_syms = ofdm_cxdem_body_syms(d->d);
     d->frame_samples = ofdm_cxdem_frame_samples(d->d);
     d->serial = ++dem_serial;
@@ -263,6 +281,8 @@ struct iql {
     double retry_at;
     /* TX */
     cxm mod, base;                /* data at our TX table, control at the base table in ctl frames */
+    int *tx_hold, have_hold;
+    int ow_busy;                  /* oneway: a message is on the air, io.sent once it has drained */      /* frame_ms: a TX table that came during a message, taken when it ends */
     unsigned long base_id;
     double gain;
     unsigned long seq;
@@ -336,47 +356,73 @@ struct iql {
     int nstatq;
     /* counters */
     long frames_ok, frames_bad, arq_ok, arq_fail, delivered, tx_frames, tx_probes, table_updates;
+    /* receive diversity: chain 2 beside the buffer, its own sync hits, the skew that lines it up */
+    double *b1, *hist1;           /* chain 2: the search buffer from chain-2 index j0, and its probe history */
+    long len1, j0, rx_total1;
+    long skew;                    /* chain-2 index of chain-1 index 0, valid while skew_ok */
+    int skew_ok, nskew;
+    long skew_v[5];               /* the last pairs' measured skews, for the median */
+    long max_skew, div_frames, div_rescued, div_pairs, div_dropped;
+    int div_last, div_drop_run;
+    double div_snr0, div_snr1;
+    int div_pick;
+    ofdm_cxsync_hit hits1[NHITS];
+    double *parr1;
+    long stbc_frames;
+    double stbc_p1, stbc_p2;
 };
 
 static void lg(iql *h, const char *s) { if (h->io.log) h->io.log(h->io.u, s); }
 
 /* ------------------------------------------------------------------ TX (IqLink.send / _tx) */
 
-static int play_iq(iql *h, const double *x, long n, double gain)
+/* x on TX chain 1 and, with tx_div, x2 on chain 2, silent where x2 is 0 */
+static int play_iq2(iql *h, const double *x, const double *x2, long n, double gain)
 {
-    float *i = (float *)malloc(sizeof(float) * (size_t)(n > 0 ? n : 1)), *q = (float *)malloc(sizeof(float) * (size_t)(n > 0 ? n : 1));
+    size_t sz = sizeof(float) * (size_t)(n > 0 ? n : 1);
+    float *i = (float *)malloc(sz), *q = (float *)malloc(sz), *i2 = 0, *q2 = 0;
     long k;
-    int rc;
-    if (!i || !q) { free(i); free(q); return -1; }
+    int rc, two = h->c.tx_div != 0;
+    if (two) { i2 = (float *)calloc(1, sz); q2 = (float *)calloc(1, sz); }
+    if (!i || !q || (two && (!i2 || !q2))) { free(i); free(q); free(i2); free(q2); return -1; }
     for (k = 0; k < n; k++) { i[k] = (float)(x[2 * k] * gain); q[k] = (float)(x[2 * k + 1] * gain); }
-    rc = h->io.play ? h->io.play(h->io.u, i, q, n) : -1;
-    free(i); free(q);
+    if (two && x2) for (k = 0; k < n; k++) { i2[k] = (float)(x2[2 * k] * gain); q2[k] = (float)(x2[2 * k + 1] * gain); }
+    if (two) rc = h->io.play2 ? h->io.play2(h->io.u, i, q, i2, q2, n) : -1;
+    else rc = h->io.play ? h->io.play(h->io.u, i, q, n) : -1;
+    free(i); free(q); free(i2); free(q2);
     return rc;
 }
+
+static int play_iq(iql *h, const double *x, long n, double gain) { return play_iq2(h, x, 0, n, gain); }
 
 /* frames NUL-padded to whole chunks at modem m from seq0 (-1: the running counter); returns seq0, *nf the frame count */
 static long tx_send(iql *h, const unsigned char *d, long n, long seq0, cxm *m, int keep_seq, double repeat_s, int *nf)
 {
     long s0, ns = 0, gap, tot, k, rep;
     int nfr, pb = m->x.c.chunk_bytes;
-    double *x, *y;
+    double *x, *y, *x2 = 0, *y2 = 0;
     s0 = seq0 < 0 ? (long)h->seq : (long)((unsigned long)seq0 & h->seq_mask);
     nfr = n > 0 ? (int)((n + pb - 1) / pb) : 1;
     if (!keep_seq) h->seq = ((unsigned long)s0 + (unsigned long)nfr) & h->seq_mask;
-    x = cxm_encode(m, d, (int)n, (unsigned long)s0, h->c.gapless ? 0 : 1, &ns);
+    x = cxm_encode2(m, d, (int)n, (unsigned long)s0, h->c.gapless ? 0 : 1, &ns, &x2);
     if (!x) { lg(h, "iq: encode failed"); if (nf) *nf = nfr; return s0; }
     gap = h->c.gapless ? m->x.c.frame_gap_samples : 0;
     rep = repeat_s > 0 ? (long)(repeat_s * h->c.fs) : -1;
     tot = gap + ns + gap;
     if (rep >= 0) tot = 2 * tot + rep;
     y = (double *)calloc((size_t)(2 * tot), sizeof(double));
-    if (y) {
+    if (x2) y2 = (double *)calloc((size_t)(2 * tot), sizeof(double));
+    if (y && (!x2 || y2)) {
         memcpy(y + 2 * gap, x, sizeof(double) * (size_t)(2 * ns));
-        if (rep >= 0) for (k = 0; k < 2 * (gap + ns + gap); k++) y[2 * (gap + ns + gap + rep) + k] = y[k];
-        play_iq(h, y, tot, h->gain);
-        free(y);
+        if (y2) memcpy(y2 + 2 * gap, x2, sizeof(double) * (size_t)(2 * ns));
+        if (rep >= 0) for (k = 0; k < 2 * (gap + ns + gap); k++) {
+            y[2 * (gap + ns + gap + rep) + k] = y[k];
+            if (y2) y2[2 * (gap + ns + gap + rep) + k] = y2[k];
+        }
+        play_iq2(h, y, y2, tot, h->gain);
     }
-    free(x);
+    free(y); free(y2);
+    free(x); free(x2);
     h->tx_frames += nfr * (rep >= 0 ? 2 : 1);
     if (nf) *nf = nfr;
     return s0;
@@ -406,12 +452,71 @@ static void tx_probe(iql *h)                                       /* send_probe
     h->tx_probes++;
 }
 
+/* ---- frames sized in time, ofdm.frame_ms: the chunk of a table, the same at both ends ---- */
+
+static int body_syms_at(const iql *h, const int *bat, int chunk)   /* -1 when the geometry or table refuses */
+{
+    ofdm_cxcfg x;
+    int ds, body;
+    if (build_cfg(&x, &h->c, chunk) || ofdm_cxmod_plan_syms_tx(&x, bat, h->c.fec, h->c.tx_div ? 2 : 1, &ds, &body)) return -1;
+    return body;
+}
+
+static int fit_chunk(const iql *h, const int *bat, int syms)         /* the largest chunk whose body fits syms */
+{
+    int lo = 16, hi = MAX_CHUNK, best = -1, mid, b;
+    while (lo <= hi) {
+        mid = lo + (hi - lo) / 2;
+        b = body_syms_at(h, bat, mid);
+        if (b > 0 && b <= syms) { best = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    return best;
+}
+
+/* frame_ms of body symbols, grown to hold frame_min_bytes up to frame_max_ms; chunk_bytes with frame_ms off.
+   bat NULL: default_bits on every carrier */
+static int iq_chunk(const iql *h, const int *bat)
+{
+    ofdm_cxcfg x;
+    static int dflt[1024];
+    double sym_ms, mx = h->c.frame_max_ms > h->c.frame_ms ? h->c.frame_max_ms : h->c.frame_ms;
+    int syms, max_syms, c, k;
+    if (h->c.frame_ms <= 0.0 || build_cfg(&x, &h->c, 16)) return h->c.chunk_bytes;
+    if (!bat) {
+        if (x.c.n_data_carriers > 1024) return h->c.chunk_bytes;
+        for (k = 0; k < x.c.n_data_carriers; k++) dflt[k] = h->c.default_bits;
+        bat = dflt;
+    }
+    sym_ms = 1000.0 * (double)x.c.symbol_samples / h->c.fs;
+    syms = (int)floor(h->c.frame_ms / sym_ms + 0.5); if (syms < 1) syms = 1;
+    max_syms = (int)floor(mx / sym_ms + 0.5); if (max_syms < syms) max_syms = syms;
+    c = fit_chunk(h, bat, syms);
+    if (c < h->c.frame_min_bytes) {                               /* the floor, inside frame_max_ms */
+        int b = body_syms_at(h, bat, h->c.frame_min_bytes > MAX_CHUNK ? MAX_CHUNK : h->c.frame_min_bytes);
+        if (b > 0 && b <= max_syms) c = fit_chunk(h, bat, b);
+    }
+    return c > 0 ? c : 16;
+}
+
 static int set_tx_bat(iql *h, const int *bat)                      /* set_tx_bat (NULL: default_bits) */
 {
     cxm m;
-    if (cxm_open(&m, &h->c, h->c.chunk_bytes, bat)) { lg(h, "iq: TX table refused by ofdm_cxmod"); return -1; }
+    char s[120];
+    if (h->c.frame_ms > 0.0 && h->aq && bat) {   /* the message's frames are cut at its chunk: the table waits for its end */
+        if (!h->tx_hold) h->tx_hold = (int *)malloc(sizeof(int) * (size_t)h->nd);
+        if (!h->tx_hold) return -1;
+        if (!h->have_hold || memcmp(h->tx_hold, bat, sizeof(int) * (size_t)h->nd))
+            lg(h, "iq: frame_ms: the new TX table waits for the end of the message in flight");
+        memcpy(h->tx_hold, bat, sizeof(int) * (size_t)h->nd); h->have_hold = 1;
+        return 0;
+    }
+    if (cxm_open(&m, &h->c, iq_chunk(h, bat), bat)) { lg(h, "iq: TX table refused by ofdm_cxmod"); return -1; }
     cxm_close(&h->mod);
     h->mod = m;
+    if (h->c.frame_ms > 0.0) {
+        sprintf(s, "iq: frame_ms %g: TX frames of %d B, %ld samples", h->c.frame_ms, h->mod.x.c.chunk_bytes, h->mod.frame_samples);
+        lg(h, s);
+    }
     return 0;
 }
 
@@ -435,7 +540,7 @@ static int rx_set_tables(iql *h, int **tables, int nt)
         for (j = 0; j < n; j++) if (nd_[j]->id == id) break;
         if (j < n) continue;
         for (j = 0; j < h->ntab; j++) if (h->dems[j] && h->dems[j]->id == id) { got = h->dems[j]; h->dems[j] = 0; break; }
-        if (!got) got = cxd_new(&h->c, h->c.chunk_bytes, tables[k]);
+        if (!got) got = cxd_new(&h->c, iq_chunk(h, tables[k]), tables[k]);
         if (!got) { lg(h, "iq: receiver table refused by ofdm_cxdem"); continue; }
         nd_[n++] = got;
     }
@@ -480,14 +585,140 @@ static void report(iql *h, const ofdm_cxsync_hit *hit, long a, int ok, cxd *d, c
     f->qtable = d->id;
 }
 
+/* ------------------------------------------------------------------ receive diversity
+ *
+ * Chain 2 is counted from its first sample after iql_div_reset; skew maps a chain-1 index to it.  The skew is found
+ * once from one frame both chains decode alone to the same sequence number and bytes, so a gapless run of look-alike
+ * preambles cannot pair the wrong frames, then follows the median of the last pairs of sync hits.  After that each
+ * frame is demodulated from both chains together, and a frame only chain 2's sync found is demodulated too. */
+
+static int div_live(const iql *h) { return h->c.div_mode && h->b1 != 0; }
+
+/* chain 2 for a frame at chain-1 index a, f samples: 1 held, 0 still coming, -1 not to be had */
+static int div_has(const iql *h, long a, long f)
+{
+    long b, end1;
+    if (!div_live(h) || !h->skew_ok) return -1;
+    b = a + h->skew;
+    end1 = h->j0 + h->len1;
+    if (b < h->j0) return -1;
+    if (b + f <= end1) return 1;
+    if (end1 - h->skew + (long)(DIV_LAG_S * h->c.fs) < h->i0 + h->len) return -1;     /* chain 2 stalled */
+    return 0;
+}
+
+static int lcmp_skew(const void *a, const void *b) { long x = *(const long *)a, y = *(const long *)b; return x < y ? -1 : x > y; }
+
+/* a pair of hits, chain-1 a and chain-2 b, measured b - a while lined up: the median of the last five */
+static void div_track(iql *h, long m)
+{
+    long v[5];
+    int k, n;
+    if (h->nskew < 5) h->skew_v[h->nskew++] = m;
+    else { memmove(h->skew_v, h->skew_v + 1, sizeof(long) * 4); h->skew_v[4] = m; }
+    n = h->nskew;
+    for (k = 0; k < n; k++) v[k] = h->skew_v[k];
+    qsort(v, (size_t)n, sizeof(long), lcmp_skew);
+    h->skew = v[n / 2];
+    h->div_pairs++;
+}
+
+/* chain 1 decoded a frame at a with d: line chain 2 up from it, or follow the line-up */
+static void div_pair(iql *h, long a, cxd *d, int k1, const unsigned char *pay, unsigned long seq)
+{
+    const ofdm_cfg *c = &h->rx_x.c;
+    long best = -1, bd = 0;
+    int j;
+    if (!div_live(h)) return;
+    for (j = 0; j < k1; j++) {
+        long b = h->j0 + h->hits1[j].start, dist = h->skew_ok ? labs(b - a - h->skew) : labs(b - a);
+        if (dist > (h->skew_ok ? (long)c->cp_len : h->max_skew)) continue;
+        if (h->skew_ok) { if (best < 0 || dist < bd) { best = b; bd = dist; } continue; }
+        /* not lined up: chain 2 alone must decode the same frame */
+        if (h->hits1[j].start + d->frame_samples <= h->len1) {
+            ofdm_cxdem_out info;
+            unsigned char tmp[MAX_CHUNK];
+            memset(&info, 0, sizeof info);
+            if (ofdm_cxdem_frame(d->d, h->b1, (int)h->len1, h->hits1[j].start, h->hits1[j].cfo, tmp, d->chunk, &info) == 0
+                && info.seq == seq && !memcmp(tmp, pay, (size_t)d->chunk)) {
+                char s[160];
+                h->skew = b - a; h->skew_ok = 1; h->nskew = 0; h->div_drop_run = 0;
+                div_track(h, b - a);
+                sprintf(s, "iq: diversity: chain 2 lined up, %+ld samples from chain 1, from frame %lu decoded on both", b - a, seq);
+                lg(h, s);
+                return;
+            }
+        }
+    }
+    if (best >= 0) div_track(h, best - a);
+}
+
+/* after a combined frame: its per-chain SNR; chain 2 left out DIV_DROP_RUN frames in a row while its sync still fires
+   means the line-up is off, so it is found again */
+static void div_after(iql *h, cxd *d)
+{
+    double s0, s1;
+    int pick;
+    long fr;
+    if (ofdm_cxdem_div_info(d->d, &s0, &s1, &pick, &fr) != 1) return;
+    h->div_frames++; h->div_last = 1;
+    h->div_snr0 = s0; h->div_snr1 = s1; h->div_pick = pick;
+    if (s1 > -99.0 && (s1 < -6.0 || s1 < s0 - 10.0)) { h->div_dropped++; h->div_drop_run++; }
+    else h->div_drop_run = 0;
+    if (h->div_drop_run >= DIV_DROP_RUN && h->skew_ok) {
+        h->skew_ok = 0; h->nskew = 0; h->div_drop_run = 0;
+        lg(h, "iq: diversity: chain 2 left out of the last frames; lining it up again");
+    }
+}
+
+/* chain-2 hits no chain-1 hit stands beside: frames chain 1's sync missed, in chain-1 positions; ascending start kept */
+static int div_rescue(iql *h, int k, int k1, unsigned char *resc)
+{
+    const ofdm_cfg *c = &h->rx_x.c;
+    int j, i, m;
+    for (i = 0; i < k; i++) resc[i] = 0;
+    if (!div_live(h) || !h->skew_ok) return k;
+    for (j = 0; j < k1 && k < NHITS; j++) {
+        long st = h->j0 + h->hits1[j].start - h->skew - h->i0;
+        int near = 0;
+        if (st < 0 || st >= h->len) continue;
+        for (i = 0; i < k && !near; i++) if (labs(h->hits[i].start - st) < c->symbol_samples) near = 1;
+        if (near) continue;
+        for (m = k; m > 0 && h->hits[m - 1].start > st; m--) { h->hits[m] = h->hits[m - 1]; resc[m] = resc[m - 1]; }
+        h->hits[m] = h->hits1[j]; h->hits[m].start = (int)st; resc[m] = 1;
+        k++;
+    }
+    return k;
+}
+
+/* chain 2 kept from where chain 1's buffer starts, or while not lined up as long as chain 1's plus the skew range */
+static void div_trim(iql *h)
+{
+    long cut;
+    if (!div_live(h)) return;
+    if (h->skew_ok) cut = h->i0 + h->skew - h->rx_x.c.symbol_samples - h->j0;
+    else cut = h->len1 - (h->len + h->max_skew);
+    if (cut <= 0) return;
+    if (cut > h->len1) cut = h->len1;
+    memmove(h->b1, h->b1 + 2 * cut, sizeof(double) * (size_t)(2 * (h->len1 - cut)));
+    h->len1 -= cut; h->j0 += cut;
+}
+
 static int was_tried(const int *t, int n, int s) { int k; for (k = 0; k < n; k++) if (t[k] == s) return 1; return 0; }
 
 static int rx_search(iql *h, int final)                            /* CxReceiver._search: frames into h->out */
 {
     const ofdm_cfg *c = &h->rx_x.c;
     long n = h->len, cut, held = -1;
-    int k, j, nout = 0;
+    int k, j, nout = 0, k1 = 0;
+    unsigned char resc[NHITS];
     k = ofdm_cxsync_find(h->sync, h->buf, (int)n, h->body_syms, h->c.sc_threshold, h->c.sc_ncc_min, h->hits, NHITS);
+    if (k < 0) k = 0;
+    if (div_live(h) && h->len1 > 0) {
+        k1 = ofdm_cxsync_find(h->sync, h->b1, (int)h->len1, h->body_syms, h->c.sc_threshold, h->c.sc_ncc_min, h->hits1, NHITS);
+        if (k1 < 0) k1 = 0;
+    }
+    k = div_rescue(h, k, k1, resc);
     cut = n - h->keep > 0 ? n - h->keep : 0;
     for (j = 0; j < k && nout < NFR; j++) {
         const ofdm_cxsync_hit *hit = &h->hits[j];
@@ -505,12 +736,20 @@ static int rx_search(iql *h, int final)                            /* CxReceiver
         memset(&got_info, 0, sizeof got_info);
         for (i = 0; i < no; i++) {
             cxd *d = h->dems[order[i]];
-            int rc;
+            int rc, dv;
             if (was_tried(tried, ntried, d->serial)) continue;
             if (hit->start + d->frame_samples > n) { later = 1; continue; }
+            dv = div_has(h, a, d->frame_samples);
+            if (dv == 0 && !final) { later = 1; continue; }            /* chain 2 still coming */
             if (ntried < NT_MAX + 1) tried[ntried++] = d->serial;
             memset(&info, 0, sizeof info);
-            rc = ofdm_cxdem_frame(d->d, h->buf, (int)n, hit->start, hit->cfo, h->chunk, d->chunk, &info);
+            if (dv > 0)
+                rc = ofdm_cxdem_frame_div(d->d, h->buf, (int)n, hit->start, h->b1, h->len1, a + h->skew - h->j0, hit->cfo,
+                                          h->chunk, d->chunk, &info);
+            else if (resc[j]) rc = -1;                                 /* a chain-2 hit wants chain 2 */
+            else rc = ofdm_cxdem_frame(d->d, h->buf, (int)n, hit->start, hit->cfo, h->chunk, d->chunk, &info);
+            if (dv > 0 && rc == 0) div_after(h, d);
+            if (rc == 0 && h->c.tx_div && ofdm_cxdem_stbc_info(d->d, &h->stbc_p1, &h->stbc_p2) == 1) h->stbc_frames++;
             if (rc == 0) { got_i = order[i]; got_d = d; got_info = info; got_ok = 1; break; }
             /* demodulated, RS failed: booked against the table its cells fit best, the one it was most likely sent at;
                the first table tried is the one that last decoded, after an ARQ exchange the control demodulator, and
@@ -538,7 +777,11 @@ static int rx_search(iql *h, int final)                            /* CxReceiver
             held = -1;
         }
         if (same || got_ok) { h->tried_at = -1; h->ntried = 0; h->has_held_bad = 0; }
-        if (got_ok) { report(h, hit, a, 1, got_d, &got_info, &h->out[nout++]); h->pref = got_i; }
+        if (got_ok) {
+            report(h, hit, a, 1, got_d, &got_info, &h->out[nout++]); h->pref = got_i;
+            if (resc[j]) h->div_rescued++;
+            else div_pair(h, a, got_d, k1, h->chunk, got_info.seq);
+        }
         else if (bad_ok) frame_copy(&h->out[nout++], bad, h->nd);
         else continue;
         h->last = a;
@@ -550,19 +793,20 @@ static int rx_search(iql *h, int final)                            /* CxReceiver
         memmove(h->buf, h->buf + 2 * cut, sizeof(double) * (size_t)(2 * (n - cut)));
         h->len = n - cut; h->i0 += cut;
     }
+    div_trim(h);
     return nout;
 }
 
 /* ------------------------------------------------------------------ the probe */
 
-typedef struct { int ok; int *bat; double snr_med, cfo_hz; long start; char summary[200]; } probe_res;
+typedef struct { int ok, div; int *bat; double snr_med, cfo_hz; long start; char summary[240]; } probe_res;
 
 /* poll_probe: the peer's probe, if a whole one starting at or after RX index since is in the history.  1 found. */
 static int poll_probe(iql *h, long since, probe_res *r)
 {
     long n = h->probe_samples + (long)(0.5 * h->c.fs), s, got;
     const ofdm_cfg *c = &h->base.x.c;
-    int O = c->n_occupied, rc, k, hist_bits[7] = { 0, 0, 0, 0, 0, 0, 0 };
+    int O = c->n_occupied, rc, k, hist_bits[11] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
     double *x, *a = h->parr, tmp[2048];
     ofdm_cxprobe_info info;
     if (n > h->max_cap) n = h->max_cap;
@@ -580,15 +824,38 @@ static int poll_probe(iql *h, long since, probe_res *r)
     if (rc != 0 || s + info.frame_start < since) return 0;
     r->ok = 1;
     r->start = s + info.frame_start;
+    r->div = 0;
+    if (div_live(h) && h->skew_ok && h->parr1) {      /* the same probe on chain 2: per carrier the SNRs add, MRC */
+        long s1 = s + h->skew, j;
+        ofdm_cxprobe_info i1;
+        double *b = h->parr1;
+        if (s1 >= 0 && s1 + got <= h->rx_total1 && h->rx_total1 - s1 <= h->hcap) {
+            for (j = 0; j < got; j++) {
+                long p = (s1 + j) % h->hcap;
+                h->hscratch[2 * j] = h->hist1[2 * p]; h->hscratch[2 * j + 1] = h->hist1[2 * p + 1];
+            }
+            memset(&i1, 0, sizeof i1);
+            if (ofdm_cxprobe_estimate(h->prober, h->hscratch, (int)got, 0.0, b, b + O, b + 2 * O, b + 3 * O, b + 4 * O, b + 5 * O, &i1) == 0
+                && labs(i1.frame_start - info.frame_start) < c->symbol_samples) {
+                for (k = 0; k < O; k++) {
+                    double l0 = a[2 * O + k], l1 = b[2 * O + k];
+                    double l = h->c.div_mode == 2 ? (l0 > l1 ? l0 : l1) : l0 + l1;
+                    a[2 * O + k] = l;
+                    a[3 * O + k] = 10.0 * log10(l > 1e-12 ? l : 1e-12);
+                }
+                r->div = 1;
+            }
+        }
+    }
     k = ofdm_allocate(a + 3 * O, O, c->pilot_spacing, h->c.snr_margin_db - FEC_GAIN_DB[h->c.fec & 3], h->c.max_bits, 0.0, r->bat, h->nd);
     if (k != h->nd) return 0;
     for (k = 0; k < O && k < 2048; k++) tmp[k] = a[3 * O + k];
     r->snr_med = median(tmp, O < 2048 ? O : 2048);
     r->cfo_hz = info.cfo * c->sc_spacing_hz;
-    for (k = 0; k < h->nd; k++) if (r->bat[k] >= 0 && r->bat[k] <= 6) hist_bits[r->bat[k]]++;
-    sprintf(r->summary, "probe: SNR median %.1f dB, CFO %+.1f Hz, coherence %.2f; bits 0:%d 1:%d 2:%d 3:%d 4:%d 6:%d = %d per symbol",
-            r->snr_med, r->cfo_hz, info.coherence, hist_bits[0], hist_bits[1], hist_bits[2], hist_bits[3], hist_bits[4], hist_bits[6],
-            bsum(r->bat, h->nd));
+    for (k = 0; k < h->nd; k++) if (r->bat[k] >= 0 && r->bat[k] <= 10) hist_bits[r->bat[k]]++;
+    sprintf(r->summary, "probe%s: SNR median %.1f dB, CFO %+.1f Hz, coherence %.2f; bits 0:%d 1:%d 2:%d 3:%d 4:%d 6:%d 8:%d 10:%d = %d per symbol",
+            r->div ? " on both chains" : "", r->snr_med, r->cfo_hz, info.coherence, hist_bits[0], hist_bits[1], hist_bits[2], hist_bits[3], hist_bits[4], hist_bits[6],
+            hist_bits[8], hist_bits[10], bsum(r->bat, h->nd));
     return 1;
 }
 
@@ -643,7 +910,7 @@ static int parse_bat(iql *h, const unsigned char *d, long ln, int *bat, int *hav
     }
     for (k = 0; k < n; k++) {
         int b = d[4 + k];
-        if (!(b == 0 || b == 1 || b == 2 || b == 3 || b == 4 || b == 6) || b > h->c.max_bits) { strcpy(why, "BAT message holds a bit count this profile does not allow"); return -1; }
+        if (!(b == 0 || b == 1 || b == 2 || b == 3 || b == 4 || b == 6 || b == 8 || b == 10) || b > h->c.max_bits) { strcpy(why, "BAT message holds a bit count this profile does not allow"); return -1; }
         bat[k] = b; s += b;
     }
     if (!s) { strcpy(why, "BAT message holds an empty table"); return -1; }
@@ -945,12 +1212,12 @@ static int probe_table(iql *h, unsigned long table, int *new_)
     return 1;
 }
 
-static const double FLOOR_DB[7] = { 0, 4.0, 7.0, 12.5, 14.0, 0, 21.0 };
+static const double FLOOR_DB[11] = { 0, 4.0, 7.0, 12.5, 14.0, 0, 21.0, 0, 27.0, 0, 33.0 };   /* 8, 10: OFDM_FLOOR_256QAM / 1024QAM */
 
 static double dmin2(int b)
 {
     switch (b) { case 1: return 4.0; case 2: return 2.0; case 3: { double s = sin(3.14159265358979323846 / 8); return 4.0 * s * s; }
-                 case 4: return 0.4; case 6: return 4.0 / 42.0; }
+                 case 4: return 0.4; case 6: return 4.0 / 42.0; case 8: return 4.0 / 170.0; case 10: return 4.0 / 682.0; }
     return 1.0;
 }
 
@@ -958,7 +1225,7 @@ static int grade_table(iql *h, unsigned long table, int *new_)     /* _grade_tab
 {
     int *cur = rx_table_by_id(h, table), k, j, m = 0, s_new = 0, s_cur = 0, same = 1;
     double v[QUAL_MAX];
-    static const int UPS[5] = { 1, 2, 3, 4, 6 }, FITS[5] = { 6, 4, 3, 2, 1 }, DOWN[6] = { 6, 4, 3, 2, 1, 0 };
+    static const int UPS[7] = { 1, 2, 3, 4, 6, 8, 10 }, FITS[7] = { 10, 8, 6, 4, 3, 2, 1 }, DOWN[8] = { 10, 8, 6, 4, 3, 2, 1, 0 };
     if (!cur) return 0;
     for (j = 0; j < h->nqual; j++) if (h->qual[j].qtable == table) m++;
     if (!m) return 0;
@@ -975,15 +1242,15 @@ static int grade_table(iql *h, unsigned long table, int *new_)     /* _grade_tab
             double e = r * dmin2(b) / 4.0;
             snr = 10.0 * log10(1.0 / (e > 1e-6 ? e : 1e-6));
             if (r > 0.5) {                                          /* decisions too often wrong: two steps down */
-                int st[6], ns = 0;
-                for (i = 0; i < 6; i++) if (DOWN[i] < b) st[ns++] = DOWN[i];
+                int st[8], ns = 0;
+                for (i = 0; i < 8; i++) if (DOWN[i] < b) st[ns++] = DOWN[i];
                 w = ns > 1 ? st[1] : 0;
             } else {
-                for (i = 0; i < 5; i++) if (UPS[i] > b && UPS[i] <= h->c.max_bits) { up = UPS[i]; break; }
+                for (i = 0; i < 7; i++) if (UPS[i] > b && UPS[i] <= h->c.max_bits) { up = UPS[i]; break; }
                 if (up > 0 && snr >= FLOOR_DB[up] + ARQ_MARGIN_DB + 3.0 && r < 0.1) w = up;
                 else {
-                    for (i = 0; i < 5; i++) if (FITS[i] <= b && snr >= FLOOR_DB[FITS[i]] + ARQ_MARGIN_DB) { fit = FITS[i]; break; }
-                    for (i = 0; i < 6; i++) if (DOWN[i] < b) { one = DOWN[i]; break; }
+                    for (i = 0; i < 7; i++) if (FITS[i] <= b && snr >= FLOOR_DB[FITS[i]] + ARQ_MARGIN_DB) { fit = FITS[i]; break; }
+                    for (i = 0; i < 8; i++) if (DOWN[i] < b) { one = DOWN[i]; break; }
                     w = fit > one ? fit : one;
                 }
             }
@@ -1134,13 +1401,14 @@ static void arq_done(iql *h, int ok, const char *why)
     if (ok) { h->arq_ok++; sprintf(s, "iq: ARQ msg %lu: delivered in %d round(s), %d frame(s) resent, %.1f s", h->aq_mid, h->aq_rounds, h->aq_resent, h->now - h->aq_t0); }
     else { h->arq_fail++; sprintf(s, "iq: ARQ msg %lu failed: %.180s", h->aq_mid, why); }
     lg(h, s);
+    if (h->have_hold) { h->have_hold = 0; set_tx_bat(h, h->tx_hold); }
     if (h->io.sent) h->io.sent(h->io.u, ok, ok ? "" : why);
 }
 
 static void arq_on_stat(iql *h, const stat_t *st)
 {
     char s[200];
-    int k, a, pb = h->c.chunk_bytes, rounds = h->c.arq_rounds;
+    int k, a, pb = h->mod.x.c.chunk_bytes, rounds = h->c.arq_rounds;   /* the message's chunk: frame_ms holds the table */
     h->aq_miss = 0;
     h->aq_r++;
     h->aq_since = st->index + 1;
@@ -1247,6 +1515,49 @@ static void stat_rx(iql *h, const iql_frame *f)                    /* _wait_stat
 
 /* ------------------------------------------------------------------ frame dispatch: what the Python threads each read */
 
+/* oneway receive: a message whose first frame, magic and length, and every later frame are stored is delivered once
+   its CRC-32 checks; seq is the frame just stored, so only messages that hold it are tried */
+static void ow_rx(iql *h, long seq)
+{
+    int k, j, nfr;
+    long s0, ln, tot, o, d;
+    char s[160];
+    for (k = 0; k < h->nstore; k++) {
+        store_t *e = &h->store[k];
+        unsigned char *blob;
+        const unsigned char *data;
+        long dn;
+        if (e->plen < 12 || memcmp(e->p, M_MSG, 4)) continue;
+        ln = (long)get32(e->p + 4);
+        if (ln < 0 || ln > IQL_CAPACITY) continue;
+        nfr = (int)((ln + 12 + e->plen - 1) / e->plen);
+        s0 = e->seq;
+        d = (long)(((unsigned long)seq - (unsigned long)s0) & h->seq_mask);
+        if (d >= nfr) continue;
+        for (j = 0, tot = 0; j < nfr; j++) {
+            int x = store_find(h, (long)(((unsigned long)s0 + (unsigned long)j) & h->seq_mask));
+            if (x < 0) break;
+            tot += h->store[x].plen;
+        }
+        if (j < nfr) continue;
+        if (!(blob = (unsigned char *)malloc((size_t)tot))) return;
+        for (j = 0, o = 0; j < nfr; j++) {
+            store_t *f = &h->store[store_find(h, (long)(((unsigned long)s0 + (unsigned long)j) & h->seq_mask))];
+            memcpy(blob + o, f->p, (size_t)f->plen); o += f->plen;
+        }
+        if (!unwrap(blob, tot, &data, &dn)) { free(blob); continue; }
+        for (j = 0; j < nfr; j++) {
+            int x = store_find(h, (long)(((unsigned long)s0 + (unsigned long)j) & h->seq_mask));
+            if (x >= 0) store_del(h, x);
+        }
+        h->delivered++;
+        sprintf(s, "iq: one-way msg at seq %ld delivered: %ld B in %d frames", s0, dn, nfr); lg(h, s);
+        if (h->io.deliver) h->io.deliver(h->io.u, data, dn);
+        free(blob);
+        return;
+    }
+}
+
 static int is_control(const unsigned char *p)
 { return !memcmp(p, M_BAT, 4) || !memcmp(p, M_READY, 4) || !memcmp(p, M_PING, 4) || !memcmp(p, M_POLL, 4) || !memcmp(p, M_STAT, 4); }
 
@@ -1278,7 +1589,7 @@ static void dispatch(iql *h, const iql_frame *f)
     if (!memcmp(f->payload, M_STAT, 4)) { stat_rx(h, f); return; }
     if (!memcmp(f->payload, M_BAT, 4)) { if (h->neg_ok && !h->negotiating) late_bat(h, f); return; }
     if (!memcmp(f->payload, M_POLL, 4)) { if (!ctl_dup(h, f)) answer_poll(h, f); return; }
-    if (!is_control(f->payload)) store_put(h, f);
+    if (!is_control(f->payload)) { store_put(h, f); if (h->c.oneway) ow_rx(h, f->seq); }
 }
 
 /* ------------------------------------------------------------------ public */
@@ -1298,14 +1609,21 @@ iql *iql_new(const iql_cfg *c, const iql_io *io, char *err, int errlen)
     h->seq_mask = c->seq_bytes >= 4 ? 0xFFFFFFFFUL : ((1UL << (8 * c->seq_bytes)) - 1);
     h->tried_at = -1; h->want_probe = -1;
     if (c->chunk_bytes > MAX_CHUNK || c->ctl_chunk_bytes > MAX_CHUNK) { strcpy(e, "chunk_bytes over 4080"); goto fail; }
+    if (c->tx_div && !io->play2) { strcpy(e, "transmit diversity needs a device with two TX chains"); goto fail; }
+    if (c->tx_div && c->sync_period < 1) { strcpy(e, "transmit diversity needs sync_period 1 or more"); goto fail; }
     if (cxm_open(&h->mod, c, c->chunk_bytes, 0)) { sprintf(e, "ofdm_cxcfg / cxmod refused the geometry (fs %d, band %.0f..%.0f Hz, n_fft %d)", c->fs, c->band_lo, c->band_hi, c->n_fft); goto fail; }
     if (cxm_open(&h->base, c, c->ctl_chunk_bytes > 0 ? c->ctl_chunk_bytes : c->chunk_bytes, 0)) { strcpy(e, "control modem refused"); goto fail; }
     h->nd = h->mod.nd;
     if (h->nd > 1024) { strcpy(e, "more than 1024 data carriers"); goto fail; }
+    if (c->frame_ms > 0.0 && set_tx_bat(h, 0)) { strcpy(e, "frame_ms: the default table refused its sized chunk"); goto fail; }
     h->base_id = table_id(h->base.bat, h->nd);
     /* tx_gain: a unit-power data frame at tx_rms */
     zero = (unsigned char *)calloc((size_t)c->chunk_bytes, 1);
-    x = zero ? cxm_encode(&h->mod, zero, c->chunk_bytes, 0, 0, &ns) : 0;
+    {
+        double *x2 = 0;
+        x = zero ? cxm_encode2(&h->mod, zero, c->chunk_bytes, 0, 0, &ns, &x2) : 0;
+        free(x2);                                    /* chain 2 carries the same power as chain 1 */
+    }
     free(zero);
     if (!x || ns <= 0) { strcpy(e, "tx gain: encode failed"); free(x); goto fail; }
     for (k = 0; k < 2 * ns; k++) acc += x[k] * x[k];
@@ -1336,7 +1654,19 @@ iql *iql_new(const iql_cfg *c, const iql_io *io, char *err, int errlen)
     h->prev_bat = (int *)calloc((size_t)h->nd, sizeof(int)); h->bat_sent = (int *)calloc((size_t)h->nd, sizeof(int));
     h->store = (store_t *)malloc(sizeof(store_t) * (STORE_MAX + 2));
     h->cap = 8 * h->fmax + 4L * c->fs;
+    if (c->frame_ms > 0.0) {                         /* later tables' frames run to frame_max_ms */
+        double mx = c->frame_max_ms > c->frame_ms ? c->frame_max_ms : c->frame_ms;
+        long w = 8 * ((long)(mx / 1000.0 * c->fs) + h->fmax) + 4L * c->fs;
+        if (w > h->cap) h->cap = w;
+    }
     h->buf = (double *)malloc(sizeof(double) * (size_t)(2 * h->cap));
+    if (c->div_mode) {                               /* chain 2: its buffer, its probe history, its probe arrays */
+        h->max_skew = (long)((c->div_max_skew_s > 0.0 ? c->div_max_skew_s : 2.0) * c->fs);
+        h->b1 = (double *)malloc(sizeof(double) * (size_t)(2 * h->cap));
+        h->hist1 = (double *)calloc((size_t)(2 * h->hcap), sizeof(double));
+        h->parr1 = (double *)malloc(sizeof(double) * (size_t)(6 * h->base.x.c.n_occupied));
+        if (!h->b1 || !h->hist1 || !h->parr1) { strcpy(e, "out of memory for receive diversity"); goto fail; }
+    }
     if (!h->hist || !h->hscratch || !h->parr || !h->rx_bat || !h->tx_bat || !h->prev_bat || !h->bat_sent || !h->store || !h->buf) { strcpy(e, "out of memory"); goto fail; }
     rx_reset(h, 0);
     h->n_rtd = -1;
@@ -1362,13 +1692,24 @@ void iql_free(iql *h)
     cxm_close(&h->mod); cxm_close(&h->base);
     free(h->sc_ref); free(h->smem); free(h->pmem); free(h->hist); free(h->hscratch); free(h->parr);
     free(h->rx_bat); free(h->tx_bat); free(h->prev_bat); free(h->bat_sent); free(h->neg_rx);
-    free(h->store); free(h->buf); free(h->blob);
+    free(h->store); free(h->buf); free(h->blob); free(h->tx_hold); free(h->b1); free(h->hist1); free(h->parr1);
     free(h);
 }
 
 void iql_start(iql *h, double now)
 {
     h->now = now;
+    if (h->c.oneway) {                               /* no return channel: up at once on the default table */
+        int *t[1];
+        char s[160];
+        set_tx_bat(h, 0);
+        t[0] = h->base.bat; rx_set_tables(h, t, 1);
+        h->neg_ok = 1; h->state = IQL_UP;
+        sprintf(s, "iq: one-way %s link up: no negotiation, %d bits/symbol", h->c.oneway == 1 ? "send" : "receive",
+                bsum(h->mod.bat, h->nd));
+        lg(h, s);
+        return;
+    }
     neg_begin(h, h->c.initiator, h->c.hs_timeout_s);
 }
 
@@ -1410,9 +1751,47 @@ void iql_feed(iql *h, const float *i, const float *q, long n, int muted)
     }
 }
 
+void iql_feed_div(iql *h, const float *i, const float *q, long n)
+{
+    long k, o = 0;
+    if (!h || !div_live(h)) return;
+    while (o < n) {
+        long m = n - o > 4096 ? 4096 : n - o;
+        if (h->len1 + m > h->cap) {                                /* chain 1 stopped reading: the oldest goes */
+            long drop = h->len1 + m - h->cap;
+            if (drop > h->len1) drop = h->len1;
+            memmove(h->b1, h->b1 + 2 * drop, sizeof(double) * (size_t)(2 * (h->len1 - drop)));
+            h->len1 -= drop; h->j0 += drop;
+        }
+        for (k = 0; k < m; k++) {
+            double vi = i[o + k], vq = q ? q[o + k] : 0.0;
+            long p = (h->rx_total1 + k) % h->hcap;
+            h->b1[2 * (h->len1 + k)] = vi; h->b1[2 * (h->len1 + k) + 1] = vq;
+            h->hist1[2 * p] = vi; h->hist1[2 * p + 1] = vq;
+        }
+        h->len1 += m; h->rx_total1 += m;
+        o += m;
+    }
+}
+
+void iql_div_reset(iql *h)
+{
+    if (!h || !div_live(h)) return;
+    h->len1 = 0; h->j0 = 0; h->rx_total1 = 0;
+    if (h->skew_ok) lg(h, "iq: diversity: chain 2 restarted; lining it up again");
+    h->skew_ok = 0; h->nskew = 0; h->div_drop_run = 0;
+}
+
 int iql_poll(iql *h, double now)
 {
     h->now = now;
+    if (h->c.oneway) {
+        if (h->ow_busy && (!h->io.tx_pending || h->io.tx_pending(h->io.u) <= 0)) {
+            h->ow_busy = 0;
+            if (h->io.sent) h->io.sent(h->io.u, 1, 0);
+        }
+        return h->state;
+    }
     if (h->state == IQL_NEG) neg_tick(h);
     else if (h->state == IQL_FAILED && now >= h->retry_at) neg_begin(h, h->c.initiator, h->c.hs_timeout_s);
     else if (h->state == IQL_UP) arq_step(h);
@@ -1424,6 +1803,21 @@ int iql_send(iql *h, const unsigned char *d, long n, char *why, int whylen)
     int nf;
     char s[160];
     if (h->state != IQL_UP) { strncpy(why, "complex link not up", (size_t)whylen); return -1; }
+    if (h->c.oneway) {                               /* the frames once, no POLL */
+        unsigned char *b;
+        if (h->c.oneway == 2) { strncpy(why, "a receive-only one-way leg", (size_t)whylen); return -1; }
+        if (h->ow_busy) { strncpy(why, "a message is already in flight", (size_t)whylen); return -1; }
+        if (n < 0 || n > IQL_CAPACITY) { strncpy(why, "message too long", (size_t)whylen); return -1; }
+        if (!(b = (unsigned char *)malloc((size_t)(n + 12)))) { strncpy(why, "out of memory", (size_t)whylen); return -1; }
+        memcpy(b, M_MSG, 4); put32(b + 4, (unsigned long)n);
+        if (n) memcpy(b + 8, d, (size_t)n);
+        put32(b + 8 + n, crc32b(d, n));
+        tx_send(h, b, n + 12, -1, &h->mod, 0, 0.0, &nf);
+        free(b);
+        h->ow_busy = 1;
+        sprintf(s, "iq: one-way msg: %ld B in %d frame(s) at %d bits/sym", n, nf, bsum(h->mod.bat, h->nd)); lg(h, s);
+        return 0;
+    }
     if (h->aq) { strncpy(why, "a message is already in flight", (size_t)whylen); return -1; }
     if (n < 0 || n > IQL_CAPACITY) { strncpy(why, "message too long", (size_t)whylen); return -1; }
     h->blob = (unsigned char *)malloc((size_t)(n + 12));
@@ -1446,6 +1840,16 @@ int iql_send(iql *h, const unsigned char *d, long n, char *why, int whylen)
     return 0;
 }
 
+int iql_oneway_room(const iql *h)
+{
+    double fs = h->c.fs > 0 ? (double)h->mod.frame_samples / h->c.fs : 0.0;
+    int nf = fs > 0.0 ? (int)ceil(IQL_OW_SEND_S / fs) : 1;
+    if (h->state != IQL_UP || h->c.oneway != 1 || h->ow_busy) return 0;
+    if (nf < 1) nf = 1;
+    if (nf > IQL_OW_FRAMES) nf = IQL_OW_FRAMES;
+    return nf * h->mod.x.c.chunk_bytes - 12;         /* the message header and CRC-32 ride in the frames too */
+}
+
 void iql_get(const iql *h, iql_status *s)
 {
     memset(s, 0, sizeof *s);
@@ -1454,8 +1858,24 @@ void iql_get(const iql *h, iql_status *s)
     s->tx_bits = bsum(h->mod.bat, h->nd);
     s->rx_bits = h->ntab ? bsum(h->dems[0]->bat, h->nd) : 0;
     s->rtd_s = h->n_rtd;
-    s->sending = h->aq != 0;
+    s->sending = h->aq != 0 || h->ow_busy;
     s->frames_ok = h->frames_ok; s->frames_bad = h->frames_bad; s->arq_ok = h->arq_ok; s->arq_fail = h->arq_fail;
     s->delivered = h->delivered; s->tx_frames = h->tx_frames; s->tx_probes = h->tx_probes; s->table_updates = h->table_updates;
     s->capacity = (int)IQL_CAPACITY;
+    s->tx_chunk = h->mod.x.c.chunk_bytes;
+    s->tx_frame_s = h->c.fs > 0 ? (double)h->mod.frame_samples / h->c.fs : 0.0;
+    s->rx_chunk = h->ntab ? h->dems[0]->chunk : 0;
+    s->rx_frame_s = h->ntab && h->c.fs > 0 ? (double)h->dems[0]->frame_samples / h->c.fs : 0.0;
+    s->tx_held = h->have_hold;
+    s->div_mode = h->c.div_mode;
+    s->div_locked = h->skew_ok;
+    s->div_skew = h->skew;
+    s->div_frames = h->div_frames; s->div_rescued = h->div_rescued; s->div_dropped = h->div_dropped;
+    s->div_snr0 = h->div_frames ? h->div_snr0 : -99.0; s->div_snr1 = h->div_frames ? h->div_snr1 : -99.0;
+    s->div_pick = h->div_pick;
+    s->div_fed = h->rx_total1;
+    s->div_lag = div_live(h) && h->skew_ok ? (h->i0 + h->len + h->skew) - (h->j0 + h->len1) : 0;
+    s->tx_div = h->c.tx_div;
+    s->stbc_frames = h->stbc_frames;
+    s->stbc_p1_db = h->stbc_frames ? h->stbc_p1 : -99.0; s->stbc_p2_db = h->stbc_frames ? h->stbc_p2 : -99.0;
 }

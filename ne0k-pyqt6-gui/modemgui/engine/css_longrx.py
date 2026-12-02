@@ -37,7 +37,9 @@ while its sender was still on the air: it is dropped, never delivered or ACKed.
 
 The short header-only frame geometry (CssConfig.short_frames) gets its own scanner, so an ACK decodes as
 it arrives too; a packet both read (the main scanner's tier 4 also tries the short geometry) is
-delivered once.
+delivered once.  With CssConfig.short_crc the short frames carry their own CRC mask: the main scanner never
+passes one, it skips the tier 3 rescue on a failed frame whose head is a valid short frame, and nothing maps a
+main-geometry read back to a short frame.
 """
 from __future__ import annotations
 
@@ -300,7 +302,8 @@ class _Scanner(threading.Thread):
             # silence, refit_off+20, left the burst open ~7 s and the REQ/ACK late)
             self._frame_end = int(e.get("end_sym", e.get("sym", 0)))
             self._frame_snr = float(e.get("snr_db", 0.0))
-        if k == "frame_error":
+        if k == "frame_error" and e.get("reason") != "alias":
+            # an alias is a short frame read through this geometry: the short scanner reads it, nothing is lost
             if self.burst is not None:
                 # where the failed frame's preamble began and where the frame ended, RX index
                 end = self.base + int(e.get("at", self._last_abs()))
@@ -368,6 +371,8 @@ class _Scanner(threading.Thread):
              # impulse work, trim 4 only cost sensitivity: 2026-11-19 laptop ladder 22/22 vs 21/22, real-mic
              # cases 7/7 vs 6/7, room corpus +1 frame, no losses.  rx.dec still wins.
              "mf_seg_trim": 2, **rx.dec}
+        if rx.short_crc and info == rx.info:
+            c["mf_alias_info"] = rx.info_short
         if live:
             c.update(on_symbol=self._on_symbol, on_event=self._on_event, on_frame=self._on_frame,
                      mf_continuous=True)
@@ -413,7 +418,11 @@ class CssLongRx:
         self.head_syms = head
         self.crc_bytes = int(conf.get("crc_bytes", 4))
         self.last_flag = bool(getattr(cfg, "last_flag", False))   # a packet without a marked last chunk is cut
-        self.short_chunk = int(json.loads(Path(info_short).read_text())["chunk_size"]) if info_short else 0
+        sconf = json.loads(Path(info_short).read_text()) if info_short else {}
+        self.short_chunk = int(sconf.get("chunk_size", 0))
+        # css.short_crc: the short geometry's CRC carries its own mask, so the main scanner never passes a short
+        # frame, and one it fails on is recognised as such and not rescued: decoder mf_alias_info
+        self.short_crc = bool(int(sconf.get("crc_xor", 0)))
         train = int(conf.get("training_symbols", 0))
         self.frame_s = self.frame_syms * self.sps_eff / self.fs
         # a transmission ends after this many weak symbols in a row (hang_s, at least 3 symbols)
@@ -775,7 +784,7 @@ class CssLongRx:
                          f"no last-chunk mark")
                 self.emit_link("err", -1, now, now, f"packet cut after chunk {max(p['chunks'])}")
             return
-        if self.short_chunk and len(p["chunks"]) == 1:
+        if self.short_chunk and not self.short_crc and len(p["chunks"]) == 1:
             rescued = any(_rescued(r) for r in p["recs"])
             p["chunks"] = {s: self._unpad_short(_seq_raw(p, s), d, rescued) for s, d in p["chunks"].items()}
         raw = b"".join(p["chunks"][s] for s in sorted(p["chunks"]))

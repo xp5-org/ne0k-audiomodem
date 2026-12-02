@@ -71,72 +71,192 @@ int rk_open_p(rk_engine *e, int fs, const rk_params *p)
 
 void rk_close(rk_engine *e)
 {
-    free(e->mem); free(e->tx); free(e->ch);
-    e->mem = 0; e->tx = 0; e->ch = 0; e->dx = 0;
+    free(e->mem); free(e->tx); free(e->ch); free(e->spec);
+    e->mem = 0; e->tx = 0; e->ch = 0; e->dx = 0; e->spec = 0; e->spec_cap = 0; e->spec_cols = 0;
 }
 
-void rk_spectrogram(rk_engine *e)
-{
-    /* nfft 512 radix-2 FFT per column; rows are 0..6 kHz */
-    static double re[512], im[512], win[512];
-    static int init = 0;
-    int c, i, j, k, m, n = 512, hop;
-    double ang, wr, wi, tr, ti, mag, db, v, maxdb, mindb;
-    double col_db[RK_SPEC_COLS][RK_SPEC_ROWS];
+/* the spectrogram: a radix-2 FFT of spec_nfft points per column, the columns spread evenly over the samples; the rows
+ * are the bins from 0 Hz to RK_SPEC_HZ, or to fs / 2.  The window, the bit-reversed order and the twiddles are tables
+ * built when the size changes, so a column costs no libm call but its log10s.  The defaults, 160 columns of a
+ * 512-point FFT, suit an i586; a faster machine can ask for up to RK_SPEC_COLS_MAX columns of RK_SPEC_NFFT_MAX points. */
+static int sp_n;
+static double *sp_re, *sp_im, *sp_win, *sp_twr, *sp_twi;
+static int *sp_rev;
 
-    if (!init) {
-        for (i = 0; i < n; i++) win[i] = 0.5 - 0.5 * cos(2.0 * PI * i / (n - 1));
-        init = 1;
+static int spec_tables(int n)
+{
+    int i, j, k;
+    if (n == sp_n) return 0;
+    free(sp_re); free(sp_im); free(sp_win); free(sp_twr); free(sp_twi); free(sp_rev);
+    sp_n = 0;
+    sp_re = (double *)malloc(sizeof(double) * (size_t)n); sp_im = (double *)malloc(sizeof(double) * (size_t)n);
+    sp_win = (double *)malloc(sizeof(double) * (size_t)n);
+    sp_twr = (double *)malloc(sizeof(double) * (size_t)(n / 2)); sp_twi = (double *)malloc(sizeof(double) * (size_t)(n / 2));
+    sp_rev = (int *)malloc(sizeof(int) * (size_t)n);
+    if (!sp_re || !sp_im || !sp_win || !sp_twr || !sp_twi || !sp_rev) {
+        free(sp_re); free(sp_im); free(sp_win); free(sp_twr); free(sp_twi); free(sp_rev);
+        sp_re = sp_im = sp_win = sp_twr = sp_twi = 0; sp_rev = 0;
+        return -1;
     }
-    e->spec_cols = 0;
-    if (e->n_ch < n) return;
-    e->spec_cols = RK_SPEC_COLS;
-    hop = (int)((e->n_ch - n) / (RK_SPEC_COLS - 1));
-    if (hop < 1) hop = 1;
-    maxdb = -200.0; mindb = 200.0;
-    for (c = 0; c < RK_SPEC_COLS; c++) {
-        long s0 = (long)c * hop;
-        for (i = 0; i < n; i++) {
-            re[i] = (s0 + i < e->n_ch) ? e->ch[s0 + i] * win[i] : 0.0;
-            im[i] = 0.0;
-        }
-        for (i = 1, j = 0; i < n; i++) {             /* bit reversal */
-            int bit = n >> 1;
-            for (; j & bit; bit >>= 1) j ^= bit;
-            j ^= bit;
-            if (i < j) { tr = re[i]; re[i] = re[j]; re[j] = tr;
-                         ti = im[i]; im[i] = im[j]; im[j] = ti; }
-        }
-        for (m = 2; m <= n; m <<= 1) {
-            ang = -2.0 * PI / m;
-            for (i = 0; i < n; i += m) {
-                for (k = 0; k < m / 2; k++) {
-                    wr = cos(ang * k); wi = sin(ang * k);
-                    tr = wr * re[i + k + m / 2] - wi * im[i + k + m / 2];
-                    ti = wr * im[i + k + m / 2] + wi * re[i + k + m / 2];
-                    re[i + k + m / 2] = re[i + k] - tr;
-                    im[i + k + m / 2] = im[i + k] - ti;
-                    re[i + k] += tr; im[i + k] += ti;
-                }
+    for (i = 0; i < n; i++) sp_win[i] = 0.5 - 0.5 * cos(2.0 * PI * i / (n - 1));
+    for (k = 0; k < n / 2; k++) { sp_twr[k] = cos(-2.0 * PI * k / n); sp_twi[k] = sin(-2.0 * PI * k / n); }
+    for (i = 1, j = 0, sp_rev[0] = 0; i < n; i++) {
+        int bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        sp_rev[i] = j;
+    }
+    sp_n = n;
+    return 0;
+}
+
+/* one column: the dB of the first rows bins of sp_n samples from xd, else xf */
+static void spec_col(const double *xd, const float *xf, long avail, float *db_out, int rows)
+{
+    int i, k, m, n = sp_n, step;
+    double tr, ti, mag, *re = sp_re, *im = sp_im;
+    for (i = 0; i < n; i++) {                        /* windowed, straight into bit-reversed order */
+        re[sp_rev[i]] = i < avail ? (xd ? xd[i] : (double)xf[i]) * sp_win[i] : 0.0;
+        im[i] = 0.0;
+    }
+    for (m = 2, step = n / 2; m <= n; m <<= 1, step >>= 1) {
+        int h2 = m / 2;
+        for (i = 0; i < n; i += m) {
+            for (k = 0; k < h2; k++) {
+                double wr = sp_twr[k * step], wi = sp_twi[k * step];
+                double *ar = re + i + k, *ai = im + i + k;
+                tr = wr * ar[h2] - wi * ai[h2];
+                ti = wr * ai[h2] + wi * ar[h2];
+                ar[h2] = ar[0] - tr; ai[h2] = ai[0] - ti;
+                ar[0] += tr; ai[0] += ti;
             }
         }
-        for (i = 0; i < RK_SPEC_ROWS; i++) {
-            mag = re[i] * re[i] + im[i] * im[i] + 1e-12;
-            db = 10.0 * log10(mag);
-            col_db[c][i] = db;
-            if (db > maxdb) maxdb = db;
-            if (db < mindb) mindb = db;
-        }
     }
+    for (i = 0; i < rows; i++) {
+        mag = re[i] * re[i] + im[i] * im[i] + 1e-12;
+        db_out[i] = (float)(10.0 * log10(mag));
+    }
+}
+
+/* room for need items of size sz at *p: 0 ok, -1 no memory (the old buffer stays) */
+static int spec_grow(void **p, long *cap, long need, size_t sz)
+{
+    void *q;
+    if (need <= *cap) return 0;
+    q = realloc(*p, (size_t)need * sz);
+    if (!q) return -1;
+    *p = q; *cap = need;
+    return 0;
+}
+
+/* the asked-for geometry and the tables and output it needs: 0 ok, -1 no memory (spec_cols stays 0) */
+static int spec_setup(rk_engine *e, int *cols, int *n, int *rows)
+{
+    void *sp = e->spec;
+    *cols = e->spec_want_cols >= 2 && e->spec_want_cols <= RK_SPEC_COLS_MAX ? e->spec_want_cols : RK_SPEC_COLS;
+    *n = RK_SPEC_NFFT;
+    if (e->spec_want_nfft >= 64 && e->spec_want_nfft <= RK_SPEC_NFFT_MAX && !(e->spec_want_nfft & (e->spec_want_nfft - 1)))
+        *n = e->spec_want_nfft;
+    *rows = e->fs > 0 ? (int)(RK_SPEC_HZ * *n / e->fs + 0.5) : *n / 2;
+    if (*rows > *n / 2) *rows = *n / 2;
+    if (*rows < 4) *rows = 4;
+    if (spec_tables(*n) || spec_grow(&sp, &e->spec_cap, (long)*cols * *rows, 1)) return -1;
+    e->spec = (unsigned char *)sp;
+    e->spec_rows = *rows; e->spec_nfft = *n;
+    e->spec_hz = e->fs > 0 ? (double)*rows * e->fs / *n : RK_SPEC_HZ;
+    return 0;
+}
+
+/* the 8-bit plot from the columns' dB, col[c] the rows of column c: 60 dB under the loudest bin, at least 40 dB of range */
+static void spec_norm(rk_engine *e, const float *const *col, int cols, int rows)
+{
+    int c, i;
+    double v, maxdb = -200.0, mindb = 200.0;
+    for (c = 0; c < cols; c++)
+        for (i = 0; i < rows; i++) {
+            if (col[c][i] > maxdb) maxdb = col[c][i];
+            if (col[c][i] < mindb) mindb = col[c][i];
+        }
     if (maxdb - mindb < 40.0) mindb = maxdb - 40.0;
-    for (c = 0; c < RK_SPEC_COLS; c++)
-        for (i = 0; i < RK_SPEC_ROWS; i++) {
-            v = (col_db[c][i] - (maxdb - 60.0)) / 60.0;
+    for (c = 0; c < cols; c++)
+        for (i = 0; i < rows; i++) {
+            v = (col[c][i] - (maxdb - 60.0)) / 60.0;
             if (v < 0.0) v = 0.0;
             if (v > 1.0) v = 1.0;
-            e->spec[c][i] = (unsigned char)(v * 255.0);
+            e->spec[(long)c * rows + i] = (unsigned char)(v * 255.0);
         }
+    e->spec_cols = cols;
 }
+
+static void spec_core(rk_engine *e, const double *xd, const float *xf, long nx)
+{
+    static float *db;
+    static long db_cap;
+    static const float *col[RK_SPEC_COLS_MAX];
+    void *dp = db;
+    int c, n, cols, rows;
+    long hop;
+    e->spec_cols = 0;
+    e->spec_n = nx;
+    if (spec_setup(e, &cols, &n, &rows) || nx < n) return;
+    if (spec_grow(&dp, &db_cap, (long)cols * rows, sizeof(float))) return;
+    db = (float *)dp;
+    hop = (nx - n) / (cols - 1);
+    if (hop < 1) hop = 1;
+    e->spec_hop = hop;
+    for (c = 0; c < cols; c++) {
+        long s0 = (long)c * hop;
+        col[c] = db + (long)c * rows;
+        spec_col(xd ? xd + s0 : 0, xd ? 0 : xf + s0, nx - s0, db + (long)c * rows, rows);
+    }
+    spec_norm(e, col, cols, rows);
+}
+
+/* rk_spectrogram_at: the columns sit on a grid of absolute stream indices, multiples of hop, so a column computed once
+ * is kept until it leaves the span; only the columns new since the last call are fetched and transformed.  A new hop,
+ * a new geometry or a stream that went back, a reopened device, starts the grid over. */
+void rk_spectrogram_at(rk_engine *e, long end, long span, long (*get)(long start, long n, float *out))
+{
+    static float *ring, *buf;
+    static long *key, ring_cap, buf_cap, key_cap, last_end = -1, last_hop = -1;
+    static int last_cols, last_rows, last_n;
+    static const float *col[RK_SPEC_COLS_MAX];
+    void *rp = ring, *bp = buf, *kp = key;
+    long first, g, s0, hop;
+    int c, n, cols, rows, slot;
+    e->spec_cols = 0;
+    e->spec_n = span;
+    if (spec_setup(e, &cols, &n, &rows) || span < n) return;
+    if (spec_grow(&rp, &ring_cap, (long)cols * rows, sizeof(float)) || spec_grow(&bp, &buf_cap, n, sizeof(float))
+        || spec_grow(&kp, &key_cap, cols, sizeof(long))) return;
+    ring = (float *)rp; buf = (float *)bp; key = (long *)kp;
+    hop = (span - n) / (cols - 1);
+    if (hop < 1) hop = 1;
+    if (hop != last_hop || end < last_end || cols != last_cols || rows != last_rows || n != last_n) {
+        for (c = 0; c < cols; c++) key[c] = -1;
+        last_hop = hop; last_cols = cols; last_rows = rows; last_n = n;
+    }
+    last_end = end;
+    first = (end - n) / hop - (cols - 1);            /* grid index of the oldest column */
+    e->spec_n = (long)n + (long)(cols - 1) * hop;
+    e->spec_hop = hop;
+    for (c = 0; c < cols; c++) {
+        g = first + c;
+        slot = (int)(((g % cols) + cols) % cols);
+        if (key[slot] != g) {
+            s0 = g * hop;
+            if (s0 < 0 || get(s0, n, buf) <= 0) memset(buf, 0, sizeof(float) * (size_t)n);
+            spec_col(0, buf, n, ring + (long)slot * rows, rows);
+            key[slot] = g;
+        }
+        col[c] = ring + (long)slot * rows;
+    }
+    spec_norm(e, col, cols, rows);
+}
+
+void rk_spectrogram(rk_engine *e) { spec_core(e, e->ch, 0, e->n_ch); }
+
+void rk_spectrogram_f(rk_engine *e, const float *x, long n) { spec_core(e, 0, x, n); }
 
 static void rk_stats(rk_engine *e)
 {

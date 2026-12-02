@@ -32,6 +32,9 @@ struct qlf {
     unsigned char *wire, *msg, *blk;
     int starts[QLF_MAX_STATS];
     double q_err[HSW_MAX_CARRIERS], q_ref[HSW_MAX_CARRIERS], q_snr[HSW_MAX_CARRIERS];
+    unsigned char *big;                  /* qlf_set_big: the body of chunks over 256 B, the caller's buffer     */
+    long big_cap;
+    int big_used;                        /* the last decode wrote its body there                              */
 };
 
 static void seterr(char *err, int errlen, const char *s)
@@ -69,8 +72,8 @@ qlf *qlf_new_bat(const qlf_cfg *tc, const int *tx_bat, const qlf_cfg *c, const i
     if (!q->m_tx || ofdm_mod_init(&q->tx, q->m_tx, need, &q->ot, q->tx_bat) != 0) { strcpy(e, "modulator init failed"); goto fail; }
     if (rx_bat) {
         int t, i, widths[8], n_w, tab_b[8], tab_n[8], n_pts = 0, n_bits = 0, r_ds, bps;
-        double pts_re[128], pts_im[128];
-        unsigned char tab_bits[512];
+        double *pts_re = 0, *pts_im = 0;
+        unsigned char *tab_bits = 0;
         memcpy(q->rx_bat, rx_bat, sizeof(int) * (size_t)q->n_data);
         q->rx_on = count_on(q->rx_bat, q->n_data);
         if (!q->rx_on) { strcpy(e, "peer TX table is empty"); goto fail; }
@@ -82,7 +85,7 @@ qlf *qlf_new_bat(const qlf_cfg *tc, const int *tx_bat, const qlf_cfg *c, const i
         for (i = 0; i < n_w; i++) if (widths[i] > 0) widths[t++] = widths[i];
         n_w = t;
         for (i = 0; i < n_w; i++) { n_pts += 1 << widths[i]; n_bits += (1 << widths[i]) * widths[i]; }
-        if (r_ds < 1 || n_w < 1 || n_pts > 128 || n_bits > 512) { strcpy(e, "peer TX table unusable"); goto fail; }
+        if (r_ds < 1 || n_w < 1 || n_pts > QLF_MAX_PTS || n_bits > QLF_MAX_PTBITS) { strcpy(e, "peer TX table unusable"); goto fail; }
         need = ofdm_mod_workspace(&q->oc, q->rx_bat);
         q->m_rxmod = need ? malloc(need) : 0;
         if (!q->m_rxmod || ofdm_mod_init(&q->rxmod, q->m_rxmod, need, &q->oc, q->rx_bat) != 0) { strcpy(e, "rx preamble init failed"); goto fail; }
@@ -102,8 +105,12 @@ qlf *qlf_new_bat(const qlf_cfg *tc, const int *tx_bat, const qlf_cfg *c, const i
         if (!q->ce_re || !q->ce_im || !q->wire || !q->msg || !q->blk) { strcpy(e, "out of memory"); goto fail; }
         ofdm_known_bpsk(q->ce_re, q->oc.n_occupied, OFDM_SEED_CE, OFDM_REF_SYM_BOOST / sqrt(2.0));
         for (i = 0; i < q->oc.n_pilots; i++) q->pilots[i] = i * q->oc.pilot_spacing;
-        if (ofdm_mod_tables_flat(widths, n_w, tab_b, tab_n, pts_re, pts_im, tab_bits, 128, 512, &n_pts, &n_bits) != 0) {
-            strcpy(e, "constellation tables"); goto fail;
+        /* the dem copies the tables at init: these live only until it has */
+        pts_re = (double *)malloc(sizeof(double) * (size_t)n_pts); pts_im = (double *)malloc(sizeof(double) * (size_t)n_pts);
+        tab_bits = (unsigned char *)malloc((size_t)n_bits);
+        if (!pts_re || !pts_im || !tab_bits
+            || ofdm_mod_tables_flat(widths, n_w, tab_b, tab_n, pts_re, pts_im, tab_bits, n_pts, n_bits, &n_pts, &n_bits) != 0) {
+            free(pts_re); free(pts_im); free(tab_bits); strcpy(e, "constellation tables"); goto fail;
         }
         need = ofdm_dem_workspace(q->oc.n_fft, q->oc.cp_len, q->oc.n_occupied, q->oc.n_pilots, q->n_data, r_ds,
                                   q->oc.sync_period, q->r_wire, n_pts, n_bits);
@@ -112,8 +119,9 @@ qlf *qlf_new_bat(const qlf_cfg *tc, const int *tx_bat, const qlf_cfg *c, const i
                                        q->ce_re, q->ce_im, q->ce_re, q->ce_im, q->pilots, q->oc.n_pilots,
                                        PILOT_AMP, PILOT_AMP, q->rx_bat, q->n_data, r_ds, q->oc.sync_period, q->r_wire,
                                        OFDM_SEED_DATA, tab_b, tab_n, n_w, pts_re, pts_im, tab_bits) != 0) {
-            strcpy(e, "demodulator init failed"); goto fail;
+            free(pts_re); free(pts_im); free(tab_bits); strcpy(e, "demodulator init failed"); goto fail;
         }
+        free(pts_re); free(pts_im); free(tab_bits);
         q->r_body = ofdm_mod_body_syms(q->rxmod);
         ofdm_dem_set_quality(q->dem, q->q_err, q->q_ref);
         q->has_rx = 1;
@@ -129,8 +137,15 @@ fail:
 qlf *qlf_new(const qlf_cfg *c, const unsigned char *tx_raw, int tx_len, const unsigned char *rx_raw, int rx_len,
              char *err, int errlen)
 {
+    return qlf_new_cb(c, c->chunk_bytes, c->chunk_bytes, tx_raw, tx_len, rx_raw, rx_len, err, errlen);
+}
+
+qlf *qlf_new_cb(const qlf_cfg *c, int tx_cb, int rx_cb, const unsigned char *tx_raw, int tx_len,
+                const unsigned char *rx_raw, int rx_len, char *err, int errlen)
+{
     static int tb[HSW_MAX_CARRIERS], rb[HSW_MAX_CARRIERS];
     ofdm_cfg oc;
+    qlf_cfg tc, rc;
     int n;
     seterr(err, errlen, "");
     if (ofdm_cfg_build(&oc, c->n_fft, c->cp_ratio, c->f_lo, c->f_hi, c->pilot_spacing, c->fs, 16, c->chunk_bytes, 2, 2.0,
@@ -139,7 +154,63 @@ qlf *qlf_new(const qlf_cfg *c, const unsigned char *tx_raw, int tx_len, const un
     if (n > HSW_MAX_CARRIERS) { seterr(err, errlen, "too many data carriers"); return 0; }
     if (hsw_bytes_to_bat(tx_raw, tx_len, n, tb) < 0) { seterr(err, errlen, "my TX table does not fit the data carriers"); return 0; }
     if (rx_raw && hsw_bytes_to_bat(rx_raw, rx_len, n, rb) < 0) { seterr(err, errlen, "peer TX table does not fit the data carriers"); return 0; }
-    return qlf_new_bat(c, tb, c, rx_raw ? rb : 0, err, errlen);
+    tc = *c; tc.chunk_bytes = tx_cb; rc = *c; rc.chunk_bytes = rx_cb;
+    return qlf_new_bat(&tc, tb, &rc, rx_raw ? rb : 0, err, errlen);
+}
+
+int qlf_bytes_for_ms(const qlf_cfg *c, int bits_per_sym, double frame_ms, int *n_syms)
+{
+    ofdm_cfg oc;
+    int want, lo = QLF_MIN_CHUNK, hi = QLF_MAX_CHUNK, mid;
+    if (n_syms) *n_syms = 0;
+    if (!c || bits_per_sym < 1 || frame_ms <= 0.0
+        || ofdm_cfg_build(&oc, c->n_fft, c->cp_ratio, c->f_lo, c->f_hi, c->pilot_spacing, c->fs, 16, QLF_MIN_CHUNK, 2,
+                          2.0, 20.0, 32) != 0) return -1;
+    want = (int)floor(frame_ms * 1e-3 * (double)c->fs / (double)oc.symbol_samples + 0.5);
+    if (want < 1) want = 1;
+    /* data symbols grow with the chunk, never shrink: the largest chunk that still fits is a bisection */
+    if (ofdm_data_syms_per_pkt(&oc, bits_per_sym) > want) lo = hi = QLF_MIN_CHUNK;    /* the floor wins */
+    while (lo < hi) {
+        mid = lo + (hi - lo + 1) / 2;
+        oc.chunk_bytes = mid;
+        if (ofdm_data_syms_per_pkt(&oc, bits_per_sym) <= want) lo = mid; else hi = mid - 1;
+    }
+    oc.chunk_bytes = lo;
+    if (n_syms) *n_syms = ofdm_data_syms_per_pkt(&oc, bits_per_sym);
+    return lo;
+}
+
+double qlf_symbol_s(const qlf_cfg *c)
+{
+    ofdm_cfg oc;
+    if (!c || ofdm_cfg_build(&oc, c->n_fft, c->cp_ratio, c->f_lo, c->f_hi, c->pilot_spacing, c->fs, 16, QLF_MIN_CHUNK, 2,
+                             2.0, 20.0, 32) != 0) return 0.0;
+    return (double)oc.symbol_samples / (double)c->fs;
+}
+
+int qlf_tx_chunk(const qlf *q) { return q ? q->ot.chunk_bytes : 0; }
+int qlf_rx_chunk(const qlf *q) { return q ? q->oc.chunk_bytes : 0; }
+
+int qlf_table_bits(const qlf_cfg *c, const unsigned char *raw, int len)
+{
+    static int b[HSW_MAX_CARRIERS];
+    ofdm_cfg oc;
+    if (ofdm_cfg_build(&oc, c->n_fft, c->cp_ratio, c->f_lo, c->f_hi, c->pilot_spacing, c->fs, 16, c->chunk_bytes, 2, 2.0,
+                       20.0, 32) != 0) return -1;
+    if (oc.n_data_carriers > HSW_MAX_CARRIERS || hsw_bytes_to_bat(raw, len, oc.n_data_carriers, b) < 0) return -1;
+    return sum_bits(b, oc.n_data_carriers);
+}
+
+qlf *qlf_new_flat(const qlf_cfg *c, char *err, int errlen)
+{
+    static int b[HSW_MAX_CARRIERS];
+    ofdm_cfg oc;
+    int i;
+    if (ofdm_cfg_build(&oc, c->n_fft, c->cp_ratio, c->f_lo, c->f_hi, c->pilot_spacing, c->fs, 16, c->chunk_bytes, 2, 2.0,
+                       20.0, 32) != 0) { seterr(err, errlen, "data geometry rejected"); return 0; }
+    if (oc.n_data_carriers > HSW_MAX_CARRIERS) { seterr(err, errlen, "too many data carriers"); return 0; }
+    for (i = 0; i < oc.n_data_carriers; i++) b[i] = 1;
+    return qlf_new_bat(c, b, c, b, err, errlen);
 }
 
 void qlf_free(qlf *q)
@@ -198,6 +269,58 @@ int qlf_unpack(const unsigned char *raw, int len, int *src, int *dst, int *seq, 
     return 1;
 }
 
+/* v2, ofdm.frame_ms: [src<<4|dst][0x80|gen][seq][ack][len varint][crc16(head+data) u16 BE][data].  The varint is
+   one byte under 128, else two: 0x80|len>>8, len&0xFF.  The 0x80 bit says v2; gen is the TX table generation */
+int qlf_hdr2_len(int n) { return n < 128 ? QLF_HDR2 - 1 : QLF_HDR2; }
+
+int qlf_pack2(int src, int dst, int gen, int seq, int ack, const unsigned char *data, int n, unsigned char *out)
+{
+    int h, i;
+    unsigned crc;
+    if (n < 0 || n > QLF_MAX_DATA2 || src < 0 || src > 15 || dst < 0 || dst > 15 || (n && !data) || !out) return -1;
+    out[0] = (unsigned char)((src << 4) | dst); out[1] = (unsigned char)(0x80 | (gen & 0xF));
+    out[2] = (unsigned char)(seq & 0xFF); out[3] = (unsigned char)(ack & 0xFF);
+    if (n < 128) { out[4] = (unsigned char)n; h = 5; }
+    else { out[4] = (unsigned char)(0x80 | (n >> 8)); out[5] = (unsigned char)(n & 0xFF); h = 6; }
+    for (i = 0; i < n; i++) out[h + 2 + i] = data[i];
+    /* the CRC runs over the head then the data, as v1's, with the data already in place after it */
+    {
+        unsigned c = 0xFFFFu;
+        int b, k;
+        for (k = 0; k < h + n; k++) {
+            unsigned char v = k < h ? out[k] : out[h + 2 + (k - h)];
+            c ^= ((unsigned)v) << 8;
+            for (b = 0; b < 8; b++) c = ((c & 0x8000u) ? ((c << 1) ^ 0x1021u) : (c << 1)) & 0xFFFFu;
+        }
+        crc = c;
+    }
+    out[h] = (unsigned char)(crc >> 8); out[h + 1] = (unsigned char)(crc & 0xFF);
+    return h + 2 + n;
+}
+
+int qlf_unpack2(const unsigned char *raw, long len, int *src, int *dst, int *gen, int *seq, int *ack,
+                const unsigned char **data, int *n)
+{
+    int h, k, b;
+    long i;
+    unsigned c = 0xFFFFu;
+    if (!raw || len < QLF_HDR2 - 1 || !(raw[1] & 0x80)) return 0;
+    if (raw[4] & 0x80) { k = ((raw[4] & 0x7F) << 8) | raw[5]; h = 6; } else { k = raw[4]; h = 5; }
+    if (k > QLF_MAX_DATA2 || len < h + 2 + k) return 0;
+    for (i = 0; i < h + k; i++) {
+        unsigned char v = i < h ? raw[i] : raw[h + 2 + (i - h)];
+        c ^= ((unsigned)v) << 8;
+        for (b = 0; b < 8; b++) c = ((c & 0x8000u) ? ((c << 1) ^ 0x1021u) : (c << 1)) & 0xFFFFu;
+    }
+    if (c != (((unsigned)raw[h] << 8) | raw[h + 1])) return 0;
+    *src = raw[0] >> 4; *dst = raw[0] & 0xF; *gen = raw[1] & 0xF; *seq = raw[2]; *ack = raw[3];
+    *data = raw + h + 2; *n = k;
+    return 1;
+}
+
+void qlf_set_big(qlf *q, unsigned char *buf, long cap) { if (q) { q->big = buf; q->big_cap = buf ? cap : 0; } }
+const unsigned char *qlf_rx_body(const qlf *q, const qlf_rx *r) { return q && q->big_used ? q->big : r->body; }
+
 long qlf_tx_len(const qlf *q, int body_len)
 {
     return q ? ofdm_mod_signal_samples(q->tx, body_len) : -1;
@@ -226,6 +349,23 @@ long qlf_rx_frame_len(const qlf *q, int gap)          /* one chunk of the peer's
 }
 
 long qlf_rx_frame_samples(const qlf *q) { return q && q->has_rx ? ofdm_mod_frame_samples(q->rxmod) : 0; }
+
+/* ofdm_sync_find reports a start s with all its inputs once it holds s + 2 * SYM + cp_len: the metric's region runs one
+   symbol past the rising edge and the refine reads one symbol past s + cp_len.  The edge may come cp_len early.  Three
+   symbols cover both. */
+long qlf_find_len(const qlf *q) { return q && q->has_rx ? 3L * q->oc.symbol_samples : 0; }
+
+int qlf_find(qlf *q, const double *x, long n, long *starts, int max)
+{
+    int ns, i;
+    if (!q || !q->has_rx || !x || n < 0 || !starts || max <= 0) return -1;
+    if (n > 0x7FFFFFFFL) n = 0x7FFFFFFFL;
+    ns = ofdm_sync_find(q->sync, x, (int)n, q->r_body, OFDM_SC_THRESHOLD, OFDM_SC_NCC_MIN, q->starts, QLF_MAX_STATS);
+    if (ns < 0) return -1;
+    if (ns > max) ns = max;
+    for (i = 0; i < ns; i++) starts[i] = q->starts[i];
+    return ns;
+}
 
 const int *qlf_rx_bat(const qlf *q) { return q ? q->rx_bat : 0; }
 const int *qlf_tx_bat(const qlf *q) { return q ? q->tx_bat : 0; }
@@ -260,6 +400,7 @@ int qlf_decode_q(qlf *q, const double *x, long n, qlf_rx *r, qlf_q *qq)
     if (qq) { qq->n = q->n_data; qq->n_ok = qq->n_ok_kept = qq->have_fail = 0; qq->min_headroom = 100.0; }
     if (n > 0x7FFFFFFFL) n = 0x7FFFFFFFL;
     cb = q->oc.chunk_bytes;
+    q->big_used = cb > 256 && q->big;
     r->n_stats = r->n_chunks = r->contiguous = r->body_len = 0;
     r->evm_pct = 0.0; r->first_start = r->last_start = -1;
     memset(seen, 0, sizeof seen);
@@ -304,10 +445,14 @@ int qlf_decode_q(qlf *q, const double *x, long n, qlf_rx *r, qlf_q *qq)
         evm_sum += di.evm * 100.0;
         if (r->first_start < 0) r->first_start = q->starts[s];
         r->last_start = q->starts[s];
-        if (seq < QLF_MAX_STATS) {
+        if (seq < QLF_MAX_STATS && cb <= 256) {      /* body holds 256 B chunks; a frame_ms stream reads qlf_decode_list */
             if (seen[seq]) continue;                           /* a duplicate: the first copy stays */
             seen[seq] = 1;
             memcpy(r->body + (size_t)seq * (size_t)cb, q->msg + q->oc.seq_bytes, (size_t)cb);
+        } else if (seq < QLF_MAX_STATS && q->big_used && (long)(seq + 1) * cb <= q->big_cap) {   /* frame_ms chunks */
+            if (seen[seq]) continue;
+            seen[seq] = 1;
+            memcpy(q->big + (size_t)seq * (size_t)cb, q->msg + q->oc.seq_bytes, (size_t)cb);
         }   /* else a number past what one capture can hold: _frame_from's 0..k-1 test fails on it either way */
         r->n_chunks++;
         if (seq > maxseq) maxseq = seq;
@@ -358,8 +503,9 @@ static int frame_at(qlf *q, const double *x, long n, int d, qlf_frm *f, qlf_q *q
     if (!ok) return 0;
     f->seq = 0;
     for (i = 0; i < q->oc.seq_bytes; i++) f->seq = (f->seq << 8) | q->msg[i];
-    f->start = d; f->evm_pct = di.evm * 100.0;
-    memcpy(f->chunk, q->msg + q->oc.seq_bytes, (size_t)cb);
+    f->start = d; f->evm_pct = di.evm * 100.0; f->cb = cb;
+    memcpy(f->chunk, q->msg + q->oc.seq_bytes, (size_t)(cb < 256 ? cb : 256));
+    if (cb > 256 && f->big) memcpy(f->big, q->msg + q->oc.seq_bytes, (size_t)cb);
     return 1;
 }
 

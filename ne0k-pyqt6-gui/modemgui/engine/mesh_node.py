@@ -495,6 +495,15 @@ class MeshNode:
             return any(not lk.up and lk.state not in ("failed", "closed") and not lk.passive_listen()
                        for lk in self.links.values())
 
+    def _gate_held(self) -> bool:
+        """The ISM TX rules hold a burst as long as our last one: the CSMA treats it as a busy channel.  A burst the
+        rules refuse outright is not held here; the pipe drops it with the reason."""
+        hold = getattr(self.session, "tx_hold_s", None)
+        if hold is None:
+            return False
+        w = hold(getattr(self, "_last_air", 1.0))
+        return w is not None and w > 0
+
     def _mac(self) -> None:
         """The single radio: release one outbox packet at a time under CSMA/CA, and queue the beacon
         when the drift-driven cadence says it is due."""
@@ -516,7 +525,7 @@ class MeshNode:
                 ofdm_beacon = (self.mesh.beacon and self.phy.has_beacon and self.mesh.phy_mode == "ofdm_only" and self.announce is None
                                and not busy and now >= self.rechirp.next_at and now >= self._hold_until
                                and not self.blockout.muted(now) and self.rechirp.due(now))
-                got = None if ofdm_beacon else self.csma.poll(now, busy)
+                got = None if ofdm_beacon else self.csma.poll(now, busy, self._gate_held())
             if ofdm_beacon:
                 self._send_ofdm_beacon()
                 continue
@@ -536,6 +545,7 @@ class MeshNode:
                 n_id = len(ident.sent) if ident is not None else 0
                 with self._csslock:
                     job.air = job.fn(*job.args)
+                self._last_air = job.air or getattr(self, "_last_air", 1.0)
                 job.carried_id = ident is not None and len(ident.sent) > n_id
                 pipe = self.session.pipe
                 if pipe:

@@ -113,7 +113,8 @@ q = Node(None, os.path.join(D, "qt"), q_port, cwd=QT_DIR, connect_s=60.0,
          env_extra={"QT_QPA_PLATFORM": "offscreen", "PYTHONPATH": QT_DIR, "MODEMGUI_GR_PYTHON": GR_PY},
          argv=[QT_PY, "-m", "modemgui", "gui", "--control-port", str(q_port), "--control-bind", "127.0.0.1"])
 nodes = {"c89": c, "qt": q}
-common = [("general.modem", "ofdm_only"), ("general.topology", "p2p"), ("general.role", "auto"),
+common = [("general.phy", "complex" if PHY_IQ else "simple"),     # the Modem setting picks the PHY, never the device
+          ("general.modem", "ofdm_only"), ("general.topology", "p2p"), ("general.role", "auto"),
           ("ofdm.freq_lo", "200"), ("ofdm.freq_hi", "2700")] + [tuple(kv) for kv in EXTRA]
 for nm, n, me, peer, port in (("c89", c, c_id, q_id, base), ("qt", q, q_id, c_id, base + 1)):
     cmds = ([f"SET {k} {v}" for k, v in common + [tuple(kv) for kv in ONLY[nm]]]

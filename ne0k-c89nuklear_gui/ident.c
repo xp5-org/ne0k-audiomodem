@@ -6,6 +6,9 @@
 #include <stdlib.h>
 #include "ident.h"
 
+static double keyup_hz = 1000.0;              /* general.keyup_tone_hz, idn_set_keyup_hz */
+void idn_set_keyup_hz(double hz) { if (hz > 0.0) keyup_hz = hz; }
+
 static const char *const MORSE[] = {
     "A", ".-", "B", "-...", "C", "-.-.", "D", "-..", "E", ".", "F", "..-.", "G", "--.", "H", "....", "I", "..", "J", ".---",
     "K", "-.-", "L", ".-..", "M", "--", "N", "-.", "O", "---", "P", ".--.", "Q", "--.-", "R", ".-.", "S", "...", "T", "-",
@@ -216,7 +219,7 @@ static int decode_cw(const float *p, long len, int fs, double tone_hz, char *tex
     if (len < fs / 4) return 0;
     spectrum(p, len, fs, &peak, &near_);
     if (near_ < 0.7 || (tone_hz > 0 && fabs(peak - tone_hz) > 100.0)) return 0;
-    if (fabs(peak - 1000.0) <= 50.0 && !(tone_hz > 0 && fabs(tone_hz - 1000.0) <= 50.0)) return 0;
+    if (fabs(peak - keyup_hz) <= 50.0 && !(tone_hz > 0 && fabs(tone_hz - keyup_hz) <= 50.0)) return 0;
     if (w < 1) w = 1;
     env = (float *)malloc(sizeof(float) * (size_t)len);
     if (!env) return 0;
@@ -300,11 +303,11 @@ int idn_heard(const float *pcm, long n, int fs, double tone_hz, char *text, int 
     return decode_cw(pcm, n, fs, tone_hz, text, cap) ? 2 : 0;
 }
 
-/* one 50 ms block is the key-up tone: Hann-windowed Goertzel at 1000 Hz against the block's windowed energy; a pure
+/* one 50 ms block is the key-up tone: Hann-windowed Goertzel at keyup_hz against the block's windowed energy; a pure
    tone on the bin gives 1 */
 static int keyup_block(const float *x, int hop, int fs)
 {
-    double w, c = 2.0 * cos(2.0 * 3.14159265358979323846 * 1000.0 / fs), s0, s1 = 0.0, s2 = 0.0, e = 0.0, p;
+    double w, c = 2.0 * cos(2.0 * 3.14159265358979323846 * keyup_hz / fs), s0, s1 = 0.0, s2 = 0.0, e = 0.0, p;
     int i;
     for (i = 0; i < hop; i++) {
         double v;

@@ -25,12 +25,6 @@
 #define D_MORE         2
 #define PAGE_HDR       3
 #define LAST           0x80
-#define MISS_LIMIT     3         /* polls a client may miss in a row before the hub drops it                  */
-#define BCAST_RETRIES  2         /* broadcast frame resends before the unicast fallback                       */
-#define MIN_BCAST_BITS 8         /* a broadcast table with fewer bits is useless: unicast instead              */
-#define GUARD_S        1.0
-#define DECODE_S       2.5       /* a station's decode after a burst ends, before it can answer                */
-#define KEY_CS_S       20.0      /* _key: carrier sense, at most                                              */
 #define KEY_TAIL_S     0.3
 #define BCAST_ROOM     249
 #define ACK_WAIT_S     15.0      /* MESH_ACK_WAIT_S                                                           */
@@ -42,7 +36,6 @@
 #define POST_S         0.3
 #define BUSY_S         0.4       /* channel_busy(settle_s=0.4)                                                */
 #define AMB_N          400
-#define KEYUP_TONE_HZ  1000.0
 #define PI             3.14159265358979323846
 #define NJOB           16
 #define NREASM         8
@@ -83,6 +76,11 @@ enum { UR_PAGE, UR_BC_FALLBACK, UR_BC_MISSING };
 struct hub {
     hub_cfg c;
     hub_io  io;
+    int   (*id_frame)(void *u, char *call, int take);   /* *_set_ident_frame: every link it opens takes them  */
+    void  (*id_heard)(void *u, const char *call);
+    void   *id_u;
+    int   (*gate)(void *u, double dur, double *wait, char *why, int cap);   /* hub_set_gate: every link takes it */
+    void   *gate_u;
     int     fs, me, is_hub;
     hsm    *ms;
     double  probe_ratio, msg_air_s, slot_s;
@@ -97,6 +95,7 @@ struct hub {
     double  amb[AMB_N];
     int     amb_n, amb_i;
     long    last_loud, burst_a, burst_b, due_a, due_b;
+    hsm_gf  gf;                          /* ofdm.power_save off: the preamble starts found, the light tier          */
     double  thr_db, margin_db;
     double  now, t_start;
     unsigned long rs;
@@ -130,7 +129,8 @@ struct hub {
     int     bc_clients, bc_want, bc_missing, bc_piece, bc_npieces, bc_attempt;
     /* client */
     int     registered, join_tries, contact;
-    double  train_until, beacon_seen, last_poll, last_watch;
+    double  train_until, beacon_seen, last_poll, last_watch, hub_frames_seen;
+    long    hub_frames;
     job     jq[NJOB];
     int     job_on;                      /* index of the job running, -1 none                                       */
     int     jstep, j_flags, j_sent, j_page, j_piece, j_npieces;
@@ -138,6 +138,7 @@ struct hub {
     int     seen[NSEEN], n_seen, seen_i;
     /* counts */
     long    tx_msgs, rx_msgs, page_ok, page_fail, page_rx, relay_in, relay_ok, relay_fail, bcast_tx, overheard;
+    long    origin_refused_rx, origin_refused_tx;
     char    phase[16];
 };
 
@@ -155,6 +156,8 @@ void hub_defaults(hub_cfg *c)
     hsl_defaults(&c->link);
     c->node_id = 1; c->hub_id = 1; c->n_nodes = 3; c->relay = 0;
     c->turn_s = 60.0; c->cycle_s = 15.0; c->page_timeout_s = 300.0; c->bat_turn_s = 90.0;
+    c->guard_s = 1.0; c->decode_s = 2.5; c->key_cs_s = 20.0; c->lost_s = 180.0;
+    c->miss_limit = 3; c->bcast_retries = 2; c->min_bcast_bits = 8;
 }
 
 /* ---- links ---- */
@@ -226,6 +229,8 @@ static int open_link(hub *h, slot *q, int initiator)
     q->io.stream = 0; q->io.tx_pending = 0; q->io.bcast = 0; q->io.u = q;
     q->lk = hsl_new(&lc, &q->io, err, (int)sizeof err);
     if (!q->lk) { sprintf(s, "hub: link to %d: %.200s", q->id, err); lg(h, s); return -1; }
+    if (h->id_frame) hsl_set_ident_frame(q->lk, h->id_frame, h->id_heard, h->id_u);
+    if (h->gate) hsl_set_gate(q->lk, h->gate, h->gate_u);
     hsl_start(q->lk, h->now);
     return 0;
 }
@@ -294,6 +299,7 @@ hub *hub_new(const hub_cfg *c, const hub_io *io, char *err, int errlen)
     hsm_defaults(&mc);
     mc.fs = h->fs; mc.pilot_spacing = c->link.probe.pilot_spacing; mc.cp_ratio = c->link.probe.cp_ratio;
     mc.f_lo = c->link.probe.f_lo; mc.f_hi = c->link.probe.f_hi;
+    mc.robust_only = c->link.rl_cap;
     h->lin_cap = (long)(MAX_MSG_S * h->fs) + 16;
     h->ms = hsm_new(&mc, h->lin_cap, e, (int)sizeof e);
     if (!h->ms) goto fail;
@@ -314,7 +320,7 @@ hub *hub_new(const hub_cfg *c, const hub_io *io, char *err, int errlen)
         long m = ml > 0 ? hsm_tx_len(h->ms, ml, hsm_groups_for(h->ms, MSG_HUB, 0, 0)) : -1;
         if (m <= 0) { strcpy(e, "hub message geometry"); goto fail; }
         h->msg_air_s = (double)m / h->fs;
-        h->slot_s = h->msg_air_s + GUARD_S + DECODE_S;
+        h->slot_s = h->msg_air_s + h->c.guard_s + h->c.decode_s;
     }
     h->keep = (long)(KEEP_S * h->fs);
     h->ring = (float *)calloc((size_t)h->keep, sizeof(float));
@@ -323,6 +329,7 @@ hub *hub_new(const hub_cfg *c, const hub_io *io, char *err, int errlen)
     h->win = h->fs / 20;
     h->thr_db = c->link.carrier_db; h->margin_db = c->link.carrier_margin_db;
     h->last_loud = -1; h->burst_a = h->burst_b = -1; h->due_a = h->due_b = -1;
+    hsm_gf_reset(&h->gf);
     h->rs = c->seed ? c->seed : 0x4B0BUL ^ (unsigned long)c->node_id;
     h->pid = (int)(urand(h) * 256.0) & 0xFF;
     h->bseq = (int)(urand(h) * 256.0) & 0xFF;
@@ -345,6 +352,20 @@ void hub_free(hub *h)
     hsl_free(h->bk); hsm_free(h->ms);
     free(h->ring); free(h->lin); free(h->mbuf);
     free(h);
+}
+
+void hub_set_ident_frame(hub *h, int (*due)(void *u, char *call, int take), void (*heard)(void *u, const char *call), void *u)
+{
+    if (h) { h->id_frame = due; h->id_heard = heard; h->id_u = u; }
+}
+
+void hub_set_gate(hub *h, int (*clear)(void *u, double dur, double *wait, char *why, int cap), void *u)
+{
+    int k;
+    if (!h) return;
+    h->gate = clear; h->gate_u = u;
+    for (k = 0; k < HUB_MAX_NODES; k++) if (h->sl[k].lk) hsl_set_gate(h->sl[k].lk, clear, u);
+    if (h->bk) hsl_set_gate(h->bk, clear, u);
 }
 
 hsl *hub_link(hub *h, int peer)
@@ -419,7 +440,11 @@ void hub_feed(hub *h, const float *x, long n, int muted)
 }
 
 /* _air_busy: rx.channel_busy() (a loud block within 0.4 s) or a burst still open / not decoded yet (_pending) */
-static int rx_pending(const hub *h) { return h->burst_a >= 0 || h->due_a >= 0; }
+static int rx_pending(const hub *h)
+{
+    if (!h->c.link.power_save) return hsm_gf_busy(&h->gf, h->n);   /* a found preamble not decoded yet, or its message on air */
+    return h->burst_a >= 0 || h->due_a >= 0;
+}
 static int air_busy(const hub *h)
 {
     if (h->last_loud >= 0 && h->n - h->last_loud < (long)(BUSY_S * h->fs)) return 1;
@@ -429,30 +454,32 @@ static int air_busy(const hub *h)
 static void hub_msg(hub *h, int kind, int frm, const unsigned char *a, int an);
 static void client_msg(hub *h, int kind, int frm, const unsigned char *a, int an);
 
-static void decode_burst(hub *h)
+/* one message decode over ring samples [a, b): 1 and *end, the sample its air ends at, when a message decoded */
+static int decode_span(hub *h, long a, long b, long *end)
 {
-    long a = h->due_a - (long)(MSG_PRE_S * h->fs), b = h->due_b + (long)(POST_S * h->fs), i;
     unsigned char out[HSM_MAX_MSG + 8];
     hsm_rx_info inf;
     int len, mt, bl;
     unsigned pf;
     const unsigned char *body;
-    h->due_a = h->due_b = -1;
+    long i;
     if (b > h->n) b = h->n;
     if (a < h->n - h->keep) a = h->n - h->keep;
     if (a < 0) a = 0;
     if (b - a > h->lin_cap) a = b - h->lin_cap;
-    if (b - a < h->win) return;
+    if (b - a < h->win) return 0;
     for (i = a; i < b; i++) h->lin[i - a] = h->ring[i % h->keep];
     len = hsm_rx(h->ms, h->lin, b - a, 1, out, (int)sizeof out, &inf);
-    if (len <= 0 || hsm_unpack(out, len, &mt, &pf, &body, &bl) != 0 || mt != MSG_HUB) return;
-    if (bl < 3 || body[0] > K_DLVR) { lg(h, "hub: malformed HUB message -- ignored"); return; }
+    if (len <= 0) return 0;
+    if (end) *end = a + inf.start - hsm_lead_len(h->ms) + hsm_tx_len(h->ms, inf.len, inf.groups);
+    if (hsm_unpack(out, len, &mt, &pf, &body, &bl) != 0 || mt != MSG_HUB) return 1;
+    if (bl < 3 || body[0] > K_DLVR) { lg(h, "hub: malformed HUB message -- ignored"); return 1; }
     {
         int kind = body[0], frm = body[1], to = body[2];
         char s[200], d[64];
         if (frm == h->me || (to != h->me && to != 15)) {
             if ((kind == K_POLL || kind == K_TRAIN) && !h->is_hub) h->overheard++;
-            return;
+            return 1;
         }
         h->rx_msgs++;
         d[0] = 0;
@@ -466,6 +493,37 @@ static void decode_burst(hub *h)
         if (h->is_hub) hub_msg(h, kind, frm, body + 3, bl - 3);
         else client_msg(h, kind, frm, body + 3, bl - 3);
     }
+    return 1;
+}
+
+/* ofdm.power_save on: the burst the level squelch closed */
+static void decode_burst(hub *h)
+{
+    long a = h->due_a - (long)(MSG_PRE_S * h->fs), b = h->due_b + (long)(POST_S * h->fs);
+    h->due_a = h->due_b = -1;
+    decode_span(h, a, b, 0);
+}
+
+static long hub_msg_air(hub *h, int an)
+{
+    unsigned char body[8 + HSM_MAX_MSG], msg[16 + HSM_MAX_MSG];
+    int ml;
+    memset(body, 0, sizeof body);
+    ml = hsm_pack(MSG_HUB, 0, body, 3 + an, msg, (int)sizeof msg);
+    return ml > 0 ? hsm_tx_len(h->ms, ml, hsm_groups_for(h->ms, MSG_HUB, 0, 0)) : 0;
+}
+
+/* ofdm.power_save off: every preamble the light tier finds, at any level, decoded once the longest fixed-size
+   message's air has passed, DLVR, then once the longest the decode window holds, a broadcast table */
+static void gf_listen(hub *h)
+{
+    long a, b, e, sh = hub_msg_air(h, 4), mx = hub_msg_air(h, HSM_MAX_MSG - 3), cap = h->lin_cap - h->fs;
+    int k, last;
+    if (mx <= 0 || mx > cap) mx = cap;
+    if (mx < sh) mx = sh;
+    hsm_gf_scan(h->ms, &h->gf, h->ring, h->keep, h->n, h->lin, h->lin_cap);
+    while (hsm_gf_due(h->ms, &h->gf, h->n, sh, mx, &a, &b, &k, &last))
+        if (decode_span(h, a, b, &e)) hsm_gf_retire(&h->gf, k, e);
 }
 
 /* ---- transmit: one HUB message at a time (_key) ---- */
@@ -496,7 +554,7 @@ static int msg_start(hub *h, int kind, int to, const unsigned char *args, int an
     h->mbuf = (float *)malloc(sizeof(float) * (size_t)(nl + n));
     if (!h->mbuf) { free(d); return -1; }
     for (i = 0; i < n; i++) if (fabs(d[i]) > pk) pk = fabs(d[i]);
-    for (i = 0; i < nl; i++) h->mbuf[i] = (float)(pk * sin(2.0 * PI * KEYUP_TONE_HZ * i / h->fs));
+    for (i = 0; i < nl; i++) h->mbuf[i] = (float)(pk * sin(2.0 * PI * h->c.link.keyup_hz * i / h->fs));
     for (i = 0; i < n; i++) h->mbuf[nl + i] = (float)d[i];
     free(d);
     h->mlen = nl + n;
@@ -506,7 +564,7 @@ static int msg_start(hub *h, int kind, int to, const unsigned char *args, int an
     lg(h, s);
     sprintf(h->m_what, "%s", KN[kind]);
     h->tx_msgs++;
-    h->mt = 1; h->m_until = h->now + KEY_CS_S;
+    h->mt = 1; h->m_until = h->now + h->c.key_cs_s;
     return 0;
 }
 
@@ -627,7 +685,12 @@ static int piece(const page *p, int dst, int room, int k, unsigned char *out)
 static void hub_page_in(hub *h, int src, int origin, int dst, int pid, const unsigned char *d, int n)
 {
     char s[200];
-    if (origin != src) { sprintf(s, "hub: page from link %d claims origin %d -- taken as %d", src, origin, src); lg(h, s); origin = src; }
+    if (origin != src && (slot_of(h, origin) || origin == h->me)) {   /* a node of this cell is never spoken for */
+        sprintf(s, "hub: page from link %d claims origin %d -- taken as %d", src, origin, src); lg(h, s); origin = src;
+        h->origin_refused_rx++;
+    } else if (origin != src) {                                        /* a bridge, ports.c, carrying another cell's */
+        sprintf(s, "hub: page from link %d carried for node %d of another cell", src, origin); lg(h, s);
+    }
     if (dst == h->me) { deliver_up(h, origin, d, n, "to the hub"); return; }
     if (!h->c.relay) { sprintf(s, "hub: page from %d for %d dropped: topology hub (no relay)", origin, dst); lg(h, s); return; }
     if (page_add(h, origin, dst, pid, d, n, 0) < 0) { lg(h, "hub: relay store full -- page dropped"); return; }
@@ -681,7 +744,7 @@ static void on_bcast(void *u, int src, int seq, const unsigned char *d, int n)  
     lg(h, s);
     if (!h->registered) { sprintf(s, "hub: broadcast seq=%d heard before registering -- not acked", seq); lg(h, s); return; }
     a[0] = K_BACK; a[1] = (unsigned char)seq;
-    job_add(h, h->now + GUARD_S + client_rank(h) * h->slot_s, J_MSG, a, 2, 0.0);
+    job_add(h, h->now + h->c.guard_s + client_rank(h) * h->slot_s, J_MSG, a, 2, 0.0);
     for (i = 0; i < h->n_seen; i++) if (h->seen[i] == seq) dup = 1;
     if (dup) { sprintf(s, "hub: broadcast seq=%d duplicate (our BACK was lost) -- acked again", seq); lg(h, s); return; }
     h->seen[h->seen_i] = seq; h->seen_i = (h->seen_i + 1) % NSEEN; if (h->n_seen < NSEEN) h->n_seen++;
@@ -714,6 +777,8 @@ static void client_btab(hub *h, const unsigned char *a, int an)
     h->bio.stream = 0; h->bio.tx_pending = 0; h->bio.bcast = on_bcast; h->bio.u = h;
     h->bk = hsl_new(&lc, &h->bio, err, (int)sizeof err);
     if (!h->bk) { sprintf(s, "hub: bad broadcast table: %.200s", err); lg(h, s); return; }
+    if (h->id_frame) hsl_set_ident_frame(h->bk, h->id_frame, h->id_heard, h->id_u);
+    if (h->gate) hsl_set_gate(h->bk, h->gate, h->gate_u);
     hsl_get(h->bk, &st);
     if (st.n_data <= 0 || hsw_bytes_to_bat(wire, wl, st.n_data, bat) < 0) { hsl_free(h->bk); h->bk = 0; lg(h, "hub: bad broadcast table: size"); return; }
     for (i = 0; i < st.n_data; i++) { if (bat[i] > 0) car++; bits += bat[i]; }
@@ -746,7 +811,7 @@ static void client_msg(hub *h, int kind, int frm, const unsigned char *a, int an
             unsigned char j[1];
             h->join_tries++;
             j[0] = K_JOIN;
-            job_add(h, h->now + GUARD_S + rank * h->slot_s, J_MSG, j, 1, 0.0);
+            job_add(h, h->now + h->c.guard_s + rank * h->slot_s, J_MSG, j, 1, 0.0);
         }
     } else if (kind == K_TRAIN) {
         client_register(h, "train");
@@ -879,11 +944,19 @@ static void client_poll(hub *h)
     }
     if (h->job_on >= 0 && job_step(h, &h->jq[h->job_on])) { h->jq[h->job_on].used = 0; h->job_on = -1; }
     if (h->now - h->last_watch >= 2.0) {             /* _run_client: a silent hub */
-        double lost = 4.0 * h->c.cycle_s, heard = h->last_poll > h->beacon_seen ? h->last_poll : h->beacon_seen;
+        double lost = 4.0 * h->c.cycle_s, heard;
         char s[160];
+        long nf = 0;
         h->last_watch = h->now;
+        /* the hub is heard while any frame from it decodes, a page to another station included: a RobustLink page
+           to one station can outlast the timeout below */
+        for (i = 0; i < HUB_MAX_NODES; i++)
+            if (h->sl[i].used && h->sl[i].lk) { hsl_status st; hsl_get(h->sl[i].lk, &st); nf += st.peer_frames; }
+        if (nf != h->hub_frames) { h->hub_frames = nf; h->hub_frames_seen = h->now; }
+        heard = h->last_poll > h->beacon_seen ? h->last_poll : h->beacon_seen;
+        if (h->hub_frames_seen > heard) heard = h->hub_frames_seen;
         if (3.0 * h->c.turn_s > lost) lost = 3.0 * h->c.turn_s;
-        if (lost < 180.0) lost = 180.0;
+        if (lost < h->c.lost_s) lost = h->c.lost_s;
         if (h->registered && heard > 0.0 && h->now - heard > lost) {
             sprintf(s, "hub: nothing from the hub for %.0fs -- unregistered, waiting for its beacon", lost); lg(h, s);
             h->registered = 0; h->join_tries = 0;
@@ -924,16 +997,19 @@ static int send_btab(hub *h)
     for (k = 0; k < n; k++) { bits += bat[k]; if (bat[k] > 0) car++; }
     h->bcast_bits = bits; h->bcast_car = car;
     sprintf(s, "hub: broadcast table over %d clients: %d carriers %d bits%s", nb, car, bits,
-            bits >= MIN_BCAST_BITS ? "" : " -- too few, broadcasts go unicast");
+            bits < h->c.min_bcast_bits ? " -- too few, broadcasts go unicast" :
+            h->c.link.rl_cap ? " -- rate cap robustlink, broadcasts go unicast" : "");
     lg(h, s);
     hsl_free(h->bk); h->bk = 0;
-    if (bits >= MIN_BCAST_BITS) {                    /* the broadcast sender: frames to 0xF on this table, never listens */
+    if (bits >= h->c.min_bcast_bits && !h->c.link.rl_cap) {   /* rate cap robustlink: a table-plane broadcast would pass the cap */                    /* the broadcast sender: frames to 0xF on this table, never listens */
         lc = link_cfg(h, 15, 1);
         lc.bcast_rx = 3;
         h->bio.play = b_play; h->bio.tx_busy = b_busy; h->bio.log = b_log; h->bio.deliver = 0; h->bio.sent = b_sent;
         h->bio.stream = 0; h->bio.tx_pending = 0; h->bio.bcast = 0; h->bio.u = h;
         h->bk = hsl_new(&lc, &h->bio, err, (int)sizeof err);
         if (h->bk && hsl_preset(h->bk, h->btab, h->btab_len, h->btab, h->btab_len, h->now) != 0) { hsl_free(h->bk); h->bk = 0; }
+        if (h->bk && h->id_frame) hsl_set_ident_frame(h->bk, h->id_frame, h->id_heard, h->id_u);
+        if (h->bk && h->gate) hsl_set_gate(h->bk, h->gate, h->gate_u);
         if (!h->bk) { sprintf(s, "hub: broadcast sender: %.200s", err); lg(h, s); }
     }
     strcpy(h->phase, "data");
@@ -1032,7 +1108,7 @@ static void hub_poll_sched(hub *h)
             break;
         case HS_BEACON_TX:
             if (!msg_step(h)) return;
-            h->until = h->now + GUARD_S + (h->c.n_nodes - 1) * h->slot_s + DECODE_S;
+            h->until = h->now + h->c.guard_s + (h->c.n_nodes - 1) * h->slot_s + h->c.decode_s;
             h->hs = HS_BEACON_WAIT;
             break;
         case HS_BEACON_WAIT: {
@@ -1091,7 +1167,7 @@ static void hub_poll_sched(hub *h)
                 sprintf(s, "hub: training with %d failed (%.100s)", q->id, q->lk ? x.fail_reason : "no link"); lg(h, s);
                 q->trained = 0; q->fails++;
                 drop_link(q);
-                if (q->fails >= MISS_LIMIT) {
+                if (q->fails >= h->c.miss_limit) {
                     sprintf(s, "hub: training with %d failed %d times -- dropped, join reopens", q->id, q->fails); lg(h, s);
                     slot_del(h, q);
                 }
@@ -1180,7 +1256,7 @@ static void hub_poll_sched(hub *h)
         case HS_BC_START:
             h->bc_clients = trained_mask(h);
             if (!h->bc_clients) { strcpy(h->cur_why, "no trained clients"); h->cur_ok = 0; h->hs = HS_PAGE_DONE; break; }
-            if (!h->bk || h->bcast_bits < MIN_BCAST_BITS) { uni_begin(h, h->bc_clients, UR_BC_FALLBACK); break; }
+            if (!h->bk || h->bcast_bits < h->c.min_bcast_bits) { uni_begin(h, h->bc_clients, UR_BC_FALLBACK); break; }
             h->bc_missing = 0; h->bc_piece = 0; h->bc_npieces = n_pieces(h->pg[h->cur].len, BCAST_ROOM);
             h->hs = HS_BC_PIECE;
             break;
@@ -1196,7 +1272,7 @@ static void hub_poll_sched(hub *h)
             h->hs = HS_BC_ATTEMPT;
             break;
         case HS_BC_ATTEMPT:
-            if (h->bc_attempt == BCAST_RETRIES && h->btab_len > 0 && resend_btab(h)) { h->hs = HS_BC_BTAB; break; }
+            if (h->bc_attempt == h->c.bcast_retries && h->btab_len > 0 && resend_btab(h)) { h->hs = HS_BC_BTAB; break; }
             h->hs = HS_BC_KEY; h->bk_sent = -1;
             break;
         case HS_BC_BTAB:
@@ -1221,7 +1297,7 @@ static void hub_poll_sched(hub *h)
                 return;
             }
             if (!h->bk_sent) return;
-            h->until = h->now + DECODE_S + GUARD_S + (h->c.n_nodes - 1) * h->slot_s + 3.0;
+            h->until = h->now + h->c.decode_s + h->c.guard_s + (h->c.n_nodes - 1) * h->slot_s + 3.0;
             h->hs = HS_BC_WAIT;
             break;
         case HS_BC_WAIT: {
@@ -1230,7 +1306,7 @@ static void hub_poll_sched(hub *h)
             if (!((h->bc_want & ~got) == 0 && !rx_pending(h))
                 && !(h->now > h->until && !rx_pending(h) && !air_busy(h)) && !(h->now > h->until + 30.0)) return;
             h->bc_want &= ~h->backs;
-            if (h->bc_want && h->bc_attempt < BCAST_RETRIES) { h->bc_attempt++; h->hs = HS_BC_ATTEMPT; break; }
+            if (h->bc_want && h->bc_attempt < h->c.bcast_retries) { h->bc_attempt++; h->hs = HS_BC_ATTEMPT; break; }
             mask_str(h->bc_clients & ~h->bc_want, m1); mask_str(h->bc_want, m2);
             sprintf(s, "hub: broadcast id=%d seq=%d acked by %s%s%s", p->pid, h->back_seq, m1, h->bc_want ? ", missing " : "", h->bc_want ? m2 : "");
             lg(h, s);
@@ -1266,7 +1342,7 @@ static void hub_poll_sched(hub *h)
             if (!msg_step(h)) return;
             h->a0 = 0.0;
             if (q && q->lk) { hsl_get(q->lk, &x); h->a0 = x.last_activity; }
-            h->until = h->now + h->c.turn_s + DECODE_S + GUARD_S + 5.0;
+            h->until = h->now + h->c.turn_s + h->c.decode_s + h->c.guard_s + 5.0;
             h->hs = HS_POLL_WAIT;
             break;
         }
@@ -1279,9 +1355,9 @@ static void hub_poll_sched(hub *h)
                 if (q->lk) { hsl_get(q->lk, &x); active = x.last_activity > h->a0; }
                 if (!got && !active) {
                     q->missed++;
-                    sprintf(s, "hub: no answer from %d to its poll (%d/%d)", q->id, q->missed, MISS_LIMIT); lg(h, s);
-                    if (q->missed >= MISS_LIMIT) {
-                        sprintf(s, "hub: %d dropped after %d silent polls -- join reopens", q->id, MISS_LIMIT); lg(h, s);
+                    sprintf(s, "hub: no answer from %d to its poll (%d/%d)", q->id, q->missed, h->c.miss_limit); lg(h, s);
+                    if (q->missed >= h->c.miss_limit) {
+                        sprintf(s, "hub: %d dropped after %d silent polls -- join reopens", q->id, h->c.miss_limit); lg(h, s);
                         drop = 1;
                     }
                 } else {
@@ -1310,7 +1386,8 @@ void hub_poll(hub *h, double now)
     char s[200];
     if (!h->started) return;
     h->now = now;
-    if (h->due_a >= 0) decode_burst(h);
+    if (h->c.link.power_save) { if (h->due_a >= 0) decode_burst(h); }
+    else { h->due_a = h->due_b = -1; gf_listen(h); }
     for (i = 0; i < HUB_MAX_NODES; i++) if (h->sl[i].used && h->sl[i].lk) hsl_poll(h->sl[i].lk, now);
     if (h->bk) hsl_poll(h->bk, now);
     for (i = 0; i < HUB_MAX_PAGES; i++) {            /* send_page's wait: a host page not done within the timeout */
@@ -1327,20 +1404,35 @@ void hub_poll(hub *h, double now)
 
 int hub_send(hub *h, int dst, const unsigned char *d, int n, double now, char *why, int whylen)
 {
+    return hub_send_from(h, -1, dst, d, n, now, why, whylen);
+}
+
+int hub_send_from(hub *h, int origin, int dst, const unsigned char *d, int n, double now, char *why, int whylen)
+{
     char e[160], s[160];
+    int from = origin >= 0 && origin <= 14 && origin != h->me && !slot_of(h, origin) ? origin : h->me;
     int i;
     e[0] = 0;
     h->now = now;
-    for (i = 0; i < HUB_MAX_PAGES; i++) if (h->pg[i].used && h->pg[i].local) break;
-    if (n < 0 || n > HUB_MAX_PAGE) sprintf(e, "page of %d B (0..%d)", n, HUB_MAX_PAGE);
-    else if (i < HUB_MAX_PAGES) strcpy(e, "a page is still in progress");
+    if (origin >= 0 && from != origin) {
+        h->origin_refused_tx++;
+        sprintf(s, "hub: bridged page claims origin %d, a node of this cell or no station id -- sent as %d", origin, from); lg(h, s);
+    }
+    {
+        int nl = 0;
+        for (i = 0; i < HUB_MAX_PAGES; i++) if (h->pg[i].used && h->pg[i].local) nl++;
+        if (n < 0 || n > HUB_MAX_PAGE) sprintf(e, "page of %d B (0..%d)", n, HUB_MAX_PAGE);
+        else if (nl >= HUB_MAX_LOCAL) sprintf(e, "a page is still in progress: %d of ours waiting", nl);
+    }
+    if (e[0]) { /* refused above */ }
     else if (!h->is_hub && dst != h->c.hub_id && !h->c.relay) {
         sprintf(s, "hub: page to %d refused -- topology hub (no relay): a client sends to the hub only", dst); lg(h, s);
         sprintf(e, "topology hub (no relay): a client sends to the hub only");
     } else if (h->is_hub && dst == h->me) { lg(h, "hub: page to ourselves refused"); strcpy(e, "a page to ourselves"); }
     if (!e[0]) {
         int pid = next_pid(h);
-        if (page_add(h, h->me, dst, pid, d, n, 1) < 0) strcpy(e, "page store full");
+        if (page_add(h, from, dst, pid, d, n, 1) < 0) strcpy(e, "page store full");
+        else if (from != h->me) { sprintf(s, "hub: page queued id=%d to=%d %dB for node %d", pid, dst, n, from); lg(h, s); }
         else { sprintf(s, "hub: page queued id=%d to=%d %dB", pid, dst, n); lg(h, s); }
     }
     if (why && whylen > 0) { strncpy(why, e, (size_t)whylen - 1); why[whylen - 1] = 0; }
@@ -1364,4 +1456,5 @@ void hub_get(const hub *h, hub_status *s)
     s->tx_msgs = h->tx_msgs; s->rx_msgs = h->rx_msgs; s->page_ok = h->page_ok; s->page_fail = h->page_fail;
     s->page_rx = h->page_rx; s->relay_in = h->relay_in; s->relay_ok = h->relay_ok; s->relay_fail = h->relay_fail;
     s->bcast_tx = h->bcast_tx; s->overheard = h->overheard; s->msg_air_s = h->msg_air_s; s->slot_s = h->slot_s;
+    s->origin_refused_rx = h->origin_refused_rx; s->origin_refused_tx = h->origin_refused_tx;
 }

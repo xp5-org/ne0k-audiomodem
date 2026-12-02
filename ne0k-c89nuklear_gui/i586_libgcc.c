@@ -36,3 +36,13 @@ s64 __moddi3(s64 n, s64 d)
     __divmoddi4(n, d, &r);
     return r;
 }
+
+/* musl's __tz.lo, the time zone code behind localtime and strftime, divides 64-bit seconds */
+s64 __divdi3(s64 n, s64 d) { return __divmoddi4(n, d, 0); }
+u64 __udivdi3(u64 n, u64 d) { return __udivmoddi4(n, d, 0); }
+u64 __umoddi3(u64 n, u64 d)
+{
+    u64 r;
+    __udivmoddi4(n, d, &r);
+    return r;
+}

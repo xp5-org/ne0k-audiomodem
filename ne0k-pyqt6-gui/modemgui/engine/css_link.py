@@ -81,8 +81,12 @@ def set_backend(name: str) -> str:
     return "c (" + ", ".join(libs) + ")"
 
 
-def _enc_cfg(c: CssConfig, raw: bytes, base: Path) -> dict:
-    return dict(fs=c.fs, f_min=c.f_min, f_max=c.f_max, symbol_dur=c.symbol_dur,
+def _enc_cfg(c: CssConfig, raw: bytes, base: Path, short: bool = False) -> dict:
+    """``short``: c is the header-only geometry; with css.short_crc its CRC carries the short mask."""
+    import css_fec
+    k = int(getattr(c, "crc_bytes", 4))
+    return dict(crc_xor=css_fec.SHORT_CRC_XOR[k] if short and getattr(c, "short_crc", False) else 0,
+                fs=c.fs, f_min=c.f_min, f_max=c.f_max, symbol_dur=c.symbol_dur,
                 amplitude=c.amplitude, symbol_gap_frac=c.symbol_gap_frac,
                 edge_taper_cycles=float(getattr(c, "edge_taper_cycles", 0.0)),
                 chunk_size=c.chunk_size, diff_encode=c.diff_encode, rs_t=c.rs_t,
@@ -101,9 +105,10 @@ SHORT_CHUNK = 2                   # a header-only css_modem packet (ACK, BEACON)
 def short_cfg(c: CssConfig) -> CssConfig | None:
     """The frame geometry header-only packets go out in (``CssConfig.short_frames``): a 2-byte chunk,
     89 symbols instead of 137 at chunk_size 8 (73 vs 121 with the 2-byte CRC).  The receiver runs a
-    second decoder on it.  The main decoder reads a short frame too -- hdr|crc|00.. with a zero CRC
-    field, which CRC-16 passes -- so CssLongRx._unpad_short maps that back to the 2-byte header and
-    both scanners hand up the same packet."""
+    second decoder on it.  With ``short_crc`` the short frame's CRC carries its own mask, css_fec.SHORT_CRC_XOR,
+    and the main decoder never passes one.  Without it the main decoder reads a short frame too -- hdr|crc|00..
+    with a zero CRC field, which the plain CRC passes -- so CssLongRx._unpad_short maps that back to the 2-byte
+    header and both scanners hand up the same packet."""
     if not getattr(c, "short_frames", False) or c.chunk_size <= SHORT_CHUNK:
         return None
     return dataclasses.replace(c, chunk_size=SHORT_CHUNK)
@@ -113,10 +118,11 @@ def encode_packet(c: CssConfig, raw: bytes, tag: str = "tx", short: bool | None 
     """``short``: None = the short geometry for a header-only packet when enabled, True/False = force."""
     enc, _, _ = _imports()
     sc = short_cfg(c)
-    if sc is not None and (short if short is not None else len(raw) <= SHORT_CHUNK):
+    use_short = sc is not None and (short if short is not None else len(raw) <= SHORT_CHUNK)
+    if use_short:
         c = sc
     with quietio.capture() as out, cpustats.stage("encode"):
-        res = enc.encode(_enc_cfg(c, raw, _work / tag))
+        res = enc.encode(_enc_cfg(c, raw, _work / tag, short=use_short))
     if isinstance(res, dict) and res.get("status") == "error":
         raise ValueError(f"css encode failed: {res.get('error')}")
     last_codec["enc"] = "c" if "ENC_BACKEND=c" in out.getvalue() else "python"
@@ -151,7 +157,8 @@ def encode_text(c: CssConfig, text: str, seq: int = 0) -> np.ndarray:
 
 def _info(c: CssConfig, max_frames: int = 256, short: bool = False) -> str:
     """Frame-geometry info.json the decoder needs, from a throwaway encode (``short``: the header-only
-    frames' geometry, see short_cfg)."""
+    frames' geometry, see short_cfg).  The decoder takes crc_xor from it too, so each scanner checks its own
+    geometry's CRC."""
     _, cm, _ = _imports()
     tag = "dec_s" if short else "dec"
     encode_packet(c, cm.pack_packet(0, 0, 0, 0), tag, short=short)

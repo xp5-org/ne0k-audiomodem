@@ -16,10 +16,12 @@ from . import modemcfg as mc
 
 SECTION_TITLES = {"general": "Modem", "output": "Output Device", "css": "CSS Modem", "ofdm": "OFDM Modem",
                   "ham": "Ident", "serial": "Virtual serial port", "udp": "UDP port",
-                  "cssbcast": "CSS broadcast port", "diag": "Debug & Logging", "remote": "Remote Control"}
+                  "cssbcast": "CSS broadcast port", "diag": "Debug & Logging", "remote": "Remote Control",
+                  "voice": "Voice"}
 SECTION_CLASSES = {"general": mc.GeneralConfig, "output": mc.OutputConfig, "css": mc.CssConfig, "ofdm": mc.OfdmConfig,
                    "ham": mc.HamConfig, "serial": mc.SerialConfig, "udp": mc.UdpConfig,
-                   "cssbcast": mc.CssBcastConfig, "diag": mc.DiagConfig, "remote": mc.RemoteConfig}
+                   "cssbcast": mc.CssBcastConfig, "diag": mc.DiagConfig, "remote": mc.RemoteConfig,
+                   "voice": mc.VoiceConfig}
 
 OVERVIEW = """\
 <b>OFDM in one paragraph.</b> The OFDM modem splits the audio band (Band low to Band high) into many
@@ -33,6 +35,9 @@ the bit loading."""
 
 # -- general (Modem) ------------------------------------------------------------------------------------
 _GENERAL = {
+    "phy": ("Top bar Modem.  simple carries CSS and real OFDM on one audio channel; complex is I/Q baseband, OFDM only "
+            "and point to point.  A device that does not match is refused at power on, never switched quietly.",
+            "complex runs the complex OFDM modem (its own bit tables and probe); simple runs the audio OFDM link."),
     "modem": ("Chooses the whole PHY.  CSS is slow and survives bad paths; OFDM is far faster but needs a cleaner channel; "
               "the mixed mode uses CSS only to coordinate.", "Every OFDM setting is ignored while this is css.  The OFDM page "
               "only matters for the OFDM and mixed choices."),
@@ -47,7 +52,8 @@ _GENERAL = {
                   "type.  CSS ignores it."),
     "role": ("Decides who sends the first probe.", "Both ends cannot be initiator; auto uses the lower node id."),
     "sender": ("Which side transmits data in oneway/stream/arq.", "The BAT is still exchanged both ways."),
-    "keyup_tone": ("A radio needs it to key the PTT and open squelch; a line or a speaker and microphone do not, and "
+    "keyup_tone": ("Off by default.  Only an old radio that keys on VOX or warms up before its squelch opens needs it; "
+                   "a line or a speaker and microphone do not, and "
                    "over the air the 1 kHz tone can false-lock the far end's probe scan.",
                    "The tone precedes the OFDM probe and every OFDM burst."),
     "keyup_lead_s": ("Too short and a PTT radio or a waking Bluetooth link eats the start of the frame; too long "
@@ -165,6 +171,7 @@ _CSS = {
     "chunk_size": ("Bigger frames are more efficient but a lost one costs more.", "Compare OFDM payload bytes per frame."),
     "short_frames": ("2-byte packets (ACKs, beacons) go as 2-byte frames: 15.5 s instead of 23 s at 0.15 s symbols.  Every station must match.", _CSS_NOTE),
     "last_flag": ("The last frame of a packet carries a mark, so a packet cut short by a fade is dropped instead of delivered and ACKed while its sender is still on the air.  Every station must match.", _CSS_NOTE),
+    "short_crc": ("Without it a short frame read through the main geometry passes the main CRC, and the receiver has to guess which frame it was.  Every station must match.", _CSS_NOTE),
     "crc_bytes": ("CRC-16 saves 16 chirps per frame; CRC-32 detects more errors.  Every station must match.", "OFDM frames use Reed-Solomon parity instead."),
     "diff_encode": ("Survives a constant phase offset.", "OFDM gets the same from its pilot carriers."),
     "rs_t": ("More parity corrects more bytes and costs airtime.  0 = off.", "OFDM has its own RS parity, sized per frame."),
@@ -172,7 +179,7 @@ _CSS = {
     "conv_code": ("k7r12 halves the rate for soft-decision gain.", "OFDM's inner FEC option is the same code."),
     "carrier_db": ("Power save for I/Q capture: lower hears weak signals and false-triggers on noise.  On audio the "
                    "receiver decodes regardless; only level carrier sense uses it.",
-                   "OFDM uses its own carrier threshold on the Receive group."),
+                   "OFDM has its own power save and carrier threshold on the OFDM page."),
     "power_save": ("On, the receiver sleeps while the level is under the carrier threshold, which saves CPU and "
                    "battery on I/Q capture but misses bursts that start below it.  Leave it off on audio.", _CSS_NOTE),
     "carrier_margin_db": ("Raises the threshold to the room floor plus this, so steady room noise neither wakes the "
@@ -183,10 +190,15 @@ _CSS = {
     "hear_own": ("Turn on for a self-loop through a null sink.", _CSS_NOTE),
     "backend": ("c is faster and needs the libraries; python is the fallback.", _CSS_NOTE),
     "decoder": ("pll_c is continuous; mf is per burst and works at any symbol length.", _CSS_NOTE),
+    "range_temp_c": ("Set it to the air temperature where the two stations are: sound is 0.18 % faster per "
+                     "1 C, so a 10 C error reads 6 m as 6.1 m.", "Ranging only; no effect on OFDM."),
 }
 
 # -- ofdm -----------------------------------------------------------------------------------------------
 _OFDM = {
+    "waveform": ("Top bar DSP > OFDM submenu.  robustlink trades almost all the speed (20-200 b/s) for decoding far "
+                 "under the room noise; one-way, point to point.", "adaptive probes and loads bits per carrier; "
+                 "robustlink repeats each bit on many carriers and combines them (the RobustLink settings)."),
     "node_id": ("Station address.", "With role auto the lower id initiates the probe."),
     "peer_id": ("Frames are addressed here.", "The OFDM handshake is made with this peer."),
     "channel": ("radio adds a 2 s 1000 Hz lead tone for PTT, squelch and the far receive gate; line sends the frame as is.  Wrong choice costs 2 s per burst or loses the PTT.",
@@ -241,7 +253,12 @@ _OFDM = {
                          "and the reserve frame tells the peer how many.  0 = this end sends stop-and-wait frames; it "
                          "still answers the peer's windows, so the ends may differ.", "Removes the per-frame OFDM ACK gap."),
     "schedule_boost_db": ("Raises the tune carriers over the pilots.", "Pilots stay at unit power."),
-    "carrier_db": ("Lower hears weak bursts and may trigger on noise.", "Where an OFDM burst is first detected."),
+    "power_save": ("On, the link decodes only what passes the carrier threshold: less CPU on a LINE connection, "
+                   "and lost frames on radio or audio, where a frame can arrive under it.  Off searches every sample "
+                   "for the frame preamble.", "The light tier of the receiver: a preamble scan, then a full decode of "
+                   "each frame it finds."),
+    "carrier_db": ("Power save on: lower hears weak bursts and may trigger on noise.  Off: carrier sense only.",
+                   "Where an OFDM burst is first detected with power save on."),
     "hear_own": ("Decode our own audio, for a self-loop.", "The receiver sees our OFDM as a peer's."),
     "backend": ("c is faster; cdx moves the full-duplex data plane into C.", "The OFDM engine itself, not the signal."),
 }
@@ -261,6 +278,10 @@ _SIMPLE = {
     "cssbcast": ("Broadcast text and a time signal over CSS.", "This port is CSS only and has no OFDM involvement."),
     "remote": ("Lets another program or host drive the modem over a TCP text protocol; it does not alter the signal.",
                "Whatever it sends goes through the same OFDM engine as the window's own buttons."),
+    "voice": ("Speech coded to 725-1200 bps and sent as data; the microphone and headphones are separate from the "
+              "modem's own devices.",
+              "Each 320 ms superframe is one payload of 29, 37 or 48 bytes; the link must carry it faster than real "
+              "time."),
     "diag": ("Logging and capture; none of it alters the signal.", "Captured WAVs let you replay an OFDM decode offline."),
 }
 for _sec in _SIMPLE:
@@ -357,6 +378,17 @@ UI_GROUPS: list[tuple[str, dict[str, tuple[str, str]]]] = [
                          "to change modem settings.  Needs audio open."),
         "ui.test_btn": ("Test loopback", "Play a test tone on the output and look for it on the input: checks the devices "
                         "and the level before a real link."),
+        "ui.fpu_lbl": ("FPU warning", "Shown only when the start-up FPU check failed: this CPU, or the emulator "
+                       "the app runs in, computes wrong or short floating point results, and the modem may decode "
+                       "nothing or garbage.  The checks are the Pentium FDIV case, double precision, round to "
+                       "nearest, float to integer conversion, the math library, a 256-point FFT and an exact dot "
+                       "product.  Hover for each check's numbers; FPU on the control port runs them again."),
+        "ui.cal_btn": ("Calibrate link", "Judge the pair with the modem's own OFDM pieces: four real handshakes with the "
+                       "peer 20 s apart, each grading the peer's probe into a table and sending DATA frames each way.  "
+                       "PASS or FAIL by the worst round, the swing between rounds and the frames decoded, with each "
+                       "side's clock offset in ppm and each device's native rate.  Modem off; press it on both hosts "
+                       "within a minute, with the same OFDM settings.  Pressed again it stops.  CALIBRATE LINK on the "
+                       "control port takes rounds, gap and n_fft."),
         "ui.peak": ("RX level", "Peak level of what the input hears.  Aim for speech-like peaks well below 0 dBFS; a bar "
                     "at the top means clipping, an empty one means the mic hears nothing."),
         "ui.peak_lbl": ("RX peak dBFS", "The input's recent peak in dB below full scale (0 dBFS = clipping)."),

@@ -6,12 +6,16 @@
 
 static int level_code(int bits)
 {
-    switch (bits) { case 1: return 1; case 2: return 2; case 4: return 3; case 6: return 4; default: return 0; }
+    switch (bits) {
+    case 1: return 1; case 2: return 2; case 4: return 3; case 6: return 4; case 8: return 5; case 10: return 6;
+    case 3: return 7;                     /* 8-PSK: ofdm_modem.py has no code for it and reads 7 as 0 */
+    default: return 0;
+    }
 }
 static int code_level(int code)
 {
-    static const int inv[5] = { 0, 1, 2, 4, 6 };
-    return (code >= 0 && code < 5) ? inv[code] : 0;
+    static const int inv[8] = { 0, 1, 2, 4, 6, 8, 10, 3 };
+    return (code >= 0 && code < 8) ? inv[code] : 0;
 }
 
 /* 3-bit codes out of packed bytes: len*8/3 of them (padding codes included) */

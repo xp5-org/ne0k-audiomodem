@@ -58,7 +58,7 @@ class Session:
         self._cs: dict = {}                 # SenseSpec.key() -> the session's shared carrier-sense detector (cs_presence)
         self.tx_channels = "both"           # OutputConfig.tx_channels, taken into the spec at the next open()
         self.rate = rate                    # OutputConfig.sample_rate, taken into the spec at the next open()
-        self.keyup_tone = True              # GeneralConfig.keyup_tone: ofdm_link.keyup() leads each burst with a tone
+        self.keyup_tone = False             # GeneralConfig.keyup_tone: ofdm_link.keyup() leads each burst with a tone
         # TX rules, engine/txrules.py: the region ruleset an RF sink transmits under.  A sink's own region=
         # option wins; then this; then $MODEMGUI_TX_REGION.  An RF sink with none of them does not open.
         self.tx_region = ""
@@ -174,16 +174,31 @@ class Session:
                              f"have {', '.join(txrules.region_ids())}")
         fs_dbm = hint.get("rx_fs_dbm")
         can_sense = fs_dbm is not None and rx is not None
-        st = txrules.Station(float(hint["centre_hz"]), float(hint["bw_hz"]), hint.get("eirp_dbm"),
-                             bool(hint.get("hopping", False)), bool(hint.get("afa", False)), can_sense)
         try:
+            chans = txrules.parse_channels(hint.get("channels") or "")
+            st = txrules.Station(float(hint["centre_hz"]), float(hint["bw_hz"]), hint.get("eirp_dbm"),
+                                 bool(hint.get("hopping", False)), bool(hint.get("afa", False)), can_sense,
+                                 channels=chans, hop_dwell_s=float(hint.get("hop_dwell_s") or 0.0),
+                                 hop_seed=int(hint.get("hop_seed", 1)))
             plan = txrules.plan(region, st, hint.get("access") or self.tx_access or None)
         except txrules.RulesError as e:
             raise AudioError(f"{tx}: TX refused: {e}") from None
-        sense = txrules.ChannelSense(float(fs_dbm)) if can_sense else None
-        gate = txrules.TxGate(plan, sense=sense, margin=float(hint.get("margin") or self.tx_margin),
+        # a hop schedule is a function of the clock, so two hosts follow it together only on wall time
+        clock = time.time if plan.hopping else time.monotonic
+        sense = txrules.ChannelSense(float(fs_dbm), clock=clock) if can_sense else None
+        gate = txrules.TxGate(plan, clock=clock, sense=sense, margin=float(hint.get("margin") or self.tx_margin),
                               on_event=self._tx_rule_event,
                               tail_s=float(hint.get("burst_tail_s", 0.0)))
+        tune_rx = getattr(getattr(pipe, "_src", None), "tune", None)
+        if tune_rx is not None and (plan.hopping or plan.agile):
+            here = {"hz": None}
+
+            def follow(b, gate=gate, here=here, tune_rx=tune_rx):
+                hz = gate.rx_channel_hz()
+                if hz is not None and hz != here["hz"]:
+                    here["hz"] = hz
+                    tune_rx(hz)
+            pipe.rx_block_hooks.append(follow)
         if sense is not None:
             rate = float(self.spec.rate)
 
@@ -194,6 +209,13 @@ class Session:
             pipe.rx_block_hooks.append(feed)
         pipe.tx_gate = self.tx_gate = gate
         self._tx_rule_event("plan", plan.describe())
+
+    def tx_hold_s(self, dur_s: float) -> float | None:
+        """Seconds the TX rules hold a burst of ``dur_s`` before it may key: 0.0 with no gate or when clear, None
+        when the rules refuse it outright.  Schedulers ask this before they key up, and treat a hold as a busy
+        channel, so a hold never counts against their airtime timers."""
+        g = self.tx_gate
+        return 0.0 if g is None else g.hold_s(dur_s)
 
     def tx_rules_status(self) -> str:
         """One line for the status bar: the plan, window use, holds and refusals; "" with no gate."""

@@ -185,6 +185,24 @@ static int resolve(const char *dev, int out, char *uid, int cap, char *err, int 
     return -1;
 }
 
+int aio_ca_rate(const char *dev, int out)
+{
+    dev_t_ d[64];
+    char uid[160], err[120];
+    int n, i;
+    AudioObjectID id = 0;
+    AOPA pa;
+    Float64 r = 0.0;
+    UInt32 sz = sizeof r;
+    if (resolve(dev, out, uid, sizeof uid, err, sizeof err) != 0) return 0;
+    if (!uid[0]) id = default_dev(!out);
+    else { n = devices(d, 64); for (i = 0; i < n; i++) if (!strcmp(d[i].uid, uid)) id = d[i].id; }
+    if (!id) return 0;
+    pa.mSelector = FCC('n', 's', 'r', 't'); pa.mScope = FCC('g', 'l', 'o', 'b'); pa.mElement = 0;
+    if (AudioObjectGetPropertyData(id, &pa, 0, 0, &sz, &r) != 0) return 0;
+    return (int)(r + 0.5);
+}
+
 aio_ca *aio_ca_open(const char *dev, int out, int rate, int ch, aio_ca_in_fn in, aio_ca_out_fn outfn,
                     char *err, int errlen)
 {

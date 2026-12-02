@@ -10,6 +10,7 @@
 #include "ofdm_sym.h"
 #include "ofdm_acq.h"
 #include "ofdm_rl.h"
+#include "hs_dec.h"
 
 #define SEED_PRE 0x51C7u        /* _SEED_RL_PRE */
 #define SEED_PN  0x2E8Bu        /* _SEED_RL_PN  */
@@ -17,6 +18,7 @@
 #define RESYNC   24
 #define GATE     0.60           /* _RL_GATE      */
 #define CLUSTERS 3              /* _RL_CLUSTERS  */
+#define FINE_ROWS 3             /* _RL_FINE_ROWS */
 #define COH_TOPK 40             /* _COH_CARRIERS */
 #define MAX_STEP 3              /* HS_RL_MAX_STEP        */
 #define BOOT_STEP 2             /* HS_RL_BOOTSTRAP_STEP  */
@@ -29,10 +31,13 @@ static const double Q[N_PRE] = { 1, 1, 1, -1, -1, 1, -1, 1 };
 struct hsm {
     hsm_cfg c;
     ofdm_cfg oc;
-    int N, CP, SYM, T, n_occ, step, topk, step_cap;
+    int N, CP, SYM, T, n_occ, step, topk, step_cap, fstride, D;
+    hsm *rx;                     /* D > 1: the receiver at fs / D that hsm_rx_at, hsm_find run through dec */
+    hsd dec;
     double *kre, *kim, *ore, *oim, *tsym, *metric;
     unsigned char *bits, *pn;
     long bits_cap, max_cap, mcap;
+    long m_org, m_nc;            /* metric[0..m_nc) holds the scan of a capture whose sample 0 is m_org; m_nc 0: none */
     void *rl_mem, *acq_mem, *sym_mem;
     ofdm_rl *rl;
     ofdm_acq *acq;
@@ -67,7 +72,7 @@ int hsm_unpack(const unsigned char *msg, int len, int *mtype, unsigned *proof, c
     unsigned bc;
     if (len < 5) return -1;
     bc = ((unsigned)msg[3] << 8) | msg[4];
-    if (msg[0] < 1 || msg[0] > 13 || hsm_crc16(msg + 5, len - 5) != bc) return -1;      /* _MSG_NAMES */
+    if (msg[0] < 1 || msg[0] > HSM_MSG_MDATA || hsm_crc16(msg + 5, len - 5) != bc) return -1;   /* _MSG_NAMES + RLDATA, MDATA */
     if (mtype) *mtype = msg[0];
     if (proof) *proof = ((unsigned)msg[1] << 8) | msg[2];
     if (body) *body = msg + 5;
@@ -139,7 +144,7 @@ static int calc_step_cap(const hsm *m)
     return idx < 0 ? 0 : idx > N_STEPS - 1 ? N_STEPS - 1 : idx;
 }
 
-hsm *hsm_new(const hsm_cfg *c, long max_capture, char *err, int errlen)
+static hsm *new_at(const hsm_cfg *c, int nfft, long max_capture, char *err, int errlen)
 {
     hsm *m;
     size_t need;
@@ -149,14 +154,17 @@ hsm *hsm_new(const hsm_cfg *c, long max_capture, char *err, int errlen)
     m = (hsm *)calloc(1, sizeof *m);
     if (!m) { if (err && errlen > 0) { strncpy(err, "out of memory", (size_t)errlen - 1); err[errlen - 1] = 0; } return 0; }
     m->c = *c;
-    if (ofdm_cfg_build(&m->oc, HSM_MSG_NFFT, c->cp_ratio, c->f_lo, c->f_hi, c->pilot_spacing, c->fs,
+    if (ofdm_cfg_build(&m->oc, nfft, c->cp_ratio, c->f_lo, c->f_hi, c->pilot_spacing, c->fs,
                        16, 256, 2, 2.0, 20.0, 32) != 0) {
         sprintf(e, "message geometry does not build (cp %g, %g-%g Hz)", c->cp_ratio, c->f_lo, c->f_hi);
         goto fail;
     }
     m->N = m->oc.n_fft; m->CP = m->oc.cp_len; m->SYM = m->oc.symbol_samples; m->T = m->oc.taper_samples;
     m->n_occ = m->oc.n_occupied;
-    { int a = m->SYM, b = m->CP / 4 > 8 ? m->CP / 4 : 8; while (b) { int t = a % b; a = b; b = t; } m->step = a; }
+    /* _acq_grid_step(SYM, 5 * CP // 8): the largest divisor of SYM not above max(8, 5*CP/8) */
+    { int d = 5 * m->CP / 8 > 8 ? 5 * m->CP / 8 : 8; if (d > m->SYM) d = m->SYM; while (d > 1 && m->SYM % d) d--; m->step = d; }
+    m->fstride = 4 * c->fs / 48000 > 1 ? 4 * c->fs / 48000 : 1;   /* the fine search's 4 samples at 48 kHz, in time */
+    m->D = 1;
     m->topk = COH_TOPK < m->n_occ ? COH_TOPK : m->n_occ;
     m->step_cap = calc_step_cap(m);
     m->max_cap = max_capture;
@@ -199,9 +207,34 @@ fail:
     return 0;
 }
 
+hsm *hsm_new(const hsm_cfg *c, long max_capture, char *err, int errlen)
+{
+    return hsm_new_dec(c, max_capture, HSD_MAX_D, err, errlen);
+}
+
+hsm *hsm_new_dec(const hsm_cfg *c, long max_capture, int dmax, char *err, int errlen)
+{
+    hsm *m = new_at(c, HSM_MSG_NFFT, max_capture, err, errlen), *r;
+    hsm_cfg rc;
+    int D;
+    if (!m) return 0;
+    D = hsd_pick(c->fs, m->N, m->CP, m->oc.freq_hi_hz, dmax);
+    if (D <= 1) return m;
+    rc = *c; rc.fs = c->fs / D;
+    r = new_at(&rc, HSM_MSG_NFFT / D, max_capture / D + 2, 0, 0);
+    /* the receiver at fs / D must hear the same carriers on the same symbol times */
+    if (!r || r->oc.bin_lo != m->oc.bin_lo || r->n_occ != m->n_occ || r->CP * D != m->CP || r->step * D != m->step
+        || hsd_init(&m->dec, D, c->fs, m->oc.freq_hi_hz, max_capture) != 0) { hsm_free(r); return m; }
+    m->rx = r; m->D = D;
+    return m;
+}
+
+int hsm_rx_decim(const hsm *m) { return m ? m->D : 1; }
+
 void hsm_free(hsm *m)
 {
     if (!m) return;
+    hsm_free(m->rx); hsd_free(&m->dec);
     free(m->kre); free(m->kim); free(m->ore); free(m->oim); free(m->tsym); free(m->metric);
     free(m->bits); free(m->pn); free(m->rl_mem); free(m->acq_mem); free(m->sym_mem);
     free(m);
@@ -252,6 +285,7 @@ int hsm_fast_groups(const hsm *m, const unsigned char *b, int len)
 
 int hsm_groups_for(const hsm *m, int mtype, const unsigned char *bat_raw, int len)
 {
+    if (m->c.robust_only) return 1;
     if (mtype == 4 || mtype == 6 || mtype == 7 || mtype == 8 || mtype == 9 || mtype == HSM_MSG_IDENT) return 1;   /* HS_RL_ALWAYS_ROBUST */
     if (bat_raw && len > 0) return hsm_fast_groups(m, bat_raw, len);
     return hsm_bootstrap_groups(m);
@@ -304,21 +338,74 @@ long hsm_tx_build(hsm *m, const unsigned char *p, int len, int G, double *out, l
     return nt;
 }
 
+/* RobustLink._fine_locks: the FINE_ROWS strongest grid rows of h0..h1-1 more than one step apart, strongest and
+   then earliest first, each fine-searched over arange(max(0, row-step), row+step, 4), first maximum; a lock equal to
+   an earlier one is dropped.  The locks come back in row order, the order they are walked. */
+static int fine_locks(hsm *m, const double *cap, long n, long h0, long h1, long sst, long *lk, double *lc)
+{
+    long rows[FINE_ROWS], i, s;
+    int nr = 0, nl = 0, k, j;
+    while (nr < FINE_ROWS) {
+        long bi = -1;
+        for (i = h0; i < h1; i++) {
+            for (k = 0; k < nr; k++) { long d = (i - rows[k]) * sst; if (d < 0) d = -d; if (d <= m->step) break; }
+            if (k < nr) continue;
+            if (bi < 0 || m->metric[i] > m->metric[bi]) bi = i;
+        }
+        if (bi < 0) break;
+        rows[nr++] = bi;
+    }
+    for (k = 0; k < nr; k++) {
+        long c = rows[k] * sst, b0 = c - m->step < 0 ? 0 : c - m->step, fb = c;
+        double bm = -1.0, fc;
+        for (s = b0; s < c + m->step; s += m->fstride) {
+            fc = ofdm_rl_q_coherence(m->rl, cap, (int)n, (int)s, m->topk);
+            if (fc > bm) { bm = fc; fb = s; }
+        }
+        for (j = 0; j < nl; j++) if (lk[j] == fb) break;
+        if (j == nl) { lk[nl] = fb; lc[nl] = bm; nl++; }
+    }
+    return nl;
+}
+
 int hsm_rx(hsm *m, const double *cap, long n, int fast_ok, unsigned char *out, int out_cap, hsm_rx_info *inf)
 {
+    return hsm_rx_at(m, cap, n, -1, fast_ok, out, out_cap, inf);
+}
+
+int hsm_rx_at(hsm *m, const double *cap, long n, long org, int fast_ok, unsigned char *out, int out_cap, hsm_rx_info *inf)
+{
     ofdm_acq_info ai;
-    long span, nc, h0, h1, i, best, s, nxt;
-    int *hits = 0, nh = 0, pos = 0, tried = 0, gi, ng, rc, mt, bl;
+    long span, nc, h0, h1, i, best, nxt, c0 = 0, lk[FINE_ROWS];
+    double lc[FINE_ROWS];
+    int *hits = 0, nh = 0, pos = 0, tried = 0, gi, ng, rc, mt, bl, nl, li;
     unsigned pf;
     const unsigned char *body;
-    double bm, fc;
+    double bm;
     ofdm_rl_stats st;
     if (inf) memset(inf, 0, sizeof *inf);
     if (!m || !cap || !out) return 0;
-    if (n > m->max_cap) { cap += n - m->max_cap; n = m->max_cap; }
+    if (n > m->max_cap) { cap += n - m->max_cap; if (org >= 0) org += n - m->max_cap; n = m->max_cap; }
+    if (m->D > 1) {
+        const double *y;
+        long k0, ny = hsd_run(&m->dec, cap, n, org, &y, &k0);
+        rc = hsm_rx_at(m->rx, y, ny, org >= 0 ? k0 : -1L, fast_ok, out, out_cap, inf);
+        if (rc > 0 && inf) inf->start = (k0 + inf->start) * m->D - (org >= 0 ? org : 0);
+        return rc;
+    }
     span = (long)(N_PRE - 1) * m->SYM + m->CP + m->N;
-    if (n < span + m->SYM) return 0;
-    if (ofdm_acq_run(m->acq, cap, (int)n, m->metric, (int)m->mcap, &ai) != 0 || ai.n_cand <= 0) return 0;
+    if (n < span + m->SYM) { m->m_nc = 0; return 0; }
+    /* the candidates of an earlier scan on the same grid keep their values: only the new ones are computed */
+    if (org >= 0 && m->m_nc > 0 && org >= m->m_org && (org - m->m_org) % m->step == 0) {
+        long sh = (org - m->m_org) / m->step;
+        if (sh < m->m_nc) {
+            c0 = m->m_nc - sh;
+            if (sh > 0) memmove(m->metric, m->metric + sh, sizeof(double) * (size_t)c0);
+        }
+    }
+    m->m_nc = 0;
+    if (ofdm_acq_run_from(m->acq, cap, (int)n, m->metric, (int)m->mcap, &ai, (int)c0) != 0 || ai.n_cand <= 0) return 0;
+    if (org >= 0) { m->m_org = org; m->m_nc = ai.n_cand > c0 ? ai.n_cand : c0; }
     nc = ai.n_cand;
     hits = (int *)malloc(sizeof(int) * (size_t)nc);
     if (!hits) return 0;
@@ -329,38 +416,131 @@ int hsm_rx(hsm *m, const double *cap, long n, int fast_ok, unsigned char *out, i
         h0 = hits[pos];
         h1 = h0 + (w > 1 ? w : 1);
         if (h1 > nc) h1 = nc;
-        best = h0;
-        for (i = h0 + 1; i < h1; i++) if (m->metric[i] > m->metric[best]) best = i;
-        best *= ai.start_step;
-        /* fine search: arange(max(0, best-step), best+step, 4), first maximum */
-        bm = -1.0;
-        {
-            long b0 = best - m->step < 0 ? 0 : best - m->step, fb = b0;
-            for (s = b0; s < best + m->step; s += 4) {
-                fc = ofdm_rl_q_coherence(m->rl, cap, (int)n, (int)s, m->topk);
-                if (fc > bm) { bm = fc; fb = s; }
+        nl = fine_locks(m, cap, n, h0, h1, ai.start_step, lk, lc);
+        for (li = 0; li < nl; li++) {
+            best = lk[li]; bm = lc[li];
+            for (gi = 0; gi < ng; gi++) {
+                int G = STEPS[gi];
+                if (G > m->n_occ || ofdm_rl_set_groups(m->rl, G) != 0) continue;
+                rc = ofdm_rl_walk(m->rl, cap, (int)n, (int)best, out, out_cap, &st);
+                if (rc < 0) continue;
+                /* RobustLink.decode returns the payload; try_decode_msg then unpacks (a bad unpack ends the rate) */
+                free(hits);
+                if (hsm_unpack(out, rc, &mt, &pf, &body, &bl) != 0) return 0;
+                if (inf) {
+                    inf->mtype = mt; inf->proof = pf; inf->len = rc; inf->groups = G; inf->n_sym = st.n_sym;
+                    inf->cluster = tried; inf->start = best; inf->coherence = bm; inf->evm_pct = st.evm_pct;
+                }
+                return rc;
             }
-            best = fb;
-        }
-        for (gi = 0; gi < ng; gi++) {
-            int G = STEPS[gi];
-            if (G > m->n_occ || ofdm_rl_set_groups(m->rl, G) != 0) continue;
-            rc = ofdm_rl_walk(m->rl, cap, (int)n, (int)best, out, out_cap, &st);
-            if (rc < 0) continue;
-            /* RobustLink.decode returns the payload; try_decode_msg then unpacks (a bad unpack ends the rate) */
-            free(hits);
-            if (hsm_unpack(out, rc, &mt, &pf, &body, &bl) != 0) return 0;
-            if (inf) {
-                inf->mtype = mt; inf->proof = pf; inf->len = rc; inf->groups = G; inf->n_sym = st.n_sym;
-                inf->cluster = tried; inf->start = best; inf->coherence = bm; inf->evm_pct = st.evm_pct;
-            }
-            return rc;
         }
         tried++;
         nxt = (long)hits[pos] * ai.start_step + 2L * m->SYM;
         while (pos < nh && (long)hits[pos] * ai.start_step < nxt) pos++;
     }
     free(hits);
+    return 0;
+}
+
+long hsm_lead_len(const hsm *m) { return m ? (long)HSM_N_LEAD * m->SYM + m->T : 0; }
+long hsm_acq_step(const hsm *m) { return m ? m->step : 1; }
+long hsm_find_len(const hsm *m) { return m ? (long)(N_PRE + 1) * m->SYM + m->N + 2L * hsd_edge(&m->dec) : 0; }
+
+int hsm_find(hsm *m, const double *cap, long n, long *starts, int max)
+{
+    ofdm_acq_info ai;
+    long i, best, nxt, w, h1, off = 0;
+    int ns = 0;
+    if (!m || !cap || !starts || max <= 0) return 0;
+    if (n > m->max_cap) { off = n - m->max_cap; cap += off; n = m->max_cap; }
+    if (n < hsm_find_len(m)) return 0;
+    m->m_nc = 0;
+    if (m->D > 1) {
+        const double *y;
+        long k0, ny = hsd_run(&m->dec, cap, n, -1L, &y, &k0);
+        ns = hsm_find(m->rx, y, ny, starts, max);
+        for (i = 0; i < ns; i++) starts[i] = off + (k0 + starts[i]) * m->D;
+        return ns;
+    }
+    if (ofdm_acq_run(m->acq, cap, (int)n, m->metric, (int)m->mcap, &ai) != 0 || ai.n_cand <= 0) return 0;
+    w = (2L * m->SYM) / ai.start_step;
+    if (w < 1) w = 1;
+    for (i = 0; i < ai.n_cand && ns < max; ) {
+        if (m->metric[i] < GATE) { i++; continue; }
+        h1 = i + w < ai.n_cand ? i + w : ai.n_cand;
+        for (best = i, nxt = i + 1; nxt < h1; nxt++) if (m->metric[nxt] > m->metric[best]) best = nxt;
+        starts[ns++] = off + best * ai.start_step;
+        nxt = i * ai.start_step + 2L * m->SYM;
+        while (i < ai.n_cand && i * ai.start_step < nxt) i++;
+    }
+    return ns;
+}
+
+void hsm_gf_reset(hsm_gf *g) { memset(g, 0, sizeof *g); g->scanned = -1; g->on_air_until = -1; }
+
+void hsm_gf_scan(hsm *m, hsm_gf *g, const float *ring, long keep, long n, double *lin, long lin_cap)
+{
+    long fl = hsm_find_len(m), w0, i, s0, st[HSM_GF_MAX];
+    int ns, k, j;
+    if (!m || fl <= 0) return;
+    if (g->scanned >= 0 && n - g->scanned < m->c.fs / 10) return;
+    w0 = g->scanned < 0 ? 0 : g->scanned - fl;
+    if (w0 < n - keep) w0 = n - keep;
+    if (w0 < n - lin_cap) w0 = n - lin_cap;
+    if (w0 < 0) w0 = 0;
+    for (j = k = 0; k < g->n; k++)                      /* starts older than the ring are gone */
+        if (g->st[k] >= n - keep) { g->st[j] = g->st[k]; g->tries[j++] = g->tries[k]; }
+    g->n = j;
+    g->scanned = n;
+    if (n - w0 <= fl) return;
+    for (i = w0; i < n; i++) lin[i - w0] = ring[i % keep];
+    ns = hsm_find(m, lin, n - w0, st, HSM_GF_MAX);
+    for (k = 0; k < ns; k++) {
+        s0 = w0 + st[k];
+        if (s0 + fl > n) continue;                      /* not all heard yet: the next search sees it whole */
+        for (j = 0; j < g->n; j++) if (labs(g->st[j] - s0) < fl / 2) break;
+        if (j < g->n) continue;                         /* found again */
+        if (s0 < g->on_air_until) continue;             /* inside a message already decoded */
+        if (g->n == HSM_GF_MAX) {
+            memmove(g->st, g->st + 1, sizeof(long) * (HSM_GF_MAX - 1));
+            memmove(g->tries, g->tries + 1, sizeof(int) * (HSM_GF_MAX - 1));
+            g->n--;
+        }
+        for (j = g->n; j > 0 && g->st[j - 1] > s0; j--) { g->st[j] = g->st[j - 1]; g->tries[j] = g->tries[j - 1]; }
+        g->st[j] = s0; g->tries[j] = 0; g->n++;
+    }
+}
+
+int hsm_gf_due(hsm *m, hsm_gf *g, long n, long short_air, long max_air, long *a, long *b, int *k, int *last)
+{
+    long lead = hsm_lead_len(m), tail = m->c.fs * 3 / 10, e;
+    int i;
+    for (i = 0; i < g->n; i++) {
+        if (g->tries[i] >= 2) continue;
+        *a = g->st[i] - lead - m->c.fs / 5;
+        e = g->st[i] - lead + (g->tries[i] == 0 && short_air < max_air ? short_air : max_air);
+        if (n < e + tail) return 0;                     /* starts are in time order: the later ones wait too */
+        *last = g->tries[i] == 1 || short_air >= max_air;
+        g->tries[i] = *last ? 2 : 1;
+        *b = e + tail;
+        *k = i;
+        return 1;
+    }
+    return 0;
+}
+
+void hsm_gf_retire(hsm_gf *g, int k, long e)
+{
+    int j;
+    for (j = 0; j < g->n; j++) if (j == k || (g->st[j] >= g->st[k] && g->st[j] < e)) g->tries[j] = 2;
+    if (e > g->on_air_until) g->on_air_until = e;
+}
+
+int hsm_gf_busy(const hsm_gf *g, long n)
+{
+    int j;
+    if (g->on_air_until > n) return 1;
+    for (j = 0; j < g->n; j++) if (g->tries[j] < 2) return 1;
     return 0;
 }
 

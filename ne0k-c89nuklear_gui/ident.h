@@ -15,7 +15,10 @@ long idn_ascii(const char *call, int fs, double baud, double amp, float *out, lo
 int idn_heard(const float *pcm, long n, int fs, double tone_hz, char *text, int cap);
 #define IDN_MAX_BURST_S 30.0
 
-/* ident.after_keyup: where a 1000 Hz key-up lead tone at the start of pcm[n] ends, 0 when none starts within its first
-   0.3 s.  An ID behind the lead, such as a half window's ID slot or an OFDM ID, is judged on the audio after it. */
+/* ident.after_keyup: where a key-up lead tone at the start of pcm[n] ends, 0 when none starts within its first 0.3 s.
+   An ID behind the lead, such as a half window's ID slot or an OFDM ID, is judged on the audio after it. */
 long idn_after_keyup(const float *pcm, long n, int fs);
+/* the key-up tone's pitch, general.keyup_tone_hz, 1000 Hz until set: after_keyup listens for it and a CW ID on it is
+   not taken for an ID */
+void idn_set_keyup_hz(double hz);
 #endif

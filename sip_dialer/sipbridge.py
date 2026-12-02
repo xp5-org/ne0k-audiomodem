@@ -13,7 +13,12 @@ A SIP G.711 u-law RTP, 8 kHz call is wired to two PulseAudio streams. The GUI or
 `call` places the call, `answer` waits for one.  Either side can be anything that speaks SIP + PCMU
 `answer --register HOST:PORT` REGISTERs so a server that rings registered users can reach it.  
 
-Out of scope: digest auth, TLS, SRTP, NAT traversal, codecs other than PCMU, DTMF.
+Out of scope: digest auth, TLS, SRTP, NAT traversal, codecs other than PCMU.
+
+DTMF is opt-in, RFC 4733 telephone-event, sent in band of the RTP stream: `--dtmf 10` presses 1 then 0 after
+`--dtmf-delay` seconds, and `--dtmf-file PATH` sends every digit appended to PATH while the call is up, which is how
+the keypad of meshgui.py reaches the call. Either one adds telephone-event to the SDP offer. `listen` then offers
+sendrecv instead of recvonly, because a server ignores the media of a recvonly peer. Stdout: `DTMF SENT digit=N`.
 
 The line is a telephone channel: ~300-3400 Hz at 8 kHz.  PulseAudio resamples, so the modem keeps
 its 48 kHz rate, but it must stay inside the band . OFDM: freq_lo 400, freq_hi 3300; CSS: f_max 3300.
@@ -55,6 +60,7 @@ import argparse
 import os
 import random
 import re
+import queue
 import select
 import signal
 import socket
@@ -69,6 +75,9 @@ import numpy as np
 RATE, PTIME, SAMPLES = 8000, 0.02, 160
 STALL_S = 0.06           # a send this far behind the 20 ms schedule is logged (RTP TX STALL)
 PCMU = 0
+DTMF_DIGITS = "0123456789*#ABCD"        # RFC 4733 event code = index
+DTMF_PT = 101
+DTMF_FRAMES, DTMF_END_FRAMES, DTMF_GAP_FRAMES = 8, 3, 5     # 160 ms of tone, 3 end packets, 100 ms between digits
 
 
 def log(msg: str) -> None:
@@ -113,11 +122,18 @@ def parse(data: bytes):
     return lines[0], hdr, body
 
 
-def sdp(ip: str, port: int, direction: str = "sendrecv") -> str:
+def sdp(ip: str, port: int, direction: str = "sendrecv", dtmf: bool = False) -> str:
     sid = random.randint(10 ** 9, 10 ** 10 - 1)
+    ev = [f"a=rtpmap:{DTMF_PT} telephone-event/8000", f"a=fmtp:{DTMF_PT} 0-15"] if dtmf else []
     return "\r\n".join(["v=0", f"o=- {sid} {sid} IN IP4 {ip}", "s=sipbridge", f"c=IN IP4 {ip}", "t=0 0",
-                        f"m=audio {port} RTP/AVP 0", "a=rtpmap:0 PCMU/8000", "a=ptime:20",
-                        f"a={direction}", ""])
+                        f"m=audio {port} RTP/AVP 0" + (f" {DTMF_PT}" if dtmf else ""), "a=rtpmap:0 PCMU/8000", *ev,
+                        "a=ptime:20", f"a={direction}", ""])
+
+
+def sdp_dtmf_pt(body: str) -> int:
+    """The payload type the peer gave telephone-event, else the usual 101."""
+    m = re.search(r"a=rtpmap:(\d+) telephone-event/8000", body)
+    return int(m.group(1)) if m else DTMF_PT
 
 
 def sdp_peer(body: str):
@@ -495,8 +511,9 @@ class Audio:
 
     listen mode: `player` replaces pacat and `silent_tx` replaces parec with paced digital silence."""
 
-    def __init__(self, source, sink, rtp: socket.socket, peer, player=None, silent_tx=False):
+    def __init__(self, source, sink, rtp: socket.socket, peer, player=None, silent_tx=False, dtmf_pt=DTMF_PT):
         self.rtp, self.peer, self.stop = rtp, peer, threading.Event()
+        self.dtmf_pt, self.dtmf_q, self.ev, self.ev_gap = dtmf_pt, queue.Queue(), None, 0
         self.tx = self.rx = self.lost = self.late = self.jumps = 0
         self.seq, self.ts, self.ssrc = random.randint(0, 65535), random.randint(0, 2 ** 32 - 1), random.getrandbits(32)
         self.silent_tx = silent_tx
@@ -526,6 +543,33 @@ class Audio:
             elif delay < -1.0:                             # suspended laptop etc.: don't burst to catch up
                 nxt = time.monotonic()
 
+    def send_dtmf(self, digit: str):
+        if digit.upper() in DTMF_DIGITS:
+            self.dtmf_q.put(digit.upper())
+
+    def _event_pkt(self):
+        """The next RFC 4733 packet of the digit being sent, or None when the slot carries audio.  One event keeps
+        one timestamp and grows its duration by 160 samples per packet; the end packet is sent three times."""
+        if self.ev is None:
+            if self.ev_gap:
+                self.ev_gap -= 1
+                return None
+            try:
+                d = self.dtmf_q.get_nowait()
+            except queue.Empty:
+                return None
+            self.ev = {"code": DTMF_DIGITS.index(d), "ts": self.ts & 0xFFFFFFFF, "n": 0, "digit": d}
+            log(f"DTMF SENT digit={d}")
+        e = self.ev
+        e["n"] += 1
+        end = e["n"] > DTMF_FRAMES
+        dur = SAMPLES * (DTMF_FRAMES if end else e["n"])
+        pkt = struct.pack("!BBHII", 0x80, (0x80 if e["n"] == 1 else 0) | self.dtmf_pt, self.seq & 0xFFFF,
+                          e["ts"], self.ssrc) + struct.pack("!BBH", e["code"], (0x80 if end else 0) | 10, dur)
+        if e["n"] >= DTMF_FRAMES + DTMF_END_FRAMES:
+            self.ev, self.ev_gap = None, DTMF_GAP_FRAMES
+        return pkt
+
     def _send(self):
         # A packet that leaves more than the far end's playout delay (the conference primes 100 ms) behind its 20 ms
         # schedule is played as silence there.  Log every send stall past STALL_S so a hole in the room's audio can be
@@ -543,9 +587,10 @@ class Audio:
             if behind > STALL_S and not stalled:           # one line per stall, at its first late packet
                 log(f"RTP TX STALL t={time.time():.3f} seq={self.seq & 0xFFFF} behind={behind * 1000:.0f}ms")
             stalled = behind > STALL_S / 2
+            ev = self._event_pkt()
             pkt = struct.pack("!BBHII", 0x80, PCMU, self.seq & 0xFFFF, self.ts & 0xFFFFFFFF, self.ssrc)
             try:
-                self.rtp.sendto(pkt + lin2ulaw(np.frombuffer(buf, dtype="<i2")), self.peer)
+                self.rtp.sendto(ev if ev is not None else pkt + lin2ulaw(np.frombuffer(buf, dtype="<i2")), self.peer)
             except OSError:
                 if not self.silent_tx:
                     raise
@@ -554,7 +599,7 @@ class Audio:
             self.tx += 1
 
     def _recv(self):
-        last = None
+        last, far_ssrc = None, None
         silence = bytes(SAMPLES * 2)
         while not self.stop.is_set():
             r, _, _ = select.select([self.rtp], [], [], 0.2)
@@ -562,8 +607,15 @@ class Audio:
                 continue
             pkt, _ = self.rtp.recvfrom(2048)
             if len(pkt) < 12 or pkt[1] & 0x7F != PCMU:
+                if len(pkt) >= 12 and last is not None and pkt[1] & 0x7F != 13:
+                    last = struct.unpack("!H", pkt[2:4])[0]    # telephone-event holds a sequence slot, not a loss
                 continue                                   # telephone-event, comfort noise, runt
             seq = struct.unpack("!H", pkt[2:4])[0]
+            ssrc = struct.unpack("!I", pkt[8:12])[0]
+            if ssrc != far_ssrc:
+                if far_ssrc is not None:                   # a PBX that bridges a second leg in starts a new stream
+                    log(f"RTP SSRC CHANGE t={time.time():.3f} seq={seq}")      # with its own sequence base
+                far_ssrc, last = ssrc, None
             d = 1 if last is None else (seq - last) & 0xFFFF
             if d == 0 or d >= 0x8000:                      # duplicate, or older than a frame already played:
                 self.late += 1                             # its slot went out as silence -- playing it now would
@@ -612,6 +664,7 @@ class Call:
         self.sip_port = self.sip.getsockname()[1]
         self.rtp_port = self.rtp.getsockname()[1]
         self.audio: Audio | None = None
+        self.dtmf_on = bool(getattr(a, "dtmf", None) or getattr(a, "dtmf_file", None))
         self.call_id = f"{random.getrandbits(48):x}@{self.ip}"
         self.tag = f"{random.getrandbits(32):x}"
         self.quit = threading.Event()
@@ -641,12 +694,37 @@ class Call:
             return False
         listen = self.a.mode == "listen"
         self.audio = Audio(self.a.source, self.a.sink, self.rtp, peer,
-                           player=getattr(self.a, "player_obj", None), silent_tx=listen)
+                           player=getattr(self.a, "player_obj", None), silent_tx=listen, dtmf_pt=sdp_dtmf_pt(body))
         self.up = True
+        if self.dtmf_on:
+            threading.Thread(target=self._dtmf_feed, daemon=True).start()
         if getattr(self.a, "stats_file", None):
             threading.Thread(target=self._stats_writer, daemon=True).start()
         log(f"CALL UP peer={peer[0]}:{peer[1]}")
         return True
+
+    def _dtmf_feed(self):
+        """--dtmf digits after --dtmf-delay, then every digit appended to --dtmf-file while the call is up."""
+        a, au = self.a, self.audio
+        if getattr(a, "dtmf", None):
+            time.sleep(a.dtmf_delay)
+            for d in a.dtmf:
+                au.send_dtmf(d)
+        path = getattr(a, "dtmf_file", None)
+        if not path:
+            return
+        pos = os.path.getsize(path) if os.path.exists(path) else 0      # digits typed before the call are not ours
+        while not au.stop.is_set() and not self.quit.is_set():
+            try:
+                with open(path) as f:
+                    f.seek(pos)
+                    new = f.read()
+                    pos = f.tell()
+            except OSError:
+                new = ""
+            for d in new:
+                au.send_dtmf(d)
+            time.sleep(0.05)
 
     def _bye(self, to, hdrs_extra=()):
         if self.sent_bye:
@@ -671,7 +749,8 @@ class Call:
             f"Via: SIP/2.0/UDP {self.ip}:{self.sip_port};branch={branch};rport", "Max-Forwards: 70",
             self.from_h, self.to_h, f"Call-ID: {self.call_id}", "CSeq: 1 INVITE",
             f"Contact: <sip:{a.user}@{self.ip}:{self.sip_port}>"],
-            sdp(self.ip, self.rtp_port, "recvonly" if a.mode == "listen" else "sendrecv"))
+            sdp(self.ip, self.rtp_port, "recvonly" if a.mode == "listen" and not self.dtmf_on else "sendrecv",
+                self.dtmf_on))
         log(f"READY sip={self.ip}:{self.sip_port} rtp={self.rtp_port}")
         deadline, nxt, rtx = time.time() + a.ring_timeout, 0.0, 0.5
         self.sip.sendto(invite, dest)
@@ -771,7 +850,7 @@ class Call:
         log("RINGING")
         time.sleep(self.a.answer_delay)
         contact = f"Contact: <sip:{self.a.user}@{self.ip}:{self.sip_port}>"
-        ok_body = sdp(self.ip, self.rtp_port)
+        ok_body = sdp(self.ip, self.rtp_port, dtmf=self.dtmf_on)
         reply(200, "OK", [contact], ok_body)
         self.remote_uri = (re.search(r"<([^>]+)>", h.get("contact", "")) or [None, f"sip:x@{addr[0]}:{addr[1]}"])[1]
         self.from_h, self.to_h, self.cseq = f"From: {to}{tag}", f"To: {frm}", 1
@@ -882,6 +961,9 @@ def main(argv=None) -> int:
     p.add_argument("--player", default="auto",
                    help="listen: auto | pulse | sounddevice | ffplay | wav:FILE (default auto)")
     p.add_argument("--mute-file", help="listen: play silence while this file exists; toggle it to mute without hanging up")
+    p.add_argument("--dtmf", help="send these digits, RFC 4733, after --dtmf-delay seconds in the call")
+    p.add_argument("--dtmf-delay", type=float, default=2.0, help="seconds after the call is up before --dtmf is sent")
+    p.add_argument("--dtmf-file", help="send every digit appended to this file while the call is up, see meshgui keypad")
     p.add_argument("--stats-file", help="write live tx/rx/lost counters here as JSON (for meshgui.py); off by default")
     a = p.parse_args(argv)
     if a.mode == "listen":

@@ -6,142 +6,36 @@
 #define CSS_BENCH_TAB_H
 #include "css_pll.h"
 
-#define CSSB_FS 22050
+#define CSSB_FS 12000
 #define CSSB_F_MIN 400.0
 #define CSSB_F_MAX 2700.0
-#define CSSB_CHUNK 8
+#define CSSB_CHUNK 1
 #define CSSB_CRC 2
 #define CSSB_DIFF 1
 #define CSSB_TAPER_CYC 3.0
 #define CSSB_AMP 0.8
 #define CSSB_LEAD_SYMS 4
-#define CSSB_MSG "ne0k CSS P54C test"
+#define CSSB_MSG "n"
 #define CSSB_NPRE 13
 static const unsigned char cssb_pre[CSSB_NPRE] = {1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 1, 0, 1};
 
 typedef struct { double dur; int sps, gap, train, frames; long nref; void (*cfg)(css_pll_cfg *); } cssb_geom;
 
-static void cssb_cfg_0150(css_pll_cfg *c)
-{
-    c->fs = 22050;
-    c->dur = 0.15;
-    c->f_min = 400.0;
-    c->f_max = 2700.0;
-    c->sps = 3307;
-    c->gap_samps = 165;
-    c->sps_eff = 3472;
-    c->buf_size = 9921;
-    c->mf_hann = 0;
-    c->search_frac = 0.25;
-    c->silence_thr = 0.002;
-    c->sync_threshold = 0.65;
-    c->alpha = 0.1;
-    c->alpha_acq = 0.25;
-    c->nread_revert = 0.05;
-    c->rate_refine_alpha = 0.02;
-    c->retro_rate_adopt_inlier = 1.01;
-    c->wpk_track_enable = 1;
-    c->wpk_track_k = 3.0;
-    c->wpk_track_alpha = 0.05;
-    c->agc_target = 0.4;
-    c->agc_attack = 0.8;
-    c->agc_release = 0.02;
-    c->agc_max = 200.0;
-    c->resync_after = 3;
-    c->min_tim_conf = 0.1;
-    c->max_terr_smp = 1653;
-    c->presync_max_terr_smp = 66;
-    c->tim_track_alpha = 0.05;
-    c->impulse_blank_enable = 1;
-    c->impulse_blank_k = 6.0;
-    c->impulse_clip_floor = 0.98;
-    c->impulse_blank_max_frac = 0.08;
-    c->impulse_bg_alpha = 0.05;
-    c->whiten_enable = 1;
-    c->whiten_stft_win_s = 0.05;
-    c->whiten_bg_alpha = 0.1;
-    c->whiten_redesign_every = 4;
-    c->whiten_taps = 2047;
-    c->whiten_max_gain_db = 18.0;
-    c->timing_min_snr_db = 3.0;
-    c->timing_acq_symbols = 20;
-    c->timing_median_n = 3;
-    c->timing_max_step_frac = 0.1;
-    c->pll_weight = 0.3;
-    c->era_thr = 0.25;
-    c->post_acq_search_smp = 132;
-    c->chunk_size = 8;
-    c->rs_t = 0;
-    c->interleave_rows = 0;
-    c->conv_k7 = 0;
-    c->diff_enc = 1;
-    c->rs_enabled = 0;
-    c->base_bits = 88;
-    c->frame_symbols = 88;
-    c->preamble_per_frame = 1;
-    c->n_preamble = 13;
-    c->preamble[0] = 1;
-    c->preamble[1] = 1;
-    c->preamble[2] = 1;
-    c->preamble[3] = 1;
-    c->preamble[4] = 1;
-    c->preamble[5] = 0;
-    c->preamble[6] = 0;
-    c->preamble[7] = 1;
-    c->preamble[8] = 1;
-    c->preamble[9] = 0;
-    c->preamble[10] = 1;
-    c->preamble[11] = 0;
-    c->preamble[12] = 1;
-    c->training_symbols = 16;
-    c->syndet_lookback = 130;
-    c->syndet_min_snr_db = 0.0;
-    c->syndet_snr_ref_db = 12.0;
-    c->syndet_lag_guard = 1;
-    c->syndet_alt_thr = 0.85;
-    c->syndet_max_lag = 34;
-    c->syndet_bg_alpha = 0.02;
-    c->syndet_margin = 0.15;
-    c->syndet_thr_floor = 0.45;
-    c->syndet_flush_terr = 1653;
-    c->max_retro_smp = 4000000;
-    c->anchor_lookahead = 8;
-    c->retro_anchor_max_shift = 45;
-    c->nr_max = 0;
-    c->syndet_conf_floor = 0.5;
-    c->syndet_cov_knee = 1.0;
-    c->syndet_mask_ineligible = 1;
-    c->impulse_silence_floor = 1e-06;
-    c->whiten_stft_win_max = 496;
-    c->ring_lookahead = 826;
-    c->presync_full_period = 1;
-    c->onset_guard_silence_syms = 2;
-    c->onset_rel_db = 6.0;
-    c->onset_floor_rise_db = 0.2;
-    c->onset_floor_rise_busy_db = 0.02;
-    c->onset_sustain_syms = 2;
-    c->step_recover = 1;
-    c->step_drop_db = 10.0;
-    c->step_accept_db = 6.0;
-    c->step_min_conf = 0.5;
-    c->step_tol_smp = 66;
-    c->crc_bytes = 2;
-}
 static void cssb_cfg_0300(css_pll_cfg *c)
 {
-    c->fs = 22050;
+    c->fs = 12000;
     c->dur = 0.3;
     c->f_min = 400.0;
     c->f_max = 2700.0;
-    c->sps = 6615;
-    c->gap_samps = 330;
-    c->sps_eff = 6945;
-    c->buf_size = 19845;
+    c->sps = 3600;
+    c->gap_samps = 180;
+    c->sps_eff = 3780;
+    c->buf_size = 10800;
     c->mf_hann = 0;
     c->search_frac = 0.25;
     c->silence_thr = 0.002;
     c->sync_threshold = 0.65;
-    c->alpha = 0.07937365010799137;
+    c->alpha = 0.07936507936507936;
     c->alpha_acq = 0.25;
     c->nread_revert = 0.05;
     c->rate_refine_alpha = 0.02;
@@ -155,8 +49,8 @@ static void cssb_cfg_0300(css_pll_cfg *c)
     c->agc_max = 200.0;
     c->resync_after = 3;
     c->min_tim_conf = 0.1;
-    c->max_terr_smp = 3307;
-    c->presync_max_terr_smp = 132;
+    c->max_terr_smp = 1800;
+    c->presync_max_terr_smp = 72;
     c->tim_track_alpha = 0.05;
     c->impulse_blank_enable = 1;
     c->impulse_blank_k = 6.0;
@@ -175,15 +69,15 @@ static void cssb_cfg_0300(css_pll_cfg *c)
     c->timing_max_step_frac = 0.1;
     c->pll_weight = 0.3;
     c->era_thr = 0.25;
-    c->post_acq_search_smp = 264;
-    c->chunk_size = 8;
+    c->post_acq_search_smp = 144;
+    c->chunk_size = 1;
     c->rs_t = 0;
     c->interleave_rows = 0;
     c->conv_k7 = 0;
     c->diff_enc = 1;
     c->rs_enabled = 0;
-    c->base_bits = 88;
-    c->frame_symbols = 88;
+    c->base_bits = 32;
+    c->frame_symbols = 32;
     c->preamble_per_frame = 1;
     c->n_preamble = 13;
     c->preamble[0] = 1;
@@ -200,7 +94,7 @@ static void cssb_cfg_0300(css_pll_cfg *c)
     c->preamble[11] = 0;
     c->preamble[12] = 1;
     c->training_symbols = 13;
-    c->syndet_lookback = 127;
+    c->syndet_lookback = 71;
     c->syndet_min_snr_db = 0.0;
     c->syndet_snr_ref_db = 12.0;
     c->syndet_lag_guard = 1;
@@ -209,7 +103,7 @@ static void cssb_cfg_0300(css_pll_cfg *c)
     c->syndet_bg_alpha = 0.02;
     c->syndet_margin = 0.15;
     c->syndet_thr_floor = 0.45;
-    c->syndet_flush_terr = 3307;
+    c->syndet_flush_terr = 1800;
     c->max_retro_smp = 4000000;
     c->anchor_lookahead = 8;
     c->retro_anchor_max_shift = 42;
@@ -218,8 +112,8 @@ static void cssb_cfg_0300(css_pll_cfg *c)
     c->syndet_cov_knee = 1.0;
     c->syndet_mask_ineligible = 1;
     c->impulse_silence_floor = 1e-06;
-    c->whiten_stft_win_max = 992;
-    c->ring_lookahead = 1653;
+    c->whiten_stft_win_max = 540;
+    c->ring_lookahead = 900;
     c->presync_full_period = 1;
     c->onset_guard_silence_syms = 2;
     c->onset_rel_db = 6.0;
@@ -230,120 +124,12 @@ static void cssb_cfg_0300(css_pll_cfg *c)
     c->step_drop_db = 10.0;
     c->step_accept_db = 6.0;
     c->step_min_conf = 0.5;
-    c->step_tol_smp = 132;
-    c->crc_bytes = 2;
-}
-static void cssb_cfg_0500(css_pll_cfg *c)
-{
-    c->fs = 22050;
-    c->dur = 0.5;
-    c->f_min = 400.0;
-    c->f_max = 2700.0;
-    c->sps = 11025;
-    c->gap_samps = 551;
-    c->sps_eff = 11576;
-    c->buf_size = 33075;
-    c->mf_hann = 0;
-    c->search_frac = 0.25;
-    c->silence_thr = 0.002;
-    c->sync_threshold = 0.65;
-    c->alpha = 0.04762007601935038;
-    c->alpha_acq = 0.25;
-    c->nread_revert = 0.05;
-    c->rate_refine_alpha = 0.02;
-    c->retro_rate_adopt_inlier = 1.01;
-    c->wpk_track_enable = 1;
-    c->wpk_track_k = 3.0;
-    c->wpk_track_alpha = 0.05;
-    c->agc_target = 0.4;
-    c->agc_attack = 0.8;
-    c->agc_release = 0.02;
-    c->agc_max = 200.0;
-    c->resync_after = 3;
-    c->min_tim_conf = 0.1;
-    c->max_terr_smp = 5512;
-    c->presync_max_terr_smp = 220;
-    c->tim_track_alpha = 0.05;
-    c->impulse_blank_enable = 1;
-    c->impulse_blank_k = 6.0;
-    c->impulse_clip_floor = 0.98;
-    c->impulse_blank_max_frac = 0.08;
-    c->impulse_bg_alpha = 0.05;
-    c->whiten_enable = 1;
-    c->whiten_stft_win_s = 0.05;
-    c->whiten_bg_alpha = 0.1;
-    c->whiten_redesign_every = 4;
-    c->whiten_taps = 2047;
-    c->whiten_max_gain_db = 18.0;
-    c->timing_min_snr_db = 3.0;
-    c->timing_acq_symbols = 20;
-    c->timing_median_n = 3;
-    c->timing_max_step_frac = 0.1;
-    c->pll_weight = 0.3;
-    c->era_thr = 0.25;
-    c->post_acq_search_smp = 441;
-    c->chunk_size = 8;
-    c->rs_t = 0;
-    c->interleave_rows = 0;
-    c->conv_k7 = 0;
-    c->diff_enc = 1;
-    c->rs_enabled = 0;
-    c->base_bits = 88;
-    c->frame_symbols = 88;
-    c->preamble_per_frame = 1;
-    c->n_preamble = 13;
-    c->preamble[0] = 1;
-    c->preamble[1] = 1;
-    c->preamble[2] = 1;
-    c->preamble[3] = 1;
-    c->preamble[4] = 1;
-    c->preamble[5] = 0;
-    c->preamble[6] = 0;
-    c->preamble[7] = 1;
-    c->preamble[8] = 1;
-    c->preamble[9] = 0;
-    c->preamble[10] = 1;
-    c->preamble[11] = 0;
-    c->preamble[12] = 1;
-    c->training_symbols = 6;
-    c->syndet_lookback = 120;
-    c->syndet_min_snr_db = 0.0;
-    c->syndet_snr_ref_db = 12.0;
-    c->syndet_lag_guard = 1;
-    c->syndet_alt_thr = 0.85;
-    c->syndet_max_lag = 34;
-    c->syndet_bg_alpha = 0.02;
-    c->syndet_margin = 0.15;
-    c->syndet_thr_floor = 0.45;
-    c->syndet_flush_terr = 5512;
-    c->max_retro_smp = 4000000;
-    c->anchor_lookahead = 8;
-    c->retro_anchor_max_shift = 35;
-    c->nr_max = 0;
-    c->syndet_conf_floor = 0.5;
-    c->syndet_cov_knee = 1.0;
-    c->syndet_mask_ineligible = 1;
-    c->impulse_silence_floor = 1e-06;
-    c->whiten_stft_win_max = 1653;
-    c->ring_lookahead = 2756;
-    c->presync_full_period = 1;
-    c->onset_guard_silence_syms = 2;
-    c->onset_rel_db = 6.0;
-    c->onset_floor_rise_db = 0.2;
-    c->onset_floor_rise_busy_db = 0.02;
-    c->onset_sustain_syms = 2;
-    c->step_recover = 1;
-    c->step_drop_db = 10.0;
-    c->step_accept_db = 6.0;
-    c->step_min_conf = 0.5;
-    c->step_tol_smp = 220;
+    c->step_tol_smp = 72;
     c->crc_bytes = 2;
 }
 
-#define CSSB_NGEOM 3
+#define CSSB_NGEOM 1
 static const cssb_geom cssb_geoms[CSSB_NGEOM] = {
-    { 0.15, 3307, 165, 16, 3, 1264970L, cssb_cfg_0150 },
-    { 0.3, 6615, 330, 13, 3, 2467800L, cssb_cfg_0300 },
-    { 0.5, 11025, 551, 6, 3, 3870246L, cssb_cfg_0500 },
+    { 0.3, 3600, 180, 13, 1, 269640L, cssb_cfg_0300 },
 };
 #endif

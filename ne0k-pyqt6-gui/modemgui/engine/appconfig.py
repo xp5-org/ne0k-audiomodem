@@ -10,11 +10,11 @@ import json
 from pathlib import Path
 
 from .modemcfg import (CssBcastConfig, CssConfig, DiagConfig, GeneralConfig, HamConfig, OfdmConfig, OutputConfig,
-                       RemoteConfig, SerialConfig, UdpConfig)
+                       PortsConfig, RemoteConfig, SerialConfig, UdpConfig, VoiceConfig)
 
 SECTIONS = {"general": GeneralConfig, "output": OutputConfig, "css": CssConfig, "ofdm": OfdmConfig, "ham": HamConfig,
             "serial": SerialConfig, "udp": UdpConfig, "cssbcast": CssBcastConfig, "diag": DiagConfig,
-            "remote": RemoteConfig}
+            "remote": RemoteConfig, "voice": VoiceConfig, "ports": PortsConfig}
 
 # MeshConfig fields that GeneralConfig carries under the same name
 MESH_FROM_GENERAL = ("beacon_min_s", "beacon_max_s", "first_beacon_s", "slot_s", "cw_slots", "cw_max_slots",

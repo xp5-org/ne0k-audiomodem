@@ -16,7 +16,9 @@ decode_longsym_mf, all on by default, each with a cfg switch):
   that, the MF envelope of the last 16 slots is folded at several clock rates and summed -- a weak regular train
   is one phase peak (z 15-27 at -22 dB, noise z ~4) -- and a confirmed train waives the preamble's
   strong-symbol gate (Barker, cstr, cadence and CRC-16 still decide).  A continuous receiver that has not
-  acquired after 16 symbols starts a blind grid so the fold can run (mf_blind_acq_s).
+  acquired after 16 symbols starts a blind grid so the fold can run (mf_blind_acq_s).  That one is off by
+  default since 2026-11-21 (live it locked onto room noise and held carrier sense busy), so the weak-train test
+  switches it on itself.
 * mf_prev_frame: once a transmission's first frame decodes, the frame one period earlier is re-read from the
   retained audio (its preamble may have passed while the grid sat on another station's ACK tail).
 
@@ -40,7 +42,9 @@ from modemgui.engine.modemcfg import CssConfig
 FS = 48000
 FIX = Path(__file__).with_name("data") / "css_weak_mac2m6600_m22db_16k.wav"
 OFF = {"mf_fold_relock_syms": 0, "mf_grid_lt": False, "mf_grid_robust": False, "mf_prev_frame": False,
-       "mf_grid_max_ppm": 0}
+       "mf_grid_max_ppm": 0, "mf_blind_acq_s": 0.0}
+# the opt-in blind grid, 16 symbols of 0.3 s; without it nothing acquires a train this weak
+BLIND = {"mf_blind_acq_s": 4.8}
 # the m6600's settings for that run; the release bundles send a 16-symbol training run-in
 M6600 = CssConfig(symbol_dur=0.3, chunk_size=3, fs=FS, f_min=400.0, f_max=6000.0, crc_bytes=2, short_frames=True,
                   diff_encode=True, symbol_gap_frac=0.05, node_id=1, peer_id=2)
@@ -79,11 +83,11 @@ def weak_burst():
 @pytest.mark.parametrize("variant", ["new", "off"])
 def test_a_weak_train_plain_to_the_eye_decodes(weak_burst, variant):
     """Mac -> m6600, css.amplitude 0.01 at OS volume -22.1 dB: only the top of each chirp shows over the room.
-    The default receiver reads frame 1 live (blind grid -> fold-confirmed train -> preamble); with the four
+    The receiver with the blind grid on reads frame 1 live (blind grid -> fold-confirmed train -> preamble); with the four
     switches off it reads nothing (the control that keeps this fixture honest).  Frame 2 sits at the cliff: from
     the original 48 kHz capture a tier-3 2-bit chase rescues it and the whole packet ('i') is delivered, but any
     perturbation (this 16 kHz copy, a 24 or 32 kHz round trip) tips it, so it is not asserted here."""
-    out, lines = _run(M6600, _info16(M6600), _info16(M6600, short=True), weak_burst, {} if variant == "new" else OFF)
+    out, lines = _run(M6600, _info16(M6600), _info16(M6600, short=True), weak_burst, BLIND if variant == "new" else OFF)
     chunks = [l for l in lines if l.startswith("css rx chunk") and "[main]" in l]
     if variant == "new":
         assert any(l.startswith("css rx chunk 0 ") for l in chunks), [l for l in lines if "css rx" in l]

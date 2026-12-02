@@ -56,7 +56,8 @@ static int key_of(KeySym ks)
     case XK_End: return PK_END;
     case XK_Shift_L: case XK_Shift_R: return PK_SHIFT;
     case XK_Escape: return PK_ESC;
-    default: return PK_NONE;
+    case XK_Control_L: case XK_Control_R: return PK_CTRL;
+    default: return ks >= XK_F1 && ks <= XK_F12 ? PK_F1 + (int)(ks - XK_F1) : PK_NONE;
     }
 }
 

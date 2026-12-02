@@ -58,7 +58,7 @@ struct ofdm_cxdem {
     unsigned char *msg;  /* msg_len                                         */
     /* erasure decoding */
     int        nld, era_on, erased;
-    double     dmin2[7]; /* by bit width: squared min distance of the table  */
+    double     dmin2[11]; /* by bit width: squared min distance of the table */
     int       *ld;       /* nld: data index of each loaded carrier, in order */
     float     *cscore;   /* ds * nld: cell score, data symbol major          */
     double    *cmean;    /* nld: mean cell score per loaded carrier          */
@@ -87,18 +87,48 @@ struct ofdm_cxdem {
     ofdm_cpx  *Xs;       /* body * O: known / re-encoded cell, 0 = unknown   */
     unsigned char *fbits;/* ds * bps: re-encoded frame bits                 */
     unsigned char *icod; /* ncod                                             */
-    unsigned char inv[7][64]; /* by width: bit value -> table point          */
+    unsigned short inv[11][1024]; /* by width: bit value -> table point    */
+    /* receive diversity, ofdm_cxdem_set_diversity; its own caller memory */
+    int        div, dpick, off1;      /* OFDM_CXDEM_DIV_*; chain the selection took; chain 2's start - chain 1's */
+    int        use0, use1;            /* chains the fold takes                                             */
+    const double *rx1;                /* chain 2 of the frame being demodulated, 0 = one chain              */
+    long       n1;
+    ofdm_cpx  *X1;                    /* N: chain 2's window spectrum                                      */
+    ofdm_cpx  *Hc0, *Hc1, *Ce0, *Ce1; /* O each: each chain's channel estimate and its CE's               */
+    ofdm_cpx  *S0, *S1;               /* O each: each chain's first SYNC                                    */
+    double     v0, v1, g, dsnr0, dsnr1; /* each chain's noise in H units, the fold's scale, per-chain SNR dB */
+    long       ndiv;                  /* frames combined                                                   */
+    int        dlast;                 /* the last frame was combined                                       */
+    /* transmit diversity, ntx 2: per RX chain r the channel of TX chain 1 and 2, the last SYNC, the pair's A */
+    int        ntx;
+    ofdm_cpx  *Ha[2], *Hb[2], *Pv[2], *Q[2], *Yb[2];  /* O each; Q the pair's A, Yb its B, derotated        */
+    ofdm_cpx  *Sa, *Sb, *Zt;          /* O each: the pair's decided points, 0 where not reliable; scratch  */
+    double     p1db, p2db;            /* the last frame's mean power of each TX chain, dB, RX chains summed */
+    int        slast;                 /* the last frame was Alamouti decoded                               */
 };
 
 static size_t al8(size_t v) { return (v + 7u) & ~(size_t)7u; }
 
 static int width_ok(int b)
 {
-    return b == 0 || b == 1 || b == 2 || b == 3 || b == 4 || b == 6;
+    return b == 0 || b == 1 || b == 2 || b == 3 || b == 4 || b == 6 || b == 8 || b == 10;
+}
+
+/* 256 / 1024-QAM: the square grid's nearest point per axis, as ofdm_dem.c decides it: I slowest, Q fastest.  The
+ * same decision as a scan except on an exact midpoint, where this rounds up. */
+static int sq_slice(const double *pr, const double *pim, int bv, double er, double ei)
+{
+    int side = 1 << (bv / 2), ii, qq;
+    double str = pr[side] - pr[0], sti = pim[1] - pim[0];
+    ii = (int)floor((er - pr[0]) / str + 0.5);
+    qq = (int)floor((ei - pim[0]) / sti + 0.5);
+    if (ii < 0) ii = 0; else if (ii >= side) ii = side - 1;
+    if (qq < 0) qq = 0; else if (qq >= side) qq = side - 1;
+    return ii * side + qq;
 }
 
 /* Same plan as ofdm_cxmod: the frame arithmetic only reads counts. */
-static int cxdem_plan(const ofdm_cfg *c, const int *bpb, int fec, int *bps, int *depth,
+static int cxdem_plan(const ofdm_cfg *c, const int *bpb, int fec, int ntx, int *bps, int *depth,
                       int *k, int *wire, int *ds, int *body)
 {
     int i;
@@ -118,6 +148,11 @@ static int cxdem_plan(const ofdm_cfg *c, const int *bpb, int fec, int *bps, int 
     } else
         *ds = ofdm_data_syms_per_pkt(c, *bps);
     if (*ds < 1) return -1;
+    if (ntx != 1 && ntx != 2) return -1;
+    if (ntx == 2) {                    /* as ofdm_cxmod: pairs of data symbols, SYNCs required */
+        if (c->sync_period < 1) return -1;
+        *ds += *ds & 1;
+    }
     *body = 1 + *ds + ofdm_n_syncs(c, *ds);
     return 0;
 }
@@ -135,13 +170,18 @@ size_t ofdm_cxdem_workspace(const ofdm_cxcfg *x, const int *bits_per_bin)
 
 size_t ofdm_cxdem_workspace_fec(const ofdm_cxcfg *x, const int *bits_per_bin, int fec)
 {
+    return ofdm_cxdem_workspace_tx(x, bits_per_bin, fec, 1);
+}
+
+size_t ofdm_cxdem_workspace_tx(const ofdm_cxcfg *x, const int *bits_per_bin, int fec, int ntx)
+{
     const ofdm_cfg *c;
     size_t fftw, rsw, O;
     int    bps, depth, k, wire, ds, body, np;
 
     if (!x) return 0;
     c = &x->c;
-    if (cxdem_plan(c, bits_per_bin, fec, &bps, &depth, &k, &wire, &ds, &body) != 0)
+    if (cxdem_plan(c, bits_per_bin, fec, ntx, &bps, &depth, &k, &wire, &ds, &body) != 0)
         return 0;
     fftw = ofdm_cfft_workspace(c->n_fft);
     rsw  = rs255_workspace(c->ecc_bytes);
@@ -182,7 +222,8 @@ size_t ofdm_cxdem_workspace_fec(const ofdm_cxcfg *x, const int *bits_per_bin, in
                 + 2 * al8((size_t)body * O * sizeof(ofdm_cpx))  /* Ys Xs  */
                 + al8((size_t)ds * bps)                         /* fbits  */
                 + al8((size_t)ofdm_cxfec_coded_bits(fec, (long)wire * 8)) /* icod */
-                : 0);
+                : 0)
+         + (ntx == 2 ? 13 * al8(O * sizeof(ofdm_cpx)) : 0);   /* Ha Hb Pv Q Yb per RX chain, Sa Sb Zt */
 }
 
 int ofdm_cxdem_init(ofdm_cxdem **dp, void *mem, size_t memlen,
@@ -193,6 +234,12 @@ int ofdm_cxdem_init(ofdm_cxdem **dp, void *mem, size_t memlen,
 
 int ofdm_cxdem_init_fec(ofdm_cxdem **dp, void *mem, size_t memlen,
                         const ofdm_cxcfg *x, const int *bits_per_bin, int fec)
+{
+    return ofdm_cxdem_init_tx(dp, mem, memlen, x, bits_per_bin, fec, 1);
+}
+
+int ofdm_cxdem_init_tx(ofdm_cxdem **dp, void *mem, size_t memlen,
+                       const ofdm_cxcfg *x, const int *bits_per_bin, int fec, int ntx)
 {
     struct ofdm_cxdem *d;
     const ofdm_cfg *c;
@@ -207,9 +254,9 @@ int ofdm_cxdem_init_fec(ofdm_cxdem **dp, void *mem, size_t memlen,
         sum += bits_per_bin[i];
     }
     if (sum < 1) return -5;
-    if (cxdem_plan(c, bits_per_bin, fec, &bps, &depth, &k, &wire, &ds, &body) != 0)
+    if (cxdem_plan(c, bits_per_bin, fec, ntx, &bps, &depth, &k, &wire, &ds, &body) != 0)
         return -1;
-    need = ofdm_cxdem_workspace_fec(x, bits_per_bin, fec);
+    need = ofdm_cxdem_workspace_tx(x, bits_per_bin, fec, ntx);
     if (need == 0) return -1;
     if (memlen < need) return -2;
     fftw = ofdm_cfft_workspace(c->n_fft);
@@ -280,16 +327,32 @@ int ofdm_cxdem_init_fec(ofdm_cxdem **dp, void *mem, size_t memlen,
     } else {
         d->Ys = d->Xs = 0; d->fbits = d->icod = 0;
     }
+    d->ntx = ntx; d->p1db = d->p2db = -99.0; d->slast = 0;
+    d->Sa = d->Sb = d->Zt = 0;
+    if (ntx == 2) {
+        d->Sa = (ofdm_cpx *)p; p += al8((size_t)O * sizeof(ofdm_cpx));
+        d->Sb = (ofdm_cpx *)p; p += al8((size_t)O * sizeof(ofdm_cpx));
+        d->Zt = (ofdm_cpx *)p; p += al8((size_t)O * sizeof(ofdm_cpx));
+    }
+    for (i = 0; i < 2; i++) {
+        d->Ha[i] = d->Hb[i] = d->Pv[i] = d->Q[i] = d->Yb[i] = 0;
+        if (ntx != 2) continue;
+        d->Ha[i] = (ofdm_cpx *)p; p += al8((size_t)O * sizeof(ofdm_cpx));
+        d->Hb[i] = (ofdm_cpx *)p; p += al8((size_t)O * sizeof(ofdm_cpx));
+        d->Pv[i] = (ofdm_cpx *)p; p += al8((size_t)O * sizeof(ofdm_cpx));
+        d->Q[i]  = (ofdm_cpx *)p; p += al8((size_t)O * sizeof(ofdm_cpx));
+        d->Yb[i] = (ofdm_cpx *)p; p += al8((size_t)O * sizeof(ofdm_cpx));
+    }
     d->it_passes = 0; d->it_win = 2; d->it_used = 0;
-    for (b = 0; b < 7; b++) {
+    for (b = 0; b <= 10; b++) {
         const double *pr, *pim;
         const unsigned char *bt;
         int np_, u, q, v;
-        for (u = 0; u < 64; u++) d->inv[b][u] = 0;
+        for (u = 0; u < 1024; u++) d->inv[b][u] = 0;
         if (!width_ok(b) || b == 0 || ofdm_mod_table(b, &pr, &pim, &bt, &np_) != 0) continue;
-        for (u = 0; u < np_ && u < 64; u++) {
+        for (u = 0; u < np_ && u < 1024; u++) {
             for (v = 0, q = 0; q < b; q++) v = (v << 1) | bt[u * b + q];
-            d->inv[b][v] = (unsigned char)u;
+            d->inv[b][v] = (unsigned short)u;
         }
     }
     d->track = 0; d->a_prev = d->b_prev = 0.0; d->coh = 1.0;
@@ -314,13 +377,18 @@ int ofdm_cxdem_init_fec(ofdm_cxdem **dp, void *mem, size_t memlen,
         for (b = 0; b < d->bpb[d->ld[i]]; b++) d->colof[j++] = i;
     for (j = 0, i = 0; i < O; i++)
         if (!d->pmask[i]) d->didx[j++] = i;
-    for (b = 0; b < 7; b++) {
+    for (b = 0; b <= 10; b++) {
         const double *pr, *pim;
         const unsigned char *bt;
         int np_, u, v;
         double m = 0.0;
         d->dmin2[b] = 1.0;
         if (!width_ok(b) || b == 0 || ofdm_mod_table(b, &pr, &pim, &bt, &np_) != 0) continue;
+        if (b >= 8) {                            /* square grid: neighbours on one axis are the closest pair */
+            double dr = pr[1 << (b / 2)] - pr[0];
+            d->dmin2[b] = dr * dr;
+            continue;
+        }
         for (u = 0; u < np_; u++)
             for (v = u + 1; v < np_; v++) {
                 double dr = pr[u] - pr[v], dq = pim[u] - pim[v], e = dr * dr + dq * dq;
@@ -360,8 +428,7 @@ static void cdiv(ofdm_real ar, ofdm_real ai, ofdm_real br, ofdm_real bi,
 
 /* Window [pos + w0, + N) derotated by cfo (phase 0 at frame_start), FFT'd
  * into d->X.  fmod keeps the phase argument small, as ofdm_cx_derotate. */
-static void win_fft(ofdm_cxdem *d, const double *rx, int pos, int frame_start,
-                    double cfo)
+static void win_fft_to(ofdm_cxdem *d, ofdm_cpx *X, const double *rx, long pos, long frame_start, double cfo)
 {
     int    t;
     long   a = (long)pos + d->w0;
@@ -372,10 +439,142 @@ static void win_fft(ofdm_cxdem *d, const double *rx, int pos, int frame_start,
         sn = sin(ph);
         re = rx[2 * (a + t)];
         im = rx[2 * (a + t) + 1];
-        d->X[t].re = (ofdm_real)(re * cs - im * sn);
-        d->X[t].im = (ofdm_real)(re * sn + im * cs);
+        X[t].re = (ofdm_real)(re * cs - im * sn);
+        X[t].im = (ofdm_real)(re * sn + im * cs);
     }
-    ofdm_cfft_fwd(&d->fft, d->X);
+    ofdm_cfft_fwd(&d->fft, X);
+}
+
+static int div_on(const ofdm_cxdem *d) { return d->div != OFDM_CXDEM_DIV_OFF && d->rx1 != 0; }
+
+/* Chain 1's window into d->X and, with a second chain, chain 2's into d->X1, read at the same place of its own frame:
+ * the chains share the sample clock and the LO, so one CFO and one phase reference serve both. */
+static void win_fft(ofdm_cxdem *d, const double *rx, int pos, int frame_start, double cfo)
+{
+    win_fft_to(d, d->X, rx, pos, frame_start, cfo);
+    if (div_on(d)) win_fft_to(d, d->X1, d->rx1, (long)pos + d->off1, (long)frame_start + d->off1, cfo);
+}
+
+/* Per chain H = (X / sqrt(N)) / ref of a CE or SYNC window. */
+static void div_h(const ofdm_cxdem *d, ofdm_cpx *H, const ofdm_cpx *X, ofdm_real sc)
+{
+    int i;
+    for (i = 0; i < d->O; i++) {
+        H[i].re = X[d->fidx[i]].re * sc / (ofdm_real)d->ref[i];
+        H[i].im = X[d->fidx[i]].im * sc / (ofdm_real)d->ref[i];
+    }
+}
+
+/* The two chains as one, per occupied carrier: z = g (conj(H0) y0 / v0 + conj(H1) y1 / v1) / sqrt(S),
+ * S = |H0|^2 / v0 + |H1|^2 / v1, g = sqrt(the smaller v).  z sees the channel g sqrt(S), real, and noise of
+ * variance g^2 on every carrier, so the one-chain equaliser, pilots, LLRs and erasures run on it unchanged and
+ * |H|^2 / noise is the sum of the chains' ratios: maximum ratio combining.  Selection keeps the chain the
+ * whole band hears better: its weight alone.  MRC leaves out a chain under DIV_DROP of the other's SNR or under
+ * DIV_FLOOR, a dead or unplugged antenna, whose channel estimate is noise and would only add it.  A carrier both
+ * chains lose keeps chain 1's value. */
+#define DIV_DROP  0.1
+#define DIV_FLOOR 0.25
+static void div_fold1(const ofdm_cxdem *d, int i, ofdm_real ar, ofdm_real ai, ofdm_real br, ofdm_real bi,
+                      ofdm_real *zr, ofdm_real *zi)
+{
+    double h0r = d->Hc0[i].re, h0i = d->Hc0[i].im, h1r = d->Hc1[i].re, h1i = d->Hc1[i].im;
+    double w0 = d->use0 ? 1.0 / d->v0 : 0.0, w1 = d->use1 ? 1.0 / d->v1 : 0.0;
+    double S = (h0r * h0r + h0i * h0i) * w0 + (h1r * h1r + h1i * h1i) * w1, k;
+    if (S < 1e-30) { *zr = ar; *zi = ai; return; }
+    k = d->g / sqrt(S);
+    *zr = (ofdm_real)(k * (w0 * (h0r * ar + h0i * ai) + w1 * (h1r * br + h1i * bi)));
+    *zi = (ofdm_real)(k * (w0 * (h0r * ai - h0i * ar) + w1 * (h1r * bi - h1i * br)));
+}
+
+static void div_fold(ofdm_cxdem *d)
+{
+    int i;
+    for (i = 0; i < d->O; i++) {
+        int k = d->fidx[i];
+        ofdm_real zr, zi;
+        div_fold1(d, i, d->X[k].re, d->X[k].im, d->X1[k].re, d->X1[k].im, &zr, &zi);
+        d->X[k].re = zr; d->X[k].im = zi;
+    }
+}
+
+static double div_pow(const ofdm_cpx *H, int O)
+{
+    double a = 0.0;
+    int i;
+    for (i = 0; i < O; i++) a += (double)H[i].re * H[i].re + (double)H[i].im * H[i].im;
+    return O > 0 ? a / O : 0.0;
+}
+
+/* Noise of each chain from its CE against the first SYNC, the same sequence: var(CE - SYNC) / 2 in H units; then
+ * each chain's H is their mean, the selection's pick and the fold's scale follow.  ce_only: no SYNC to compare,
+ * equal noise assumed. */
+static void div_weights(ofdm_cxdem *d, const ofdm_cpx *Hs0, const ofdm_cpx *Hs1)
+{
+    int i;
+    double p0, p1;
+    if (Hs0) {
+        double a0 = 0.0, a1 = 0.0;
+        for (i = 0; i < d->O; i++) {
+            double r0 = d->Ce0[i].re - Hs0[i].re, i0 = d->Ce0[i].im - Hs0[i].im;
+            double r1 = d->Ce1[i].re - Hs1[i].re, i1 = d->Ce1[i].im - Hs1[i].im;
+            a0 += r0 * r0 + i0 * i0; a1 += r1 * r1 + i1 * i1;
+            d->Hc0[i].re = (ofdm_real)0.5 * (d->Ce0[i].re + Hs0[i].re); d->Hc0[i].im = (ofdm_real)0.5 * (d->Ce0[i].im + Hs0[i].im);
+            d->Hc1[i].re = (ofdm_real)0.5 * (d->Ce1[i].re + Hs1[i].re); d->Hc1[i].im = (ofdm_real)0.5 * (d->Ce1[i].im + Hs1[i].im);
+        }
+        d->v0 = a0 / (2.0 * d->O); d->v1 = a1 / (2.0 * d->O);
+    } else {
+        for (i = 0; i < d->O; i++) { d->Hc0[i] = d->Ce0[i]; d->Hc1[i] = d->Ce1[i]; }
+        d->v0 = d->v1 = 0.0;
+    }
+    p0 = div_pow(d->Hc0, d->O); p1 = div_pow(d->Hc1, d->O);
+    d->use0 = d->use1 = 1;
+    if (d->v0 <= 0.0 || d->v1 <= 0.0) {             /* no SYNC: equal noise, both chains */
+        d->v0 = d->v1 = 1e-3 * (p0 + p1 + 1e-30);
+        d->dsnr0 = d->dsnr1 = -99.0;
+        d->dpick = p1 > p0;
+    } else {
+        /* the mean of two estimates carries v / 2 of noise: take it out of the power before the ratio */
+        double q0 = (p0 - 0.5 * d->v0) / d->v0, q1 = (p1 - 0.5 * d->v1) / d->v1;
+        if (q0 < 1e-6) q0 = 1e-6;
+        if (q1 < 1e-6) q1 = 1e-6;
+        d->dsnr0 = 10.0 * log10(q0); d->dsnr1 = 10.0 * log10(q1);
+        d->dpick = q1 > q0;
+        if (q1 < DIV_FLOOR || q1 < DIV_DROP * q0) d->use1 = 0;
+        if (q0 < DIV_FLOOR || q0 < DIV_DROP * q1) d->use0 = 0;
+        if (!d->use0 && !d->use1) { d->use0 = !d->dpick; d->use1 = d->dpick; }
+    }
+    if (d->v0 < 1e-9 * (p0 + 1e-30)) d->v0 = 1e-9 * (p0 + 1e-30);
+    if (d->v1 < 1e-9 * (p1 + 1e-30)) d->v1 = 1e-9 * (p1 + 1e-30);
+    if (d->div == OFDM_CXDEM_DIV_SELECT) { d->use0 = !d->dpick; d->use1 = d->dpick; }
+    d->g = sqrt(d->use0 && d->use1 ? (d->v0 < d->v1 ? d->v0 : d->v1) : d->use1 ? d->v1 : d->v0);
+}
+
+/* The CE and the first SYNC folded with the final weights: H from their mean, both stored for the re-estimation. */
+static void it_store(ofdm_cxdem *d, int t, int known_all, ofdm_real sc);
+static void div_first_sync(ofdm_cxdem *d, int s, int store, ofdm_real sc)
+{
+    int i;
+    div_h(d, d->S0, d->X, sc);
+    div_h(d, d->S1, d->X1, sc);
+    div_weights(d, d->S0, d->S1);
+    for (i = 0; i < d->O; i++) {              /* folded CE into Ce0, folded SYNC into S0 */
+        ofdm_real cr, ci, yr, yi;
+        div_fold1(d, i, d->Ce0[i].re, d->Ce0[i].im, d->Ce1[i].re, d->Ce1[i].im, &cr, &ci);
+        div_fold1(d, i, d->S0[i].re, d->S0[i].im, d->S1[i].re, d->S1[i].im, &yr, &yi);
+        d->Ce0[i].re = cr; d->Ce0[i].im = ci; d->S0[i].re = yr; d->S0[i].im = yi;
+        d->H[i].re = (ofdm_real)0.5 * (cr + yr); d->H[i].im = (ofdm_real)0.5 * (ci + yi);
+    }
+    if (!store) return;
+    for (i = 0; i < d->O; i++) {
+        d->X[d->fidx[i]].re = d->Ce0[i].re * (ofdm_real)d->ref[i] / sc;
+        d->X[d->fidx[i]].im = d->Ce0[i].im * (ofdm_real)d->ref[i] / sc;
+    }
+    it_store(d, 0, 1, sc);
+    for (i = 0; i < d->O; i++) {
+        d->X[d->fidx[i]].re = d->S0[i].re * (ofdm_real)d->ref[i] / sc;
+        d->X[d->fidx[i]].im = d->S0[i].im * (ofdm_real)d->ref[i] / sc;
+    }
+    it_store(d, 1 + s, 1, sc);
 }
 
 /* H = (X / sqrt(N)) / ref, or the mean with the H already there (blend). */
@@ -476,13 +675,19 @@ static void byte_scores(ofdm_cxdem *d, int data_cnt)
     if (d->nld > 0) avg /= (double)d->nld;
     for (t = 0; t < d->wire_len; t++) d->bscore[t] = 0.0f;
     if (d->fec) {                 /* info bit j -> the cell of its first coded bit */
-        long j, nw = (long)d->wire_len * 8;
+        long j, nw = (long)d->wire_len * 8, pci = 0, ppos = 0;
         for (j = 0; j < nw; j++) {
             long ci = ofdm_cxfec_coded_index(d->fec, j), pos;
             int  sy, cl;
             float v;
             if (ci < 0 || ci >= d->ncod) continue;
-            pos = (long)((ci * (double)d->pstep) - (double)d->ncod * floor((ci * (double)d->pstep) / (double)d->ncod));
+            /* pos = ci * pstep mod ncod, stepped from the last one: ci rises by a few from one bit to the next and no
+               product can overflow */
+            if (ci >= pci && ci - pci < 8) {
+                pos = ppos;
+                for (; pci < ci; pci++) { pos += d->pstep; while (pos >= d->ncod) pos -= d->ncod; }
+            } else pos = (long)((ci * (double)d->pstep) - (double)d->ncod * floor((ci * (double)d->pstep) / (double)d->ncod));
+            pci = ci; ppos = pos;
             sy = (int)(pos / d->bps);
             cl = d->colof[pos % d->bps];
             if (sy >= data_cnt) continue;
@@ -582,7 +787,8 @@ static void decide_sym(ofdm_cxdem *d, double a, double b, ofdm_real sc)
         if ((double)d->hp[col] > CXDEM_H_EPS * CXDEM_H_EPS)
             cdiv(Y.re * sc, Y.im * sc, He.re, He.im, &eqr, &eqi);
         else { eqr = Y.re * sc; eqi = Y.im * sc; }
-        for (kk = 0; kk < np_; kk++) {               /* ascending, strict < */
+        if (bv >= 8) best = sq_slice(pr, pim, bv, (double)eqr, (double)eqi);
+        else for (kk = 0; kk < np_; kk++) {          /* ascending, strict < */
             dr = (double)eqr - pr[kk];
             dq = (double)eqi - pim[kk];
             e2 = dr * dr + dq * dq;
@@ -708,6 +914,60 @@ int ofdm_cxdem_carrier_quality(const ofdm_cxdem *d, double *score, double *hrel)
 
 /* For the symbol decided in d->eqr/eqi/hp/dec: LLRs (inner code), hard bits,
  * cell scores, EVM terms.  *nbits advances past the symbol's bits. */
+/* A table whose points are the full grid of its distinct I and Q levels, each bit set by one axis alone, splits the
+ * max-log search: the nearest point with a bit at b is the nearest I level with it plus the nearest Q level, and as
+ * rounded addition is monotonic in each term that sum is the same double the search over every point finds.  Found
+ * once a table; 8-PSK and any other table keep the search over every point. */
+#define SEP_LV 32
+typedef struct {
+    int    tried, ok, nx, ny;
+    double xs[SEP_LV], ys[SEP_LV];
+    signed char axis[10];                            /* 0: the bit follows I, 1: Q */
+    unsigned char bx[10][SEP_LV];                    /* the bit at each level of its axis */
+} sep_tab;
+static sep_tab SEP[11];
+
+static int lv_find(const double *v, int n, double x) { int i; for (i = 0; i < n; i++) if (v[i] == x) return i; return -1; }
+
+static const sep_tab *sep_get(int bv)
+{
+    sep_tab *t;
+    const double *pr, *pim;
+    const unsigned char *bt;
+    int np_, k, q, ix, iy;
+    unsigned char seen[SEP_LV][SEP_LV];
+    if (bv < 1 || bv > 10) return 0;
+    t = &SEP[bv];
+    if (t->tried) return t->ok ? t : 0;
+    t->tried = 1;
+    if (ofdm_mod_table(bv, &pr, &pim, &bt, &np_) != 0) return 0;
+    for (k = 0; k < np_; k++) {
+        if (lv_find(t->xs, t->nx, pr[k]) < 0) { if (t->nx == SEP_LV) return 0; t->xs[t->nx++] = pr[k]; }
+        if (lv_find(t->ys, t->ny, pim[k]) < 0) { if (t->ny == SEP_LV) return 0; t->ys[t->ny++] = pim[k]; }
+    }
+    if (t->nx * t->ny != np_) return 0;
+    for (ix = 0; ix < SEP_LV; ix++) for (iy = 0; iy < SEP_LV; iy++) seen[ix][iy] = 0;
+    for (q = 0; q < bv; q++) t->axis[q] = -1;
+    for (q = 0; q < bv; q++) {
+        int okx = 1, oky = 1;
+        signed char vx[SEP_LV], vy[SEP_LV];
+        for (k = 0; k < SEP_LV; k++) vx[k] = vy[k] = -1;
+        for (k = 0; k < np_; k++) {
+            int b = bt[k * bv + q];
+            ix = lv_find(t->xs, t->nx, pr[k]); iy = lv_find(t->ys, t->ny, pim[k]);
+            seen[ix][iy] = 1;
+            if (vx[ix] < 0) vx[ix] = (signed char)b; else if (vx[ix] != b) okx = 0;
+            if (vy[iy] < 0) vy[iy] = (signed char)b; else if (vy[iy] != b) oky = 0;
+        }
+        if (okx) { t->axis[q] = 0; for (ix = 0; ix < t->nx; ix++) t->bx[q][ix] = (unsigned char)vx[ix]; }
+        else if (oky) { t->axis[q] = 1; for (iy = 0; iy < t->ny; iy++) t->bx[q][iy] = (unsigned char)vy[iy]; }
+        else return 0;
+    }
+    for (ix = 0; ix < t->nx; ix++) for (iy = 0; iy < t->ny; iy++) if (!seen[ix][iy]) return 0;
+    t->ok = 1;
+    return t;
+}
+
 static int emit_cells(ofdm_cxdem *d, int data_cnt, int *nbits, double *err, double *ref)
 {
     int col, cnt = 0;
@@ -716,12 +976,31 @@ static int emit_cells(ofdm_cxdem *d, int data_cnt, int *nbits, double *err, doub
         const unsigned char *bt;
         int bv = d->bpb[d->ld[col]], np_, kk, best = d->dec[col];
         double dr, dq, bestd, r2;
+        const sep_tab *sp;
         ofdm_mod_table(bv, &pr, &pim, &bt, &np_);
         dr = (double)d->eqr[col] - pr[best];
         dq = (double)d->eqi[col] - pim[best];
         bestd = dr * dr + dq * dq;
-        if (d->fec) {                                /* max-log LLRs, |He|^2 weighted */
-            double m0[6], m1[6];
+        if (d->fec && (sp = sep_get(bv)) != 0) {     /* max-log LLRs, |He|^2 weighted, an axis at a time */
+            double m0[10], m1[10], dI[SEP_LV], dQ[SEP_LV], aI = 1e30, aQ = 1e30;
+            int l;
+            for (l = 0; l < sp->nx; l++) { dr = (double)d->eqr[col] - sp->xs[l]; dI[l] = dr * dr; if (dI[l] < aI) aI = dI[l]; }
+            for (l = 0; l < sp->ny; l++) { dq = (double)d->eqi[col] - sp->ys[l]; dQ[l] = dq * dq; if (dQ[l] < aQ) aQ = dQ[l]; }
+            for (kk = 0; kk < bv; kk++) {
+                const double *dv = sp->axis[kk] ? dQ : dI;
+                int nl = sp->axis[kk] ? sp->ny : sp->nx;
+                double b0 = 1e30, b1 = 1e30;
+                for (l = 0; l < nl; l++) {
+                    if (sp->bx[kk][l]) { if (dv[l] < b1) b1 = dv[l]; }
+                    else if (dv[l] < b0) b0 = dv[l];
+                }
+                m0[kk] = sp->axis[kk] ? aI + b0 : b0 + aQ;   /* dr * dr + dq * dq, in that order */
+                m1[kk] = sp->axis[kk] ? aI + b1 : b1 + aQ;
+            }
+            for (kk = 0; kk < bv; kk++)
+                d->llr[*nbits + kk] = (float)((double)d->hp[col] * (m1[kk] - m0[kk]));
+        } else if (d->fec) {                         /* max-log LLRs, |He|^2 weighted */
+            double m0[10], m1[10];
             for (kk = 0; kk < bv; kk++) { m0[kk] = 1e30; m1[kk] = 1e30; }
             for (kk = 0; kk < np_; kk++) {
                 int q;
@@ -877,6 +1156,7 @@ static int iter_pass(ofdm_cxdem *d, int *data_cnt_out)
                 cdiv(Y[i].re, Y[i].im, hr, hi, &eqr, &eqi);
             else { eqr = Y[i].re; eqi = Y[i].im; }
             ofdm_mod_table(bv, &pr, &pim, 0, &np_);
+            if (bv >= 8) best = sq_slice(pr, pim, bv, (double)eqr, (double)eqi), np_ = 0;
             for (kk = 0; kk < np_; kk++) {
                 dr = (double)eqr - pr[kk];
                 dq = (double)eqi - pim[kk];
@@ -914,9 +1194,350 @@ static void it_store(ofdm_cxdem *d, int t, int known_all, ofdm_real sc)
     }
 }
 
-int ofdm_cxdem_frame(ofdm_cxdem *d, const double *rx_iq, int n, int frame_start,
-                     double cfo, unsigned char *chunk_out, int out_cap,
-                     ofdm_cxdem_out *info)
+/* Transmit diversity, ntx 2: the body after the SC preamble, Alamouti decoded on one RX chain, or two with the
+ * second chain in d->X1.  Per RX chain r, Ha is TX chain 1's channel and Hb TX chain 2's, its cyclic delay included.
+ * The CE is Ha + Hb; SYNC j is Ha + sj Hb, sj = (-1)^(j+1), so a SYNC Z and the one before it, or the CE, P give
+ * Ha = (Z + P) / 2 and Hb = sj (Z - P) / 2.  After each pair Ha, Hb and P are turned by the phase the pair's B measured
+ * against them, so a residual CFO between two SYNCs does not mix the two channels.
+ * A data symbol's pilots see Ha + Hb, which gives its phase a + b * bin on the RX chain the two TX chains reach the
+ * stronger, cpe_ramp's estimate refined by a line through every pilot; every RX chain is derotated by it, since they
+ * share the LO.  The first of a pair waits in Q; with the
+ * second, per carrier and RX chain, q = Ha A + Hb B and y = -Ha conj(B) + Hb conj(A), so
+ *     sum_r w_r (conj(Ha) q + Hb conj(y)) = G A,   sum_r w_r (conj(Hb) q - Ha conj(y)) = G B,
+ *     G = sum_r w_r (|Ha|^2 + |Hb|^2).
+ * Each becomes a one-chain symbol for the decider with H = sqrt(G) and noise as one chain's, so LLRs and erasures
+ * read G as they read |H|^2.  An RX chain under STBC_DROP of the other's power is left out; equal noise on the RX
+ * chains is assumed.  With TRACK_H, every cell of a pair both of whose points were decided reliably gives Ha and
+ * Hb exactly, and each moves toward it by CXDEM_TRACK_MU.  With TRACK_PILOTS the pair is decided once, each slot's
+ * phase is refit from every cell decided under CXDEM_DD_R against what the channels predict, and the pair is folded
+ * and decided again: the pilots alone leave a slope error that the conjugated cells turn into crosstalk between A
+ * and B.  The decoder-aided re-estimation does not run here. */
+#define STBC_DROP 0.1
+/* Each estimate from a CE or SYNC pair is smoothed over the carriers within STBC_SMOOTH bins, after its mean phase
+ * slope across bins, the delay of its strongest paths, is taken out and before it is put back: two channels from
+ * two symbols carry twice the noise of one, and the smoothing wins that back while the delay spread stays small
+ * against n_fft. */
+#define STBC_SMOOTH 2
+/* The decision-directed refit leaves out a cell whose residual angle is over this many radians: a wrong decision. */
+#define STBC_DD_MAXPH 0.8
+static void stbc_smooth(ofdm_cxdem *d, ofdm_cpx *H, ofdm_cpx *tmp)
+{
+    int i, j, lo = 0;
+    double ar = 0.0, ai = 0.0, th;
+    for (i = 0; i + 1 < d->O; i++) {
+        if (d->sbin[i + 1] - d->sbin[i] != 1) continue;
+        ar += (double)H[i].re * H[i + 1].re + (double)H[i].im * H[i + 1].im;     /* conj(H[i]) H[i+1] */
+        ai += (double)H[i].re * H[i + 1].im - (double)H[i].im * H[i + 1].re;
+    }
+    th = (ar != 0.0 || ai != 0.0) ? atan2(ai, ar) : 0.0;
+    for (i = 0; i < d->O; i++) {
+        double c = cos(th * d->sbin[i]), sn = -sin(th * d->sbin[i]);
+        tmp[i].re = (ofdm_real)(H[i].re * c - H[i].im * sn);
+        tmp[i].im = (ofdm_real)(H[i].re * sn + H[i].im * c);
+    }
+    for (i = 0; i < d->O; i++) {
+        double sr = 0.0, si = 0.0, c, sn;
+        int cnt = 0;
+        while (d->sbin[lo] < d->sbin[i] - STBC_SMOOTH) lo++;
+        for (j = lo; j < d->O && d->sbin[j] <= d->sbin[i] + STBC_SMOOTH; j++) { sr += tmp[j].re; si += tmp[j].im; cnt++; }
+        sr /= cnt; si /= cnt;
+        c = cos(th * d->sbin[i]); sn = sin(th * d->sbin[i]);
+        H[i].re = (ofdm_real)(sr * c - si * sn);
+        H[i].im = (ofdm_real)(sr * sn + si * c);
+    }
+}
+static void stbc_pow(ofdm_cxdem *d, int nr, double *pw, int *use)
+{
+    int r, i;
+    double pa = 0.0, pb = 0.0;
+    for (r = 0; r < nr; r++) {
+        double ar = 0.0, br = 0.0;
+        for (i = 0; i < d->O; i++) {
+            ar += (double)d->Ha[r][i].re * d->Ha[r][i].re + (double)d->Ha[r][i].im * d->Ha[r][i].im;
+            br += (double)d->Hb[r][i].re * d->Hb[r][i].re + (double)d->Hb[r][i].im * d->Hb[r][i].im;
+        }
+        ar /= d->O; br /= d->O;
+        pw[r] = ar + br; pa += ar; pb += br;
+        use[r] = 1;
+    }
+    if (nr == 2) {
+        if (pw[1] < STBC_DROP * pw[0]) use[1] = 0;
+        else if (pw[0] < STBC_DROP * pw[1]) use[0] = 0;
+    }
+    d->p1db = pa > 1e-30 ? 10.0 * log10(pa) : -99.0;
+    d->p2db = pb > 1e-30 ? 10.0 * log10(pb) : -99.0;
+}
+
+/* The pair in Q and Yb folded: A as a one-chain symbol into d->X, B into Sb, d->H = sqrt(G). */
+static void stbc_fold(ofdm_cxdem *d, int nr, const int *use, ofdm_real sc)
+{
+    int i, r;
+    for (i = 0; i < d->O; i++) {
+        double ar_ = 0.0, ai_ = 0.0, br_ = 0.0, bi_ = 0.0, G = 0.0, g;
+        for (r = 0; r < nr; r++) {
+            double yr = d->Yb[r][i].re, yi = d->Yb[r][i].im, qr = d->Q[r][i].re, qi = d->Q[r][i].im;
+            double h1r = d->Ha[r][i].re, h1i = d->Ha[r][i].im, h2r = d->Hb[r][i].re, h2i = d->Hb[r][i].im;
+            if (!use[r]) continue;
+            /* conj(Ha) q + Hb conj(y) */
+            ar_ += h1r * qr + h1i * qi + h2r * yr + h2i * yi;
+            ai_ += h1r * qi - h1i * qr + h2i * yr - h2r * yi;
+            /* conj(Hb) q - Ha conj(y) */
+            br_ += h2r * qr + h2i * qi - (h1r * yr + h1i * yi);
+            bi_ += h2r * qi - h2i * qr - (h1i * yr - h1r * yi);
+            G += h1r * h1r + h1i * h1i + h2r * h2r + h2i * h2i;
+        }
+        g = sqrt(G);
+        d->H[i].re = (ofdm_real)g; d->H[i].im = 0;
+        if (g > 1e-15) { ar_ /= g; ai_ /= g; br_ /= g; bi_ /= g; }
+        else ar_ = ai_ = br_ = bi_ = 0.0;
+        d->X[d->fidx[i]].re = (ofdm_real)(ar_ / sc); d->X[d->fidx[i]].im = (ofdm_real)(ai_ / sc);
+        d->Sb[i].re = (ofdm_real)br_; d->Sb[i].im = (ofdm_real)bi_;
+    }
+}
+
+/* The decisions of the symbol just decided into S, 0 on every cell whose score is over rmax. */
+static void stbc_keep(ofdm_cxdem *d, ofdm_cpx *S, double rmax)
+{
+    int i, col;
+    for (i = 0; i < d->O; i++) { S[i].re = 0; S[i].im = 0; }
+    for (col = 0; col < d->nld; col++) {
+        const double *pr, *pim;
+        int ii = d->didx[d->ld[col]], bv = d->bpb[d->ld[col]], np_, kk = d->dec[col];
+        double dr, dq;
+        ofdm_mod_table(bv, &pr, &pim, 0, &np_);
+        dr = (double)d->eqr[col] - pr[kk];
+        dq = (double)d->eqi[col] - pim[kk];
+        if ((dr * dr + dq * dq) / (0.25 * d->dmin2[bv]) > rmax) continue;
+        S[ii].re = (ofdm_real)pr[kk]; S[ii].im = (ofdm_real)pim[kk];
+    }
+}
+
+/* Slot 0 or 1 of the pair against what the decisions Sa, Sb and the channels predict for it, q = Ha A + Hb B or
+ * y = -Ha conj(B) + Hb conj(A): the phase left as da + db * bin, a least-squares line weighted by |pred|^2 through
+ * every cell both decisions hold, then taken out of Q or Yb.  0 when fewer than 8 cells hold both. */
+static int stbc_dd(ofdm_cxdem *d, int nr, const int *use, int slot)
+{
+    int i, r, n = 0;
+    double db = 0.0, da = 0.0;
+    for (i = 0; i < d->O; i++) {
+        double zr = 0.0, zi = 0.0, Ar = d->Sa[i].re, Ai = d->Sa[i].im, Br = d->Sb[i].re, Bi = d->Sb[i].im;
+        d->Zt[i].re = 0; d->Zt[i].im = 0;
+        if ((Ar == 0 && Ai == 0) || (Br == 0 && Bi == 0)) continue;
+        for (r = 0; r < nr; r++) {
+            double h1r = d->Ha[r][i].re, h1i = d->Ha[r][i].im, h2r = d->Hb[r][i].re, h2i = d->Hb[r][i].im;
+            double pr_, pi_, or_, oi_;
+            if (!use[r]) continue;
+            if (slot == 0) {
+                pr_ = h1r * Ar - h1i * Ai + h2r * Br - h2i * Bi;
+                pi_ = h1r * Ai + h1i * Ar + h2r * Bi + h2i * Br;
+                or_ = d->Q[r][i].re; oi_ = d->Q[r][i].im;
+            } else {
+                pr_ = -(h1r * Br + h1i * Bi) + h2r * Ar + h2i * Ai;
+                pi_ = -(h1i * Br - h1r * Bi) + h2i * Ar - h2r * Ai;
+                or_ = d->Yb[r][i].re; oi_ = d->Yb[r][i].im;
+            }
+            zr += or_ * pr_ + oi_ * pi_;             /* obs conj(pred) */
+            zi += oi_ * pr_ - or_ * pi_;
+        }
+        d->Zt[i].re = (ofdm_real)zr; d->Zt[i].im = (ofdm_real)zi;
+        n++;
+    }
+    if (n < 8) return 0;
+    {   /* weighted least squares of the residual angle on bin: the pilots took out all but a small remainder */
+        double sw = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0, den;
+        for (i = 0; i < d->O; i++) {
+            double zr = d->Zt[i].re, zi = d->Zt[i].im, w = sqrt(zr * zr + zi * zi), ph, xb = (double)d->sbin[i];
+            if (w <= 0.0) continue;
+            ph = atan2(zi, zr);
+            if (fabs(ph) > STBC_DD_MAXPH) continue;
+            sw += w; sx += w * xb; sy += w * ph; sxx += w * xb * xb; sxy += w * xb * ph;
+        }
+        den = sw * sxx - sx * sx;
+        if (sw <= 0.0 || den <= 0.0) return 0;
+        db = (sw * sxy - sx * sy) / den;
+        da = (sy - db * sx) / sw;
+    }
+    for (r = 0; r < nr; r++) {
+        ofdm_cpx *Y = slot ? d->Yb[r] : d->Q[r];
+        for (i = 0; i < d->O; i++) {
+            double ph = -(da + db * d->sbin[i]), c = cos(ph), sn = sin(ph), yr = Y[i].re, yi = Y[i].im;
+            Y[i].re = (ofdm_real)(yr * c - yi * sn);
+            Y[i].im = (ofdm_real)(yr * sn + yi * c);
+        }
+    }
+    return 1;
+}
+
+/* The pilots' phase after cpe_ramp's a + b * bin, refined by a least-squares line weighted by |H|^2 through every
+ * pilot's residual angle: across the whole band the slope is far better held than from neighbouring pilots. */
+static void stbc_pilot_ls(ofdm_cxdem *d, double *a, double *b)
+{
+    int j;
+    double sw = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0, den;
+    for (j = 0; j < d->np; j++) {
+        double rr, ri, w, xb = (double)d->sbin[d->pilots[j]], ph, c, sn;
+        if (!pilot_resid(d, d->pilots[j], &rr, &ri, &w)) continue;
+        ph = *a + *b * xb; c = cos(ph); sn = -sin(ph);
+        ph = atan2(rr * sn + ri * c, rr * c - ri * sn);
+        if (fabs(ph) > STBC_DD_MAXPH) continue;
+        sw += w; sx += w * xb; sy += w * ph; sxx += w * xb * xb; sxy += w * xb * ph;
+    }
+    den = sw * sxx - sx * sx;
+    if (sw <= 0.0 || den <= 0.0) return;
+    {
+        double db = (sw * sxy - sx * sy) / den;
+        *a += (sy - db * sx) / sw;
+        *b += db;
+    }
+}
+
+/* Ha, Hb and the held SYNC of every RX chain turned by a + b * bin: the phase a pair measured against them, so they
+ * describe the channel as it is now and the next SYNC pairs with a held one on the same phase. */
+static void stbc_turn(ofdm_cxdem *d, int nr, double a, double b)
+{
+    int i, r;
+    for (i = 0; i < d->O; i++) {
+        double ph = a + b * (double)d->sbin[i], c = cos(ph), sn = sin(ph);
+        for (r = 0; r < nr; r++) {
+            ofdm_cpx *A[3];
+            int k;
+            A[0] = &d->Ha[r][i]; A[1] = &d->Hb[r][i]; A[2] = &d->Pv[r][i];
+            for (k = 0; k < 3; k++) {
+                double xr = A[k]->re, xi = A[k]->im;
+                A[k]->re = (ofdm_real)(xr * c - xi * sn);
+                A[k]->im = (ofdm_real)(xr * sn + xi * c);
+            }
+        }
+    }
+}
+
+static int stbc_body(ofdm_cxdem *d, const double *rx, int frame_start, double cfo, ofdm_real sc,
+                     int *nbits, int *data_cnt, double *evm_acc)
+{
+    int    nr = div_on(d) ? 2 : 1, r, s, i, pos, have_a = 0, use[2] = { 1, 1 }, rb = 0, nsync = 0;
+    double pw[2] = { 0.0, 0.0 };
+
+    pos = frame_start + d->SS;                       /* the CE */
+    win_fft(d, rx, pos, frame_start, cfo);
+    for (r = 0; r < nr; r++) div_h(d, d->Pv[r], r ? d->X1 : d->X, sc);
+    d->a_prev = d->b_prev = 0.0;
+    pos += d->SS;
+
+    for (s = 0; s < d->ds + d->n_syncs; s++, pos += d->SS) {
+        double a, b, err, ref;
+        int    cnt, v;
+        win_fft(d, rx, pos, frame_start, cfo);
+        if (is_sync(d, s)) {
+            double sj = (nsync++ & 1) ? 1.0 : -1.0;
+            for (r = 0; r < nr; r++) {
+                const ofdm_cpx *X = r ? d->X1 : d->X;
+                for (i = 0; i < d->O; i++) {
+                    ofdm_real zr = X[d->fidx[i]].re * sc / (ofdm_real)d->ref[i];
+                    ofdm_real zi = X[d->fidx[i]].im * sc / (ofdm_real)d->ref[i];
+                    ofdm_cpx  P = d->Pv[r][i];
+                    d->Ha[r][i].re = (ofdm_real)0.5 * (zr + P.re);
+                    d->Ha[r][i].im = (ofdm_real)0.5 * (zi + P.im);
+                    d->Hb[r][i].re = (ofdm_real)(0.5 * sj) * (zr - P.re);
+                    d->Hb[r][i].im = (ofdm_real)(0.5 * sj) * (zi - P.im);
+                    d->Pv[r][i].re = zr; d->Pv[r][i].im = zi;
+                }
+                stbc_smooth(d, d->Ha[r], d->Sa);
+                stbc_smooth(d, d->Hb[r], d->Sa);
+            }
+            stbc_pow(d, nr, pw, use);
+            rb = nr == 2 && use[1] && (!use[0] || pw[1] > pw[0]);
+            continue;
+        }
+        /* the phase from the stronger RX chain's pilots against Ha + Hb */
+        for (i = 0; i < d->O; i++) {
+            d->H[i].re = d->Ha[rb][i].re + d->Hb[rb][i].re;
+            d->H[i].im = d->Ha[rb][i].im + d->Hb[rb][i].im;
+        }
+        if (rb) { ofdm_cpx *t = d->X; d->X = d->X1; d->X1 = t; }
+        cpe_ramp(d, &a, &b);
+        stbc_pilot_ls(d, &a, &b);
+        if (rb) { ofdm_cpx *t = d->X; d->X = d->X1; d->X1 = t; }
+        if ((d->track & OFDM_CXDEM_TRACK_PILOTS) && d->coh < CXDEM_PILOT_COH) {
+            a = d->a_prev; b = d->b_prev;
+            d->n_pilot_fallback++;
+        }
+        d->a_prev = a; d->b_prev = b;
+        if (!have_a) {                               /* A: derotated into Q, decoded with B */
+            for (r = 0; r < nr; r++) {
+                const ofdm_cpx *X = r ? d->X1 : d->X;
+                for (i = 0; i < d->O; i++) {
+                    double ph = -(a + b * (double)d->sbin[i]), cs = cos(ph), sn = sin(ph);
+                    double xr = X[d->fidx[i]].re * sc, xi = X[d->fidx[i]].im * sc;
+                    d->Q[r][i].re = (ofdm_real)(xr * cs - xi * sn);
+                    d->Q[r][i].im = (ofdm_real)(xr * sn + xi * cs);
+                }
+            }
+            have_a = 1;
+            continue;
+        }
+        have_a = 0;
+        for (r = 0; r < nr; r++) {                   /* B derotated into Yb */
+            const ofdm_cpx *X = r ? d->X1 : d->X;
+            for (i = 0; i < d->O; i++) {
+                double ph = -(a + b * (double)d->sbin[i]), cs = cos(ph), sn = sin(ph);
+                double xr = X[d->fidx[i]].re * sc, xi = X[d->fidx[i]].im * sc;
+                d->Yb[r][i].re = (ofdm_real)(xr * cs - xi * sn);
+                d->Yb[r][i].im = (ofdm_real)(xr * sn + xi * cs);
+            }
+        }
+        stbc_fold(d, nr, use, sc);
+        if (d->track & OFDM_CXDEM_TRACK_PILOTS) {    /* decision-directed phase of each slot, then fold again */
+            decide_sym(d, 0.0, 0.0, sc);
+            stbc_keep(d, d->Sa, CXDEM_DD_R);
+            for (i = 0; i < d->O; i++) {
+                d->X[d->fidx[i]].re = d->Sb[i].re / sc; d->X[d->fidx[i]].im = d->Sb[i].im / sc;
+            }
+            decide_sym(d, 0.0, 0.0, sc);
+            stbc_keep(d, d->Sb, CXDEM_DD_R);
+            stbc_dd(d, nr, use, 0);
+            stbc_dd(d, nr, use, 1);
+            stbc_fold(d, nr, use, sc);
+        }
+        for (v = 0; v < 2; v++) {
+            ofdm_cpx *S = v ? d->Sb : d->Sa;
+            if (v) for (i = 0; i < d->O; i++) {
+                d->X[d->fidx[i]].re = d->Sb[i].re / sc; d->X[d->fidx[i]].im = d->Sb[i].im / sc;
+            }
+            err = ref = 0.0;
+            decide_sym(d, 0.0, 0.0, sc);
+            cnt = emit_cells(d, *data_cnt, nbits, &err, &ref);
+            if (cnt > 0) *evm_acc += sqrt((err / cnt) / ((ref / cnt) + CXDEM_REF_EPS));
+            (*data_cnt)++;
+            if (d->track & OFDM_CXDEM_TRACK_H) stbc_keep(d, S, CXDEM_TRACK_R);
+        }
+        if (d->track & OFDM_CXDEM_TRACK_H)           /* q = Ha A + Hb B, y = -Ha conj(B) + Hb conj(A): solved per cell */
+            for (i = 0; i < d->O; i++) {
+                double Ar = d->Sa[i].re, Ai = d->Sa[i].im, Br = d->Sb[i].re, Bi = d->Sb[i].im;
+                double E = Ar * Ar + Ai * Ai + Br * Br + Bi * Bi, mu = CXDEM_TRACK_MU;
+                if (Ar * Ar + Ai * Ai <= 0.0 || Br * Br + Bi * Bi <= 0.0) continue;
+                for (r = 0; r < nr; r++) {
+                    double qr = d->Q[r][i].re, qi = d->Q[r][i].im, yr = d->Yb[r][i].re, yi = d->Yb[r][i].im;
+                    /* Ha = (conj(A) q - B y) / E, Hb = (conj(B) q + A y) / E */
+                    double har = (Ar * qr + Ai * qi - (Br * yr - Bi * yi)) / E;
+                    double hai = (Ar * qi - Ai * qr - (Br * yi + Bi * yr)) / E;
+                    double hbr = (Br * qr + Bi * qi + (Ar * yr - Ai * yi)) / E;
+                    double hbi = (Br * qi - Bi * qr + (Ar * yi + Ai * yr)) / E;
+                    d->Ha[r][i].re = (ofdm_real)((1.0 - mu) * d->Ha[r][i].re + mu * har);
+                    d->Ha[r][i].im = (ofdm_real)((1.0 - mu) * d->Ha[r][i].im + mu * hai);
+                    d->Hb[r][i].re = (ofdm_real)((1.0 - mu) * d->Hb[r][i].re + mu * hbr);
+                    d->Hb[r][i].im = (ofdm_real)((1.0 - mu) * d->Hb[r][i].im + mu * hbi);
+                }
+            }
+        stbc_turn(d, nr, a, b);
+        d->a_prev = d->b_prev = 0.0;                 /* the fallback phase is now relative to the turned channels */
+    }
+    d->slast = 1;
+    return 0;
+}
+
+static int frame_core(ofdm_cxdem *d, const double *rx_iq, int n, int frame_start,
+                      double cfo, unsigned char *chunk_out, int out_cap,
+                      ofdm_cxdem_out *info)
 {
     const ofdm_cfg *c;
     int    pos, s, i, t, nbits = 0, data_cnt = 0, rc, errata = 0, store;
@@ -933,13 +1554,29 @@ int ofdm_cxdem_frame(ofdm_cxdem *d, const double *rx_iq, int n, int frame_start,
     info->erased = 0;
     d->erased = 0;
     d->it_used = 0;
-    store = d->it_passes > 0 && d->fec;
+    store = d->it_passes > 0 && d->fec && d->ntx == 1;
+    d->slast = 0;
     for (i = 0; i < d->nld; i++) { d->cmean[i] = 0.0; d->chpow[i] = 0.0; }
 
+    if (d->ntx == 2) {
+        stbc_body(d, rx_iq, frame_start, cfo, sc, &nbits, &data_cnt, &evm_acc);
+        goto decode;
+    }
     pos = frame_start + d->SS;                       /* skip the SC preamble */
     win_fft(d, rx_iq, pos, frame_start, cfo);
-    estimate_h(d, 0);
-    if (store) it_store(d, 0, 1, sc);
+    if (div_on(d)) {                                 /* per chain; folded at the first SYNC, or now without one */
+        div_h(d, d->Ce0, d->X, sc);
+        div_h(d, d->Ce1, d->X1, sc);
+        if (!is_sync(d, 0)) {
+            div_weights(d, 0, 0);
+            div_fold(d);
+            estimate_h(d, 0);
+            if (store) it_store(d, 0, 1, sc);
+        }
+    } else {
+        estimate_h(d, 0);
+        if (store) it_store(d, 0, 1, sc);
+    }
     d->a_prev = d->b_prev = 0.0;
     pos += d->SS;
 
@@ -950,10 +1587,17 @@ int ofdm_cxdem_frame(ofdm_cxdem *d, const double *rx_iq, int n, int frame_start,
         win_fft(d, rx_iq, pos, frame_start, cfo);
         /* SYNC at every (sync_period+1)-th body index after the CE */
         if (is_sync(d, s)) {
+            if (div_on(d)) {
+                if (s == 0) { div_first_sync(d, s, store, sc); continue; }
+                div_h(d, d->Hc0, d->X, sc);          /* a later SYNC replaces each chain's H, noise kept */
+                div_h(d, d->Hc1, d->X1, sc);
+                div_fold(d);
+            }
             if (store) it_store(d, 1 + s, 1, sc);
             estimate_h(d, s == 0);
             continue;
         }
+        if (div_on(d)) div_fold(d);
         if (store) it_store(d, 1 + s, 0, sc);
         /* SIGN, as ofdm_dem: the residual has angle +phase, so H_eff =
          * H e^{+j phase} divides it out. */
@@ -977,6 +1621,7 @@ int ofdm_cxdem_frame(ofdm_cxdem *d, const double *rx_iq, int n, int frame_start,
         if (cnt > 0) evm_acc += sqrt((err / cnt) / ((ref / cnt) + CXDEM_REF_EPS));
         data_cnt++;
     }
+decode:
     if (data_cnt == 0) return -3;
 
     if (d->fec) {
@@ -1018,4 +1663,76 @@ int ofdm_cxdem_frame(ofdm_cxdem *d, const double *rx_iq, int n, int frame_start,
     info->seq    = seq;
     info->errata = errata;
     return 0;
+}
+
+int ofdm_cxdem_frame(ofdm_cxdem *d, const double *rx_iq, int n, int frame_start,
+                     double cfo, unsigned char *chunk_out, int out_cap,
+                     ofdm_cxdem_out *info)
+{
+    return ofdm_cxdem_frame_div(d, rx_iq, n, frame_start, 0, 0, 0, cfo, chunk_out, out_cap, info);
+}
+
+int ofdm_cxdem_frame_div(ofdm_cxdem *d, const double *rx_iq, int n, int frame_start,
+                         const double *rx1_iq, long n1, long start1, double cfo,
+                         unsigned char *chunk_out, int out_cap, ofdm_cxdem_out *info)
+{
+    int rc;
+    if (!d) return -1;
+    d->rx1 = 0;
+    d->dlast = 0;
+    if (rx1_iq && d->div != OFDM_CXDEM_DIV_OFF && d->X1 && start1 >= 0
+        && start1 + ofdm_cxdem_frame_samples(d) <= n1 && start1 - frame_start < 0x7FFFFFFFL
+        && start1 - frame_start > -0x7FFFFFFFL) {
+        d->rx1 = rx1_iq;
+        d->n1 = n1;
+        d->off1 = (int)(start1 - frame_start);
+    }
+    rc = frame_core(d, rx_iq, n, frame_start, cfo, chunk_out, out_cap, info);
+    if (d->rx1) { d->dlast = 1; d->ndiv++; }
+    d->rx1 = 0;
+    return rc;
+}
+
+size_t ofdm_cxdem_div_workspace(const ofdm_cxcfg *x)
+{
+    if (!x || x->c.n_fft <= 0 || x->c.n_occupied <= 0) return 0;
+    return al8((size_t)x->c.n_fft * sizeof(ofdm_cpx)) + 6 * al8((size_t)x->c.n_occupied * sizeof(ofdm_cpx));
+}
+
+int ofdm_cxdem_set_diversity(ofdm_cxdem *d, int mode, void *mem, size_t memlen)
+{
+    unsigned char *p = (unsigned char *)mem;
+    if (!d || mode < OFDM_CXDEM_DIV_OFF || mode > OFDM_CXDEM_DIV_SELECT) return -1;
+    if (mode == OFDM_CXDEM_DIV_OFF) { d->div = mode; d->X1 = 0; return 0; }
+    if (!mem || memlen < ofdm_cxdem_div_workspace(&d->x)) return -2;
+    d->X1  = (ofdm_cpx *)p; p += al8((size_t)d->N * sizeof(ofdm_cpx));
+    d->Hc0 = (ofdm_cpx *)p; p += al8((size_t)d->O * sizeof(ofdm_cpx));
+    d->Hc1 = (ofdm_cpx *)p; p += al8((size_t)d->O * sizeof(ofdm_cpx));
+    d->Ce0 = (ofdm_cpx *)p; p += al8((size_t)d->O * sizeof(ofdm_cpx));
+    d->Ce1 = (ofdm_cpx *)p; p += al8((size_t)d->O * sizeof(ofdm_cpx));
+    d->S0  = (ofdm_cpx *)p; p += al8((size_t)d->O * sizeof(ofdm_cpx));
+    d->S1  = (ofdm_cpx *)p;
+    d->div = mode;
+    d->v0 = d->v1 = 1.0; d->g = 1.0; d->dsnr0 = d->dsnr1 = -99.0; d->dpick = 0; d->use0 = d->use1 = 1;
+    return 0;
+}
+
+int ofdm_cxdem_stbc_info(const ofdm_cxdem *d, double *p1_db, double *p2_db)
+{
+    if (!d) return -1;
+    if (p1_db) *p1_db = d->p1db;
+    if (p2_db) *p2_db = d->p2db;
+    return d->slast;
+}
+
+int ofdm_cxdem_ntx(const ofdm_cxdem *d) { return d ? d->ntx : 0; }
+
+int ofdm_cxdem_div_info(const ofdm_cxdem *d, double *snr0_db, double *snr1_db, int *pick, long *frames)
+{
+    if (!d) return -1;
+    if (snr0_db) *snr0_db = d->dsnr0;
+    if (snr1_db) *snr1_db = d->dsnr1;
+    if (pick) *pick = d->dpick;
+    if (frames) *frames = d->ndiv;
+    return d->dlast;
 }

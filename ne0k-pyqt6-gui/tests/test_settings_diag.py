@@ -222,7 +222,8 @@ def test_menus_follow_the_sheet(tmp_path):
         "&Open Settings...", "&Save Settings...", "E&xit"]
     assert [a.text() for a in menu("&Settings").actions()] == [
         "Output Device...", "Modem...", "CSS...", "OFDM...", "Mesh...", "Hub && Spoke...", "Broadcast...",
-        "Scheduled Carriers...", "Ident...", "Serial Port...", "Remote Control...", "Debug && Logging..."]
+        "Scheduled Carriers...", "Ident...", "Serial Port...", "Remote Control...", "Debug && Logging...",
+        "Voice..."]
     w.close()
 
 
@@ -232,7 +233,7 @@ def test_dialog_has_the_pages_and_opens_on_the_requested_one(tmp_path):
     dlg = SettingsDialog(w.app, w, "diag", io=w.io)
     assert [dlg.tabs.tabText(i) for i in range(dlg.tabs.count())] == [
         "Output Device", "Modem", "CSS", "OFDM", "Mesh", "Hub && Spoke", "Broadcast", "Scheduled Carriers",
-        "Ident", "Serial Port", "Remote Control", "Debug && Logging", "RF / TX Rules"]
+        "Ident", "Serial Port", "Remote Control", "Debug && Logging", "Voice", "RF / TX Rules"]
     assert dlg.tabs.tabText(dlg.tabs.currentIndex()) == "Debug && Logging"
     assert {"wav_rx", "wav_tx", "detail", "log_serial"} <= set(dlg.pages["diag"].w)
     assert "link_path" in dlg.pages["serial"].w
@@ -335,14 +336,14 @@ def test_moved_settings_follow_their_new_home(tmp_path):
     assert not {"mode", "role", "sender", "keyup_lead_s"} & set(dlg.pages["ofdm"].w)
     assert "Link" not in {d["group"] for d in describe(OfdmConfig) if d["name"] in dlg.pages["ofdm"].w}
     mode_rows = [d["name"] for d in describe(type(w.app.general)) if d["group"] == "Mode"]
-    assert mode_rows[:6] == ["modem", "channel", "topology", "link_type", "role", "sender"]
+    assert mode_rows[:7] == ["phy", "modem", "channel", "topology", "link_type", "role", "sender"]
     o, g = dlg.pages["output"].w, dlg.pages["general"].w
     o["sample_rate"].setCurrentIndex(o["sample_rate"].findData(44100))
     g["channel"].setCurrentIndex(g["channel"].findData("acoustic"))
     dlg.apply(); w._after_settings()
     assert (w.app.css.fs, w.app.ofdm.fs, w.app.ofdm.channel, w.session.rate) == (44100, 44100, "acoustic", 44100)
     w._restart_link()
-    assert w.session.keyup_tone is True                    # the tone is its own setting now, not the channel's
+    assert w.session.keyup_tone is w.app.general.keyup_tone is False   # the tone is its own setting, not the channel's
     w.app.output.io_type = "gnuradio"; w._apply_view_settings()
     assert (w.app.css.fs, w.session.rate) == (48000, 48000)  # the medium runs at 48000 whatever the audio rate
     w.close()

@@ -3,7 +3,7 @@
 /* bench_css.c -- can this CPU run the CSS modem in real time?  C encode -> AWGN -> css_pll decode, streamed.
  *
  * Encode is css_encoder.encode()'s layout in C (lead silence, per-frame training + Barker preamble, frame body from
- * css_enc_inner / css_enc_bits, 3-cycle raised-cosine edge taper, tail), generated one block at a time so a 3-minute
+ * css_enc_inner / css_enc_bits, 3-cycle raised-cosine edge taper, tail), generated one block at a time so a long
  * transmission never sits in memory.  Decode is css_pll (the C port of css_decoder.decode(), the whole receiver:
  * whitening, MF, timing PLL, preamble detector, retro timing, CRC-anchored shift search), configured from
  * css_bench_tab.h, which gen_css_bench.py writes from the Python reference.  Times are wall clock around each side.
@@ -98,7 +98,16 @@ static void cb_on_symbol(void *u, const css_pll_sym *y)
     }
 }
 
-/* dur_s picks the geometry (nearest table entry); frames 1..CB_MAX_FRAMES; snr_db over the chirp RMS, full band */
+/* the table's own plan in words, for Help > Calibrate: symbol length, frames x chunk, seconds of audio, rate; the
+ * dialog shows 38 characters */
+void rk_css_bench_desc(char *s)
+{
+    const cssb_geom *g = &cssb_geoms[0];
+    sprintf(s, "sym %.2f s %dx%d B %.1f s %g kHz 10dB", g->dur, g->frames, CSSB_CHUNK, (double)g->nref / CSSB_FS, CSSB_FS / 1000.0);
+}
+
+/* dur_s picks the geometry, nearest table entry; frames 1..CB_MAX_FRAMES, below 1 the table's count; snr_db over the
+ * chirp RMS, full band */
 int rk_css_bench(double dur_s, int frames, double snr_db, int trace, void (*out)(const char *))
 {
     static cb_state s;
@@ -117,7 +126,7 @@ int rk_css_bench(double dur_s, int frames, double snr_db, int trace, void (*out)
     cb_tick c0, c1;
 
     for (i = 1; i < CSSB_NGEOM; i++) if (fabs(cssb_geoms[i].dur - dur_s) < fabs(g->dur - dur_s)) g = &cssb_geoms[i];
-    if (frames < 1) frames = 3;
+    if (frames < 1) frames = g->frames;
     if (frames > CB_MAX_FRAMES) frames = CB_MAX_FRAMES;
     memset(&s, 0, sizeof s);
     s.trace = trace; s.out = out;
@@ -149,9 +158,9 @@ int rk_css_bench(double dur_s, int frames, double snr_db, int trace, void (*out)
         if (s.nsym + g->train + CSSB_NPRE + eg.frame_symbols > CB_MAX_SYMS) { out("FAIL plan too long"); free(s.up); free(scr); return 1; }
         for (i = 0; i < g->train; i++) s.dir[s.nsym++] = (unsigned char)(i % 2 == 0);
         for (i = 0; i < CSSB_NPRE; i++) s.dir[s.nsym++] = cssb_pre[i];
-        for (i = 0; i < CSSB_CHUNK; i++) {               /* the message, repeated, zero padded at 3 frames like encode() */
+        for (i = 0; i < CSSB_CHUNK; i++) {               /* the message; at the table's frame count zero padded like encode() */
             long at = (long)f * CSSB_CHUNK + i;
-            s.want[f][i] = frames == 3 ? (unsigned char)(at < ml ? msg[at] : 0) : (unsigned char)msg[at % ml];
+            s.want[f][i] = frames == g->frames ? (unsigned char)(at < ml ? msg[at] : 0) : (unsigned char)msg[at % ml];
         }
         if (css_enc_inner(&eg, f & 255, s.want[f], inner) < 0) { out("FAIL css_enc_inner"); free(s.up); free(scr); return 1; }
         nbits = css_enc_bits(&eg, inner, 1 + CSSB_CHUNK + CSSB_CRC, CSSB_DIFF ? cssb_pre[CSSB_NPRE - 1] : 0,
@@ -187,7 +196,7 @@ int rk_css_bench(double dur_s, int frames, double snr_db, int trace, void (*out)
                 cs, sigma, sin(1.0), exp(-1.0), log(3.0), atan2(1.0, 3.0));
         out(m);
     }
-    if (frames == 3 && s.total != g->nref) {
+    if (frames == g->frames && s.total != g->nref) {
         sprintf(m, "WARN encoded %ld samples, Python reference %ld", s.total, g->nref); out(m);
     }
 

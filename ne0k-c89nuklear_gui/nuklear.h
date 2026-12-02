@@ -9826,6 +9826,9 @@ nk_draw_text(struct nk_command_buffer *b, struct nk_rect r,
 
     /* make sure text fits inside bounds */
     text_width = font->width(font->userdata, font->height, string, length);
+#ifdef NK_DRAW_TEXT_HOOK
+    NK_DRAW_TEXT_HOOK(r.x, r.y, r.w, r.h, string, length, text_width);   /* ne0k: the TEXTS audit, before the clamp */
+#endif
     if (text_width > r.w){
         int glyphs = 0;
         float txt_width = (float)text_width;
@@ -22052,7 +22055,8 @@ nk_menu_begin(struct nk_context *ctx, struct nk_window *win,
     is_active = (popup && (win->popup.name == hash) && win->popup.type == NK_PANEL_MENU);
     if ((is_clicked && is_open && !is_active) || (is_open && !is_active) ||
         (!is_open && !is_active && !is_clicked)) return 0;
-    if (!nk_nonblock_begin(ctx, NK_WINDOW_NO_SCROLLBAR, body, header, NK_PANEL_MENU))
+    /* a menu scrolls like a combo when its items need more than size.y; the scrollbar shows only then */
+    if (!nk_nonblock_begin(ctx, 0, body, header, NK_PANEL_MENU))
         return 0;
 
     win->popup.type = NK_PANEL_MENU;

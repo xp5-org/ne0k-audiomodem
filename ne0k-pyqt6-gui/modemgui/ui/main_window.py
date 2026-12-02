@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (QDockWidget, QFileDialog, QMainWindow, QMessageBo
 
 from ..audio import SINK, SOURCE, AudioError, rfhint
 from .. import APP_NAME, __version__, native
-from ..engine import OfdmData, Session
+from ..engine import OfdmData, Session, fpucheck
 from ..engine.diag import Diagnostics
 from ..engine.mesh_node import MeshConfig, MeshNode
 from ..engine.p2p_link import P2pLink
@@ -71,6 +71,7 @@ class _LoggedStatusBar(QStatusBar):
 
 
 class MainWindow(QMainWindow):
+    _link_cal_done = Signal(object)        # Calibrate link worker -> GUI thread: the rows, or the error text
 
     def __init__(self, session: Session | None = None, settings: QSettings | None = None):
         super().__init__()
@@ -99,6 +100,7 @@ class MainWindow(QMainWindow):
         self.session.ident.cfg, self.session.ident.log = self.app.ham, self.diag.log
 
         self.io = IoPanel(self.session, self.settings)
+        self._fpu_check()
         dock = QDockWidget("I/O", self)
         dock.setObjectName("dock-io")
         self.io_dock = dock
@@ -145,6 +147,9 @@ class MainWindow(QMainWindow):
         self._reset_layout()
 
         self.io.power_clicked.connect(self._toggle_power)
+        self.io.calibrate_clicked.connect(self._toggle_link_cal)
+        self._link_cal_done.connect(self._on_link_cal_done)
+        self._link_cal_stop: threading.Event | None = None
         self.bridge.status.connect(self.io.on_status)
         self.bridge.levels.connect(self.io.on_levels)
         self.level_hist: collections.deque = collections.deque(maxlen=200)     # ~10 s of Levels, for INFO / the control port
@@ -476,6 +481,16 @@ class MainWindow(QMainWindow):
         if not self.session.is_open:
             self.statusBar().showMessage("Open audio first.")
             return
+        if self._link_cal_stop is not None:
+            self.statusBar().showMessage("Link calibration is running: stop it first.")
+            return
+        want, dev_iq = self.app.general.phy, bool(self.session.spec.iq)
+        if (want == "complex") != dev_iq:                 # the Modem setting picks the PHY, never the device
+            msg = (f"Modem is {'IQ Complex' if want == 'complex' else 'Simple'} but the open device is "
+                   f"{'I/Q' if dev_iq else 'a real audio channel'}: pick the matching Modem or device (general.phy)")
+            self.diag.log(f"power on refused: {msg}")
+            self.statusBar().showMessage(msg)
+            return
         self.modem_on = True
         self.io.set_powered(True)
         self._show_mode()
@@ -511,6 +526,73 @@ class MainWindow(QMainWindow):
         self._show_mode()
         self.diag.log("modem powered off")
         self.statusBar().showMessage("Modem off.")
+
+    # -- link calibration ------------------------------------------------------
+
+    def _fpu_check(self) -> None:
+        """The start-up FPU check: the log gets the verdict and each failed check, the I/O panel the warning."""
+        res = fpucheck.last()
+        self.diag.header["fpu"] = res.summary
+        self.diag.log(f"fpu check: {res.summary}")
+        for c in res.checks:
+            if not c.ok:
+                self.diag.log(f"fpu check: {c.name} FAILED: {c.detail}")
+        if not res.ok:
+            msg = ("fpu check: WARNING: this CPU or emulator computes wrong floating point results; the modem may "
+                   "decode nothing or garbage")
+            self.diag.log(msg); _echo(msg)
+        self.io.set_fpu(res)
+
+    def _toggle_link_cal(self) -> None:
+        """Calibrate link: engine/linkcal.py at the current OFDM settings and defaults, as CALIBRATE LINK with no
+        arguments; pressed again it stops after the current step."""
+        if self._link_cal_stop is not None:
+            self._link_cal_stop.set()
+            self.statusBar().showMessage("Stopping link calibration...")
+            return
+        if not self.session.is_open or self.modem_on:
+            self.statusBar().showMessage("Link calibration needs the audio open and the modem off.")
+            return
+        from ..engine import linkcal
+        g = self.app.general
+        base = dataclasses.replace(self.app.ofdm, node_id=g.node_id, peer_id=g.peer_id, fs=self.session.spec.rate)
+        stop = self._link_cal_stop = threading.Event()
+        self.io.set_calibrating(True)
+        n = linkcal.ROUNDS
+        self.diag.log(f"link calibration: {n} rounds {linkcal.GAP_S:g} s apart at n_fft {base.n_fft}, role "
+                      f"{linkcal.default_role(base.node_id, base.peer_id)}; press Calibrate link on the peer too")
+        self.statusBar().showMessage(f"Calibrating the link: {n} rounds with the peer, a few minutes.")
+
+        def work():
+            try:
+                res = linkcal.run_pair(self.session, base, log=self.diag.log, stop=stop)
+                self._link_cal_done.emit(linkcal.summary_rows(res) if res else "stopped before the first round")
+            except Exception as ex:                       # a failed run is reported, never left with the button stuck
+                self._link_cal_done.emit(f"{type(ex).__name__}: {ex}")
+        threading.Thread(target=work, name="modemgui-linkcal", daemon=True).start()
+
+    def _on_link_cal_done(self, out) -> None:
+        stopped = self._link_cal_stop is not None and self._link_cal_stop.is_set()
+        self._link_cal_stop = None
+        self.io.set_calibrating(False)
+        if isinstance(out, str):
+            self.diag.log(f"link calibration: {out}")
+            self.statusBar().showMessage(f"Link calibration: {out}")
+            return
+        rows = dict(out)
+        for k, v in out:
+            self.diag.log(f"{k}={v}")
+        verdicts = [v for k, v in out if k.endswith(".verdict")]
+        head = (("PASS" if rows.get("lcal.ok") == "yes" else "FAIL") + (", stopped early" if stopped else "")
+                + f"\nrecommend: {rows.get('lcal.recommend', '?')}")
+        text = "\n\n".join([head] + verdicts + [f"clock offset, ppm: {rows.get('lcal.clock_ppm', '?')}",
+                                                 f"device rates, Hz: {rows.get('lcal.native_hz', '?')}"])
+        self.statusBar().showMessage(f"Link calibration: {head.splitlines()[0]}")
+        box = QMessageBox(QMessageBox.Information if rows.get("lcal.ok") == "yes" else QMessageBox.Warning,
+                          "Link calibration", text, QMessageBox.Ok, self)
+        box.setObjectName("link_cal_result")
+        box.setDetailedText("\n".join(f"{k}={v}" for k, v in out))
+        box.open()
 
     def _send_id_now(self) -> None:
         if not self.session.is_open:
@@ -818,6 +900,10 @@ class MainWindow(QMainWindow):
         if not self.modem_on or not self.session.is_open or self.serial or self.udp or self.bcast:
             return
         if self.app.general.modem == "ofdm_broadcast" and self._phy().broadcast_carrier:   # no mesh: _power_on opens the UDP port
+            return
+        if self.app.general.topology in ("broadcast", "ranging", "calibrate"):
+            # no data link: the CSS broadcast port, or the RANGE / CALIBRATE LINK tools run the air
+            self.diag.log(f"topology {self.app.general.topology}: no data link started")
             return
         try:
             link = self._make_p2p() if self._p2p_ofdm() else self._make_mesh()

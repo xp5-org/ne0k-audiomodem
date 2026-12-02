@@ -21,7 +21,7 @@ from PySide6.QtCore import QObject, Qt, QThread, Signal
 
 from .. import native
 from ..audio import SINK, SOURCE, hostmixer
-from ..engine import batstore, calibrate, lineprobe, linesweep, ofdmgrid, ranging, volcal
+from ..engine import batstore, calibrate, fpucheck, linkcal, lineprobe, linesweep, ofdmgrid, ranging, volcal
 from ..engine.control import ControlError, ControlHost, direct
 from ..engine.p2p_link import P2pLink
 from .appsettings import SECTIONS
@@ -128,7 +128,7 @@ class GuiHost(ControlHost):
     def info(self):
         w = self.w
         pipe = w.session.pipe
-        rows = [("audio", "open" if w.session.is_open else "closed")]
+        rows = [("fpu", fpucheck.last().summary), ("audio", "open" if w.session.is_open else "closed")]
         if pipe is not None:
             rows += [("audio.rx", w.io.describe(w.io.rx.currentData(), SOURCE)),
                      ("audio.tx", w.io.describe(w.io.tx.currentData(), SINK)),
@@ -338,12 +338,14 @@ class GuiHost(ControlHost):
     def _calibrate(self, a: str):
         usage = ("CALIBRATE NOISE [secs] | SELF | LISTEN [secs] | SEND  [band=lo-hi] [css=lo-hi]  (modem off; two "
                  "hosts: LISTEN on the receiver, then SEND on the sender 1-5 s later, both with the same band= css=)"
-                 " | " + self._VOL_USAGE)
+                 " | " + self._VOL_USAGE + " | " + self._LINK_USAGE)
         kw = dict(w.split("=", 1) for w in a.split() if "=" in w)
         words = [w for w in a.split() if "=" not in w]
         op = words[0].upper() if words else ""
         if op == "VOLUME":
             return self._cal_volume(kw)
+        if op == "LINK":
+            return self._cal_link(kw)
         kv = (lambda rows: [f"{k}={v}" for k, v in rows])
         try:
             arg = float(words[1]) if len(words) > 1 else None
@@ -485,6 +487,52 @@ class GuiHost(ControlHost):
             return kv([("ls.ok", "no"), ("ls.error", str(ex))])
         return kv([("ls.ok", "yes")] + linesweep.report_rows(seq, res, linesweep.classify(res)))
 
+    _LINK_USAGE = ("CALIBRATE LINK [rounds=4] [gap=20] [frames=4] [bytes=64] [nfft=all|512,4096] [role=initiator|"
+                   "responder]  run the modem's real OFDM handshake probe, BAT and DATA frames with the peer rounds "
+                   "times, gap seconds apart, per n_fft (default the current one), and PASS or FAIL the pair by the "
+                   "worst round, the spread between rounds and the frames decoded (modem off; start it on both "
+                   "hosts with the same arguments and OFDM PHY settings; role defaults to the lower node id = "
+                   "initiator)")
+
+    def _cal_link(self, kw: dict):
+        """Pair calibration with the modem's own probe, BAT and DATA frames (engine/linkcal.py)."""
+        if set(kw) - {"rounds", "gap", "frames", "bytes", "nfft", "role"}:
+            raise ControlError(self._LINK_USAGE)
+        try:
+            rounds, gap = int(kw.get("rounds", linkcal.ROUNDS)), float(kw.get("gap", linkcal.GAP_S))
+            frames, nbytes = int(kw.get("frames", linkcal.FRAMES)), int(kw.get("bytes", linkcal.FRAME_BYTES))
+            nf = kw.get("nfft", "")
+            nffts = (list(linkcal.N_FFT_ALL) if nf == "all" else [int(v) for v in nf.split(",")] if nf else None)
+        except ValueError:
+            raise ControlError(self._LINK_USAGE) from None
+        if not (1 <= rounds <= 20 and 0 <= gap <= 600 and 1 <= frames <= 50 and 8 <= nbytes <= 240):
+            raise ControlError("rounds 1..20, gap 0..600, frames 1..50, bytes 8..240")
+        if nffts and any(n not in linkcal.N_FFT_ALL for n in nffts):
+            raise ControlError(f"nfft from {','.join(map(str, linkcal.N_FFT_ALL))} or all")
+
+        def grab():
+            w = self.w
+            if w.session.pipe is None:
+                raise ControlError("audio is not open (AUDIO OPEN <rx> <tx>)")
+            if w.modem_on:
+                raise ControlError("modem is on (POWER OFF first: CALIBRATE LINK runs its own links)")
+            g = w.app.general
+            return w.session, dataclasses.replace(w.app.ofdm, node_id=g.node_id, peer_id=g.peer_id,
+                                                  fs=w.session.spec.rate)
+        session, base = self.run(grab)
+        role = kw.get("role")
+        if role not in (None, "initiator", "responder"):
+            raise ControlError(self._LINK_USAGE)
+        try:
+            results = linkcal.run_pair(session, base, role, nffts, rounds, gap, frames, nbytes, log=self._log.append)
+        except (ofdmgrid.GridError, RuntimeError) as ex:
+            raise ControlError(str(ex)) from None
+        rows = linkcal.summary_rows(results)
+        for k, v in rows:
+            if k.endswith("verdict") or k in ("lcal.ok", "lcal.recommend"):
+                self._log.append(f"{k}={v}")
+        return [f"{k}={v}" for k, v in rows]
+
     _VOL_USAGE = ("CALIBRATE VOLUME [from=0.2] [to=1.0] [steps=9] [level=-6] [band=lo-hi] [apply=0|1] [stop=1|0]  "
                   "sweep the OS output volume with the digital level held at level= dBFS peak; recommends the system "
                   "volume (modem off; restores the volume after unless apply=1)")
@@ -565,7 +613,7 @@ class GuiHost(ControlHost):
 
     # -- two-way acoustic ranging (engine/ranging.py), off the Qt thread -------------------------------------------
 
-    _RANGE_USAGE = ("RANGE RESPOND [secs] | INIT [secs] | SOLVE rtt=<s> turn=<s> [ppm=] [speed=343] [bias=m]  "
+    _RANGE_USAGE = ("RANGE RESPOND [secs] | INIT [secs] | SOLVE rtt=<s> turn=<s> [ppm=] [temp=C] [speed=m/s] [bias=m]  "
                     "[band=lo-hi] [sym=0.3] [amp=0..1] [margin=1] [ppm=] [save=file.wav]  (modem off; RESPOND on one "
                     "host, then INIT on the other, both with the same band= sym=; SOLVE takes INIT's range.rtt_s and "
                     "RESPOND's range.turnaround_s)")
@@ -589,11 +637,17 @@ class GuiHost(ControlHost):
                 raise ControlError(f"bad {key}={kw[key]!r}") from None
 
         if op == "SOLVE":
-            if set(kw) - {"rtt", "turn", "ppm", "speed", "bias"}:
+            if set(kw) - {"rtt", "turn", "ppm", "temp", "speed", "bias"}:
                 raise ControlError(usage)
-            d = ranging.distance_m(num("rtt"), num("turn"), speed=num("speed", ranging.SPEED_OF_SOUND_M_S),
-                                   ppm=num("ppm", 0.0), bias_m=num("bias", 0.0))
-            rows = [f"range.distance_m={d:.3f}", f"range.flight_ms={(num('rtt') - num('turn')) / 2 * 1000:.3f}"]
+            rtt, turn = num("rtt"), num("turn")
+            temp = num("temp") if "temp" in kw else self.run(lambda: float(self.w.app.css.range_temp_c))
+            try:
+                speed = num("speed") if "speed" in kw else ranging.speed_of_sound(temp)
+            except ValueError as e:
+                raise ControlError(str(e)) from None
+            d = ranging.distance_m(rtt, turn, speed=speed, ppm=num("ppm", 0.0), bias_m=num("bias", 0.0))
+            rows = [f"range.distance_m={d:.3f}", f"range.flight_ms={(rtt - turn) / 2 * 1000:.3f}",
+                    f"range.speed_m_s={speed:.2f}", "range.temp_c=" + ("-" if "speed" in kw else f"{temp:g}")]
             if d < 0:
                 rows.append("range.error=negative distance: a burst was mis-timed (check self_db / peer_db)")
             return rows
@@ -716,6 +770,11 @@ class GuiHost(ControlHost):
 
     # -- actions (what the buttons do) -----------------------------------------------
 
+    def _fpu(self, arg):
+        res = fpucheck.rerun()
+        self.w.io.set_fpu(res)
+        return [f"{k}={v}" for k, v in res.rows()]
+
     def actions(self) -> dict:
         return {
             "POWER": ("ON|OFF  start / stop the modem (the Start modem button)", self._power),
@@ -724,10 +783,14 @@ class GuiHost(ControlHost):
             "AUDIO": ("OPEN <rx> <tx> | CLOSE  open audio devices (addresses as on the command line: pulse:, sd:N, "
                       "loop:x, file:x.wav, null:)", self._audio),
             "DEVICES": ("  audio devices this host can open", self._devices),
+            "FPU": ("  run the start-up FPU check again: one fpu.<check>= row per check and the fpu= verdict; "
+                    "a fault shows beside the modem buttons", self._fpu),
             "CALIBRATE": ("NOISE [secs] | SELF | LISTEN [secs] | SEND  measure the acoustic channel: noise floor, best "
                           "TX level, input gain change, AGC, echo / clock offset and the OFDM cp_ratio / n_fft it "
                           "wants (modem off) | VOLUME [from= to= steps= level= apply=]  sweep the OS output volume and "
-                          "recommend the system volume", direct(self._calibrate)),
+                          "recommend the system volume | LINK [rounds= gap= frames= nfft=]  PASS or FAIL the pair "
+                          "with the modem's real OFDM probe, BAT and DATA frames over several rounds",
+                          direct(self._calibrate)),
             "RANGE": ("RESPOND [secs] | INIT [secs] | SOLVE rtt= turn=  two-way acoustic ranging with a CSS Barker "
                       "burst: RESPOND arms one host, INIT on the other times the round trip; SOLVE turns the two "
                       "into metres (modem off)", direct(self._range)),

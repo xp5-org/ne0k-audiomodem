@@ -17,13 +17,37 @@ One node per app, loop: audio:
              and RTS 1 puts them on the air: CTS drops and CAPTURE holds the burst (no peer on loop:, so TXDONE / TXFAIL is
              not judged: Qt's mesh path waits for a mesh ACK even with serial.ack off); PORT CLOSE
   calibrate  CALIBRATE NOISE 1 (cal.floor_rms_dbfs), SEND (cal.sent_s), SELF (cal.ok and the per-band rows), modem off
+  outbox     TEXT with the modem off is refused (ERR, "TEXT refused" in LOG); topology mesh, ofdm_only, TEXT right after
+             POWER ON with no neighbour heard answers "OK queued ..." and LOG says "outbox: queued"; POWER OFF discards
+             it with a LOG line
   cs         general.carrier_sense is implemented (SET, DESCRIBE apply), and after POWER ON (ofdm_only p2p, loop:) the link's
              carrier state reads as Qt's carrier_state() for symbol / level sense and for carrier_detect signal:
              "symbol: ofdm 1024+256 thr 0.12 tones 1000" -- the detector spec both apps build from the settings; on
              c89 the detector's stats show it running on the capture
 
+  ctlcmds    the control commands no other section sends, judged by Qt's replies: HELP names them, SECTIONS rows with
+             apply=, READ / READTEXT with nothing received answer OK 0, EVENTS 1 / 0, DEVICES, a PROFILE SAVE / LIST /
+             SHOW / DELETE round trip, MIXER GET, LINEPROBE PLAN; c89 also BENCH, DRIFT and UDP OPEN / CLOSE on a
+             running CSS link
+  udpauto    c89 only: udp.autostart, POWER ON on a CSS p2p link opens the UDP data port, udp.listen_port is taken
+
 Two nodes on a GNU Radio medium (gr_rf_medium.py, as qt_interop_live.py), pairs sender->receiver qt->qt (the
 reference), c89->qt, qt->c89:
+  portauto   serial.mode auto, CSS p2p: pty bytes go out after serial.idle_s with no RTS, both ways
+  ctlport    the control port's data commands on the data port: WRITE ab (OK 2/2, BUF 2/N), SEND cd (OK queued) sends
+             'abcd' as one buffer, SENDWAIT ef answers OK TXDONE, the receiver's READTEXT returns both
+  udpdata    c89 on both ends only, Qt's audio UDP port being the OFDM broadcast carrier that udpbcast covers: the UDP
+             data port riding the running CSS link, a datagram to the sender's udp.listen_port out of the receiver's
+             udp.dest_port
+  portmesh   topology mesh ofdm_only, links per peer: pty to pty once the link is up, TXDONE
+  portbcast  c89 on both ends only: the mesh broadcast plane with serial.page_addr ascii, '@2:' ACKed and '@F:' to all,
+             each out of B's pty with '@1:' in front
+  lineprobe  LINEPROBE with the modem off: B LISTEN, A SEND; the comb found with a median SNR over 20 dB and the clock
+             within 5 ppm, then the sweep found and every finding worded; c89 on both ends too
+  serialack  general.modem css, p2p, the data port on both ends with serial.ack on: a buffer written to the sender's pty
+             comes out of the receiver's pty and the sender's ctl says TXDONE, a c89 sender after ACK <seq>; the
+             receiver powered off, the next buffer ends TXFAIL, a c89 sender after RETRY 1 and RETRY 2.  The Qt app's
+             CSS port is MeshNode._send_css: ACKs always, general.data_retries more tries, no RETRY lines
   cssbcast   cssbcast.autostart, role send / receive: text written to the sender's pty comes out of the receiver's pty,
              and the receiver's ctl TIME reports a lock from the TIME packets
   promote    general.modem css_promote_ofdm, p2p: TEXT from the sender arrives, and over OFDM -- the Qt receiver logs
@@ -43,6 +67,8 @@ reference), c89->qt, qt->c89:
              arrives; a Qt receiver logs "rx frame on score steps", a c89 one counts it in INFO ofdm.link.schedule
   mesh       general.topology mesh, ofdm_only: each node logs "heard OFDM beacon from <peer>", then a TEXT arrives
              over OFDM ("ofdm rx NB from 1" on Qt, last_rx.phy=ofdm on c89)
+  meshfirst  as mesh, but the TEXT goes right after POWER ON, before any beacon: the reply says queued, and the text
+             arrives over OFDM once the neighbour is heard; c89->c89 runs too
   meshpromote general.modem css_promote_ofdm on topology mesh: a TEXT arrives over OFDM, as promote does on p2p
   hub        general.topology hub, hub_id 1, hub_nodes 2: the client logs "hub: trained with the hub", a client
              TEXT reaches the hub and a hub TEXT reaches the client
@@ -78,9 +104,11 @@ QT_PY = os.environ.get("QT_PYTHON", "/opt/venv/bin/python")
 GR_PY = os.environ.get("MODEMGUI_GR_PYTHON", "/usr/bin/python3")
 MEDIUM = os.environ.get("MODEMGUI_GR_MEDIUM",
                         os.path.abspath(os.path.join(REPO, "..", "..", "prereqs", "gnuradio", "gr_rf_medium.py")))
-ONE = ["defaults", "bat", "diag", "port", "calibrate", "cs"]
-TWO = ["cssbcast", "promote", "batair", "calair", "udpbcast", "arqwin", "arqsched", "mesh", "meshpromote", "hub"]
+ONE = ["defaults", "bat", "diag", "port", "calibrate", "outbox", "cs", "ctlcmds", "udpauto"]
+TWO = ["lineprobe", "serialack", "portauto", "ctlport", "udpdata", "portmesh", "portbcast", "cssbcast", "promote", "batair", "calair", "udpbcast", "arqwin", "arqsched", "mesh", "meshfirst", "meshpromote", "hub"]
 PAIRS = [("qt", "qt"), ("c89", "qt"), ("qt", "c89")]
+EXTRA_PAIRS = {"meshfirst": [("c89", "c89")], "serialack": [("c89", "c89")], "portbcast": [("c89", "c89")], "udpdata": [("c89", "c89")], "lineprobe": [("c89", "c89")]}
+C89_ONLY = {"portbcast", "udpdata"}                       # c89 features with no Qt counterpart: c89 on both ends only  # sections where c89 on both ends is judged too
 results = {}                                    # (section, cell) -> (ok, why)
 live = []
 
@@ -297,9 +325,13 @@ def s_port(n):
     buf[0] = ""
     sk.sendall(b"RTS 1\n")
     busy = _ctl_lines(sk, buf, 30, r"^CTS 0")             # TX busy: the buffer is going on the air
-    time.sleep(12.0)
-    fs, x = n.capture(14)                                  # loop: our own TX comes back
-    pk = float(np.abs(x).max()) if len(x) else 0.0
+    pk = 0.0
+    for _ in range(3):                                     # loop: our own TX comes back; Qt's mesh CSMA may hold it
+        time.sleep(12.0)
+        fs, x = n.capture(14)
+        pk = max(pk, float(np.abs(x).max()) if len(x) else 0.0)
+        if pk > 0.02:
+            break
     sk.sendall(b"RTS 0\n")
     os.close(fd)
     sk.close()
@@ -325,6 +357,32 @@ def s_calibrate(n):
     close_audio(n)
     need(len(rows) >= 8, f"CALIBRATE SELF: only {len(rows)} cal.* rows")
     return f"SELF cal.ok={d['cal.ok']} rows={len(rows)}"
+
+
+def log_has(n, pat, timeout=5.0):
+    end = time.monotonic() + timeout
+    while True:
+        if any(re.search(pat, l) for l in n.ctl("LOG 200")):
+            return True
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.3)
+
+
+def s_outbox(n):
+    open_loop(n)
+    r = n.ctl("TEXT modem is off")
+    need(last(r).startswith("ERR"), f"TEXT with the modem off: {last(r)}")
+    need(log_has(n, r"TEXT refused"), "TEXT with the modem off: no 'TEXT refused' line in LOG")
+    sets(n, [("general.modem", "ofdm_only"), ("general.topology", "mesh"), ("general.node_id", 1),
+             ("general.peer_id", 2), ("css.node_id", 1)])
+    power_on(n)
+    r = n.ctl("TEXT first after power on")
+    need(last(r).startswith("OK") and "queued" in last(r), f"TEXT right after POWER ON: {last(r)}")
+    need(log_has(n, r"outbox: queued"), "no 'outbox: queued' line in LOG")
+    n.ctl("POWER OFF")
+    need(log_has(n, r"outbox: 1 queued message\(s\) discarded"), "POWER OFF: no 'outbox: ... discarded' line in LOG")
+    return "refused when off, queued with no neighbour, discarded at POWER OFF"
 
 
 def s_cs(n):
@@ -374,7 +432,7 @@ def medium(tag):
 
 
 def pair_run(section, fn):
-    for a, b in PAIRS:
+    for a, b in ([] if section in C89_ONLY else PAIRS) + EXTRA_PAIRS.get(section, []):
         if a not in APPS or b not in APPS:     # --apps qt: the qt->qt reference only
             continue
         cell = f"{a}->{b}"
@@ -433,6 +491,102 @@ def p_cssbcast(a, b, base):
     os.close(fb)
     need(t and "NOLOCK" not in t, f"receiver {b.app} ctl TIME: {t}")
     return f"HELLO through, {t}"
+
+
+def _port(n, link):
+    r = n.ctl("PORT OPEN")
+    need(last(r).startswith("OK"), f"{n.app} PORT OPEN: {last(r)}")
+    m = re.search(r"OK (\S+) ctl=(\S+)", last(r))
+    need(m, f"{n.app} PORT OPEN reply has no '<tty> ctl=<socket>': {last(r)}")
+    sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sk.connect(m.group(2))
+    return os.open(m.group(1), os.O_RDWR | os.O_NOCTTY), sk
+
+
+def p_serialack(a, b, base):
+    """CSS point to point, the data port on both ends with serial.ack on: a buffer written to the sender's pty comes out
+    of the receiver's pty and the sender's ctl says TXDONE, a c89 sender after ACK <seq>; then the receiver powers off
+    and the next buffer ends TXFAIL, a c89 sender after RETRY 1 and RETRY 2"""
+    for n, me, peer, tag in ((a, 1, 2, "A"), (b, 2, 1, "B")):
+        sets(n, [("general.modem", "css"), ("general.topology", "p2p"), ("general.node_id", me), ("general.peer_id", peer),
+                 ("serial.link_path", os.path.join(SOCK, f"s{n.app}{tag}")), ("serial.ack", "True"), ("serial.retries", 2),
+                 ("general.data_retries", 2), ("serial.mode", "rts"), ("serial.autostart", "False")])
+    gr_open(a, base)
+    gr_open(b, base + 1)
+    power_on(b, a)
+    time.sleep(2.0)
+    fa, ska = _port(a, "A")
+    fb, skb = _port(b, "B")
+    buf, msg = [""], b"ack-me-01"
+    try:
+        os.write(fa, msg)
+        need(_ctl_lines(ska, buf, 10, r"^BUF %d/" % len(msg)) is not None, f"sender {a.app}: no BUF {len(msg)}/N ({buf[0]!r})")
+        buf[0] = ""
+        ska.sendall(b"RTS 1\n")
+        got, end = b"", time.monotonic() + 150
+        while time.monotonic() < end and msg not in got:
+            rd, _, _ = select.select([fb], [], [], 0.5)
+            if rd:
+                got += os.read(fb, 256)
+        need(msg in got, f"receiver {b.app} pty got {got!r} in 150 s")
+        done = _ctl_lines(ska, buf, 90, r"^TX(DONE|FAIL)")
+        ska.sendall(b"RTS 0\n")
+        need(done == "TXDONE" or (done or "").startswith("TXDONE"), f"sender {a.app}: {done!r} after the ACK leg ({buf[0]!r})")
+        acked = "ACK " in buf[0]
+        if a.app == "c89":
+            need(acked, f"sender c89: no 'ACK <seq>' before TXDONE ({buf[0]!r})")
+        r = b.ctl("POWER OFF")
+        need(last(r).startswith("OK"), f"{b.app} POWER OFF: {last(r)}")
+        buf[0] = ""
+        os.write(fa, b"nobody-02")
+        _ctl_lines(ska, buf, 10, r"^BUF 9/")
+        ska.sendall(b"RTS 1\n")
+        fail = _ctl_lines(ska, buf, 240, r"^TX(DONE|FAIL)")
+        ska.sendall(b"RTS 0\n")
+        need((fail or "").startswith("TXFAIL"), f"sender {a.app}: {fail!r} with the receiver off ({buf[0]!r})")
+        retries = buf[0].count("RETRY ")
+        if a.app == "c89":
+            need(retries == 2, f"sender c89: {retries} RETRY lines, want 2 ({buf[0]!r})")
+        return f"'{msg.decode()}' delivered and acked{' (ACK line)' if acked else ''}; receiver off -> TXFAIL after {retries} RETRY line(s)"
+    finally:
+        for fd in (fa, fb):
+            os.close(fd)
+        ska.close(); skb.close()
+
+
+def p_lineprobe(a, b, base):
+    """LINEPROBE between the apps on the medium, modem off: B LISTEN, A SEND 1.5 s later.  The comb: B finds it
+    (lp.ok=yes), median tone SNR over 20 dB, clock within 5 ppm.  The sweep: B finds the burst (ls.ok=yes), clock within
+    5 ppm, and words every finding"""
+    import threading
+    gr_open(a, base)
+    gr_open(b, base + 1)
+    out = []
+    for listen, send, secs, tag in (("LINEPROBE LISTEN secs=10", "LINEPROBE SEND secs=4", 10, "lp"),
+                                    ("LINEPROBE SWEEP LISTEN secs=20", "LINEPROBE SWEEP SEND", 20, "ls")):
+        box = []
+        th = threading.Thread(target=lambda: box.append(b.ctl(listen)))
+        th.start()
+        time.sleep(1.5)
+        r = a.ctl(send)
+        need(last(r).startswith("OK"), f"{a.app} {send}: {last(r)}")
+        th.join(secs + 60)
+        need(box, f"{b.app} {listen}: no answer")
+        d = kv(box[0])
+        need(last(box[0]).startswith("OK") and d.get(f"{tag}.ok") == "yes",
+             f"{b.app} {listen}: {d.get(tag + '.error', last(box[0]))}")
+        ppm = float(d.get(f"{tag}.clock_ppm", "999"))
+        need(abs(ppm) < 5, f"{b.app} {tag}.clock_ppm {ppm}")
+        if tag == "lp":
+            snr = float(d.get("lp.snr_db_median", "-99"))
+            need(snr > 20, f"{b.app} lp.snr_db_median {snr}")
+            out.append(f"comb SNR {snr:.0f} dB, {ppm:+.2f} ppm")
+        else:
+            fd = [k for k in d if k.startswith("ls.finding.")]
+            need(len(fd) >= 8, f"{b.app} sweep: {len(fd)} findings")
+            out.append(f"sweep {len(fd)} findings, {ppm:+.2f} ppm")
+        time.sleep(2.0)
+    return "; ".join(out)
 
 
 def p_promote(a, b, base):
@@ -665,7 +819,7 @@ def p_arqsched(a, b, base):
     return ", ".join(out)
 
 
-def p_mesh(a, b, base, modem="ofdm_only"):
+def p_mesh(a, b, base, modem="ofdm_only", first=False):
     for n, me, peer in ((a, 1, 2), (b, 2, 1)):
         sets(n, [("general.modem", modem), ("general.topology", "mesh"), ("general.node_id", me),
                  ("general.peer_id", peer), ("css.node_id", me), ("ofdm.freq_lo", 200), ("ofdm.freq_hi", 2700)])
@@ -673,6 +827,13 @@ def p_mesh(a, b, base, modem="ofdm_only"):
     gr_open(b, base + 1)
     ma, mb = a.mark(), b.mark()
     power_on(b, a)
+    if first:                                   # before any beacon: the outbox keeps it until node 2 is heard
+        msg = "first after power on " + "f" * 40
+        m0 = b.mark()
+        r = a.ctl(f"TEXT {msg}")
+        need(last(r).startswith("OK") and "queued" in last(r), f"{a.app} TEXT right after POWER ON: {last(r)}")
+        delivered(b, msg, m0, 400, phy="ofdm")
+        return "queued before any beacon, delivered over OFDM"
     for n, me in ((a, 1), (b, 2)):              # a mesh node, not a p2p link standing in for one
         lk = n.info().get("link", "")
         need(lk == f"mesh node {me}", f"{n.app}: INFO link={lk!r}, want 'mesh node {me}'")
@@ -690,6 +851,10 @@ def p_mesh(a, b, base, modem="ofdm_only"):
     need(last(r).startswith("OK"), f"{a.app} TEXT: {last(r)}")
     delivered(b, msg, m0, 300, phy="ofdm")
     return "beacons heard both ways, delivered over OFDM" if modem == "ofdm_only" else "delivered over OFDM"
+
+
+def p_meshfirst(a, b, base):
+    return p_mesh(a, b, base, first=True)
 
 
 def p_meshpromote(a, b, base):
@@ -721,7 +886,240 @@ def p_hub(a, b, base):
 
 # -- run -------------------------------------------------------------------------------------------------------------
 print(f"gaps_regress: work dir {D}")
-FN1 = {"defaults": s_defaults, "bat": s_bat, "diag": s_diag, "port": s_port, "calibrate": s_calibrate, "cs": s_cs}
+# -- the control and data ports: replies as the Qt app gives them ----------------------------------------------------
+
+def s_ctlcmds(n):
+    """the control commands no other section sends, judged by the Qt app's replies"""
+    bad = []
+    def chk(cond, why):
+        if not cond:
+            bad.append(why)
+    open_loop(n)
+    txt = " ".join(n.ctl("HELP"))
+    for w in ("SENDWAIT", "READTEXT", "EVENTS", "PROFILE", "MIXER", "RANGE", "UDP", "PORT", "DEVICES", "LINEPROBE"):
+        chk(w in txt, f"HELP does not name {w}")
+    rows = [l for l in n.ctl("SECTIONS") if not l.startswith(("OK", "ERR")) and l.split()[0] != "rf"]
+    chk({"general", "serial", "udp"} <= {l.split()[0] for l in rows}, f"SECTIONS: {rows[:4]}")
+    chk(rows and all("apply=" in l for l in rows), f"SECTIONS rows carry no apply=: {rows[:2]}")
+    for c in ("READ", "READTEXT"):
+        r = n.ctl(c)
+        chk(last(r) == "OK 0" and not any(l.startswith(("DATA", "TEXT")) for l in r), f"{c} with nothing received: {r}")
+    for v in ("1", "0"):
+        r = n.ctl(f"EVENTS {v}")
+        chk(last(r).startswith(f"OK events {v}"), f"EVENTS {v}: {last(r)}")
+    r = n.ctl("DEVICES")
+    chk(last(r).startswith("OK"), f"DEVICES: {last(r)}")
+    r = n.ctl("PROFILE SAVE gaps_t1")
+    chk(last(r).startswith("OK"), f"PROFILE SAVE: {last(r)}")
+    chk(any("profile=gaps_t1" in l for l in n.ctl("PROFILE LIST")), "PROFILE LIST has no profile=gaps_t1")
+    r = n.ctl("PROFILE SHOW gaps_t1")
+    chk(last(r).startswith("OK") and any("general" in l for l in r), f"PROFILE SHOW: {r[-2:]}")
+    chk(last(n.ctl("PROFILE DELETE gaps_t1")).startswith("OK"), "PROFILE DELETE")
+    chk(not any("profile=gaps_t1" in l for l in n.ctl("PROFILE LIST")), "PROFILE LIST still has gaps_t1 after DELETE")
+    r = n.ctl("MIXER GET")
+    chk(last(r).startswith("OK") or (last(r).startswith("ERR") and "unknown" not in last(r).lower()), f"MIXER GET: {last(r)}")
+    r = n.ctl("LINEPROBE PLAN")
+    chk(last(r).startswith("OK"), f"LINEPROBE PLAN: {last(r)}")
+    if n.app == "c89":                           # c89 only: no Qt reply to judge them by
+        sets(n, [("general.modem", "css"), ("general.topology", "p2p"), ("general.node_id", 1), ("general.peer_id", 2)])
+        power_on(n)                              # the UDP port riding the running link; Qt's is the broadcast carrier
+        r = n.ctl("UDP OPEN")
+        chk(last(r).startswith("OK"), f"UDP OPEN with the CSS link running: {last(r)}")
+        chk(last(n.ctl("UDP CLOSE")).startswith("OK"), "UDP CLOSE")
+        n.ctl("POWER OFF")
+        chk(last(n.ctl("BENCH")).startswith("OK"), "BENCH")
+        chk(last(n.ctl("DRIFT")).startswith("OK"), "DRIFT")
+    need(not bad, "; ".join(bad))
+    return "HELP, SECTIONS, READ/READTEXT empty, EVENTS, DEVICES, PROFILE round trip, MIXER, LINEPROBE PLAN, UDP OPEN/CLOSE"
+
+
+def s_udpauto(n):
+    """udp.autostart: POWER ON opens the UDP data port on the running link, so udp.listen_port is taken"""
+    if n.app == "qt":                            # Qt's audio UDP port is always the OFDM broadcast carrier: udpbcast
+        return "c89 only: Qt opens the broadcast carrier instead, and its POWER ON blocks on that handshake"
+    port = free_port()
+    sets(n, [("general.modem", "css"), ("general.topology", "p2p"), ("general.node_id", 1), ("general.peer_id", 2),
+             ("udp.autostart", "True"), ("udp.listen_host", "127.0.0.1"), ("udp.listen_port", port)])
+    open_loop(n)
+    try:
+        power_on(n)
+        held, end = False, time.monotonic() + 15
+        while time.monotonic() < end and not held:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                held = True
+            finally:
+                s.close()
+            time.sleep(0.5)
+        need(held, f"udp.listen_port {port} still free 15 s after POWER ON with udp.autostart")
+        return f"POWER ON opened 127.0.0.1:{port}"
+    finally:
+        n.ctl("POWER OFF")
+        sets(n, [("udp.autostart", "False")])
+
+
+def _css_pair(a, b, base, extra=()):
+    for n, me, peer, tag in ((a, 1, 2, "A"), (b, 2, 1, "B")):
+        sets(n, [("general.modem", "css"), ("general.topology", "p2p"), ("general.node_id", me), ("general.peer_id", peer),
+                 ("serial.link_path", os.path.join(SOCK, f"p{n.app}{tag}{base}")), ("serial.ack", "True"),
+                 ("serial.autostart", "False"), ("udp.autostart", "False")] + list(extra))
+    gr_open(a, base)
+    gr_open(b, base + 1)
+    power_on(b, a)
+    time.sleep(2.0)
+
+
+def _pty_wait(fd, want, timeout):
+    got, end = b"", time.monotonic() + timeout
+    while time.monotonic() < end and want not in got:
+        rd, _, _ = select.select([fd], [], [], 0.5)
+        if rd:
+            got += os.read(fd, 512)
+    return got
+
+
+def p_portauto(a, b, base):
+    """serial.mode auto, CSS point to point: bytes written to either pty go out after serial.idle_s with no RTS and come
+    out of the other end's pty, both ways"""
+    _css_pair(a, b, base, [("serial.mode", "auto"), ("serial.idle_s", 1.0)])
+    fa, ska = _port(a, "A")
+    fb, skb = _port(b, "B")
+    try:
+        os.write(fa, b"auto-a2b")
+        got = _pty_wait(fb, b"auto-a2b", 150)
+        need(b"auto-a2b" in got, f"{b.app} pty got {got!r}: auto mode A->B")
+        time.sleep(3.0)
+        os.write(fb, b"auto-b2a")
+        got = _pty_wait(fa, b"auto-b2a", 150)
+        need(b"auto-b2a" in got, f"{a.app} pty got {got!r}: auto mode B->A")
+        return "auto mode both ways, no RTS"
+    finally:
+        os.close(fa); os.close(fb); ska.close(); skb.close()
+
+
+def p_ctlport(a, b, base):
+    """the control port's data commands on the data port, as Qt's ControlServer: WRITE adds to the port's buffer
+    (OK n/n), SEND adds and sends it (OK queued), SENDWAIT answers OK TXDONE once the peer ACKed, and the receiver's
+    READTEXT hands back what its port received (TEXT ..., then OK <bytes>)"""
+    _css_pair(a, b, base, [("serial.mode", "rts")])
+    for n in (a, b):
+        r = n.ctl("PORT OPEN")
+        need(last(r).startswith("OK"), f"{n.app} PORT OPEN: {last(r)}")
+    def readtext(n, want, timeout):
+        acc, end = "", time.monotonic() + timeout
+        while time.monotonic() < end and want not in acc:
+            for l in n.ctl("READTEXT"):
+                if l.startswith("TEXT "):
+                    acc += l[5:]
+            time.sleep(1.0)
+        return acc
+    r = a.ctl("WRITE ab")
+    need(last(r) == "OK 2/2", f"{a.app} WRITE ab: {last(r)}")
+    need(any(l.startswith("BUF 2/") for l in a.ctl("STATUS")), f"{a.app} STATUS after WRITE: no BUF 2/N")
+    r = a.ctl("SEND cd")
+    need(last(r) == "OK queued", f"{a.app} SEND cd: {last(r)}")
+    got = readtext(b, "abcd", 150)
+    need("abcd" in got, f"{b.app} READTEXT got {got!r}: WRITE ab + SEND cd is one buffer 'abcd'")
+    end = time.monotonic() + 120                 # the first buffer's ACK: CTS comes back after it
+    while time.monotonic() < end and not any(l == "CTS 1" for l in a.ctl("STATUS")):
+        time.sleep(1.0)
+    r = a.ctl("SENDWAIT ef")
+    need(last(r) == "OK TXDONE", f"{a.app} SENDWAIT ef: {last(r)}")
+    got = readtext(b, "ef", 60)
+    need("ef" in got, f"{b.app} READTEXT got {got!r} after SENDWAIT ef")
+    return "WRITE, SEND, SENDWAIT OK TXDONE, READTEXT on the receiver"
+
+
+def p_udpdata(a, b, base):
+    """the UDP data port on the running CSS link: a datagram to the sender's udp.listen_port comes out of the
+    receiver's udp.dest_port, udp.role send on A and receive on B"""
+    la, db = free_port(), free_port()
+    rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rx.bind(("127.0.0.1", db)); rx.settimeout(1.0)
+    _css_pair(a, b, base, [])
+    sets(a, [("udp.role", "send"), ("udp.listen_host", "127.0.0.1"), ("udp.listen_port", la)])
+    sets(b, [("udp.role", "receive"), ("udp.sender_id", 1), ("udp.dest_host", "127.0.0.1"), ("udp.dest_port", db),
+             ("udp.listen_port", free_port())])
+    try:
+        for n in (b, a):
+            r = n.ctl("UDP OPEN")
+            need(last(r).startswith("OK"), f"{n.app} UDP OPEN: {last(r)}")
+        tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        tx.sendto(b"udp-a2b", ("127.0.0.1", la)); tx.close()
+        got, end = b"", time.monotonic() + 150
+        while time.monotonic() < end and b"udp-a2b" not in got:
+            try:
+                got += rx.recvfrom(2048)[0]
+            except socket.timeout:
+                pass
+        need(b"udp-a2b" in got, f"{b.app} udp.dest_port got {got!r}")
+        return f"datagram through, {len(got)} B at the receiver"
+    finally:
+        rx.close()
+
+
+def p_portmesh(a, b, base):
+    """topology mesh, ofdm_only, links per peer: the data port on both ends; a buffer written to A's pty goes to its
+    neighbour once the link is up, TXDONE on A's ctl, and comes out of B's pty"""
+    for n, me, tag in ((a, 1, "A"), (b, 2, "B")):
+        sets(n, [("general.modem", "ofdm_only"), ("general.topology", "mesh"), ("general.node_id", me), ("css.node_id", me),
+                 ("general.peer_id", 3 - me), ("serial.link_path", os.path.join(SOCK, f"m{n.app}{tag}{base}")),
+                 ("serial.mode", "rts"), ("serial.autostart", "False"), ("general.first_beacon_s", 0)])
+    gr_open(a, base)
+    gr_open(b, base + 1)
+    power_on(b, a)
+    fa, ska = _port(a, "A")
+    fb, skb = _port(b, "B")
+    buf = [""]
+    try:
+        time.sleep(30.0)                         # beacons both ways: A needs B in its neighbour table
+        os.write(fa, b"mesh-a2b")
+        _ctl_lines(ska, buf, 10, r"^BUF 8/")
+        ska.sendall(b"RTS 1\n")
+        got = _pty_wait(fb, b"mesh-a2b", 420)
+        done = _ctl_lines(ska, buf, 60, r"^TX(DONE|FAIL)")
+        need(b"mesh-a2b" in got, f"{b.app} pty got {got!r} in 420 s")
+        need((done or "").startswith("TXDONE"), f"{a.app} ctl: {done!r} ({buf[0][-200:]!r})")
+        return "pty to pty over the mesh link, TXDONE"
+    finally:
+        os.close(fa); os.close(fb); ska.close(); skb.close()
+
+
+def p_portbcast(a, b, base):
+    """c89 only: the mesh broadcast plane with serial.page_addr ascii: '@2:' on A's pty is a unicast to node 2, ACKed
+    (TXDONE), '@F:' goes to every node; B's pty gets each with '@1:' in front"""
+    for n, me, tag in ((a, 1, "A"), (b, 2, "B")):
+        sets(n, [("general.modem", "ofdm_only"), ("general.topology", "mesh"), ("general.node_id", me),
+                 ("general.mesh_plane", "broadcast"), ("serial.page_addr", "ascii"),
+                 ("serial.link_path", os.path.join(SOCK, f"b{n.app}{tag}{base}")), ("serial.mode", "rts"),
+                 ("serial.autostart", "False")])
+    gr_open(a, base)
+    gr_open(b, base + 1)
+    power_on(b, a)
+    fa, ska = _port(a, "A")
+    fb, skb = _port(b, "B")
+    buf = [""]
+    try:
+        out = []
+        for page, want in ((b"@2:uni", b"@1:uni"), (b"@F:all", b"@1:all")):
+            buf[0] = ""
+            os.write(fa, page)
+            _ctl_lines(ska, buf, 10, r"^BUF %d/" % len(page))
+            ska.sendall(b"RTS 1\n")
+            done = _ctl_lines(ska, buf, 240, r"^TX(DONE|FAIL)")
+            ska.sendall(b"RTS 0\n")
+            got = _pty_wait(fb, want, 60)
+            need(want in got, f"B pty got {got!r} for {page!r}")
+            need((done or "").startswith("TXDONE"), f"A ctl: {done!r} for {page!r}")
+            out.append(page.decode())
+        return " and ".join(out) + " delivered with the origin prefix"
+    finally:
+        os.close(fa); os.close(fb); ska.close(); skb.close()
+
+
+FN1 = {"defaults": s_defaults, "bat": s_bat, "diag": s_diag, "port": s_port, "calibrate": s_calibrate, "outbox": s_outbox, "cs": s_cs, "ctlcmds": s_ctlcmds, "udpauto": s_udpauto}
 if any(want(s) for s in ONE):
     for app in APPS:
         n = start(app, f"one_{app}")
@@ -739,8 +1137,9 @@ if any(want(s) for s in ONE):
             except Exception:
                 pass
         n.stop()
-FN2 = {"cssbcast": p_cssbcast, "promote": p_promote, "batair": p_batair, "calair": p_calair,
-       "udpbcast": p_udpbcast, "arqwin": p_arqwin, "arqsched": p_arqsched, "mesh": p_mesh, "meshpromote": p_meshpromote, "hub": p_hub}
+FN2 = {"lineprobe": p_lineprobe, "serialack": p_serialack, "portauto": p_portauto, "ctlport": p_ctlport, "udpdata": p_udpdata,
+       "portmesh": p_portmesh, "portbcast": p_portbcast, "cssbcast": p_cssbcast, "promote": p_promote, "batair": p_batair, "calair": p_calair,
+       "udpbcast": p_udpbcast, "arqwin": p_arqwin, "arqsched": p_arqsched, "mesh": p_mesh, "meshfirst": p_meshfirst, "meshpromote": p_meshpromote, "hub": p_hub}
 for s in TWO:
     if want(s):
         pair_run(s, FN2[s])

@@ -20,7 +20,7 @@ esac
 echo "-- shipped mkzip.c builds with strict C89:"
 cc -std=c89 -pedantic -Wall -Wextra -Wdeclaration-after-statement src/mkzip.c -o "$D/mkzip_shipped"
 [ -x "$BIN" ] || { echo "FAIL: $BIN missing or lost its execute bit"; exit 1; }
-for f in README.txt BUILD.txt src/build.sh src/mkzip.c src/main.c src/plat_x11.c src/plat_mac.c src/font.h src/nuklear.h \
+for f in README.txt BUILD.txt src/build.sh src/mkzip.c src/main.c src/plat_x11.c src/plat_mac.c src/font.h src/font10x20.h src/nuklear.h \
          demos/udp_chat/udp_chat demos/udp_chat/udp_chat.c; do [ -f "$f" ] || { echo "FAIL: missing $f"; exit 1; }; done
 echo "binary: $(wc -c < "$BIN") bytes   zip: $(wc -c < "$ZIP") bytes"
 if $LDD "$BIN" | grep -Ei 'python|libQt|pyside' ; then echo "FAIL: Python/Qt dependency"; exit 1; fi
@@ -39,6 +39,12 @@ if [ -n "$MAC" ]; then
 fi
 "$BIN" --selftest | tee "$D/smoke_selftest.log"
 grep -q "SELFTEST PASS" "$D/smoke_selftest.log"
+echo "-- RF / TX Rules data ships beside the binary and passes the checks of the RF page and the TX gate"
+RFD=.; [ -n "$MAC" ] && RFD=NE0K-Modem.app/Contents/Resources
+for f in rf_params.json ism_rules.json ism_rules_README.md; do [ -f "$RFD/$f" ] || { echo "FAIL: missing $RFD/$f"; exit 1; }; done
+"$BIN" --rf-check "$RFD/rf_params.json" "$RFD/ism_rules.json"
+echo "-- the voice codebook ships beside the RF data: voice.codebook blank reads it"
+[ -s "$RFD/ne0k_vq_v1.bin" ] || { echo "FAIL: missing $RFD/ne0k_vq_v1.bin, build with NE0K_VQ_BIN set"; exit 1; }
 
 # GUI checks: Linux under a headless X server (xvfb-run, or a bare Xvfb), macOS in the login session
 XVFB=$(command -v Xvfb 2>/dev/null || true)

@@ -25,11 +25,13 @@ class _Config:
         return out
 
 
-def F(default, label: str, group: str, tip: str = "", lo=None, hi=None, choices=None, step=None):
+def F(default, label: str, group: str, tip: str = "", lo=None, hi=None, choices=None, step=None, device=None):
     """A config field that also describes itself, so the settings dialog is generated from the
-    dataclass and a new setting needs no UI code.  ``choices`` makes it a drop-down."""
+    dataclass and a new setting needs no UI code.  ``choices`` makes it a drop-down.  ``device`` "in" or
+    "out" makes it a sound device picker filled when the dialog opens; the value is the device address,
+    blank = the system default device."""
     return dataclasses.field(default=default, metadata=dict(
-        label=label, group=group, tip=tip, lo=lo, hi=hi, choices=choices, step=step))
+        label=label, group=group, tip=tip, lo=lo, hi=hi, choices=choices, step=step, device=device))
 
 
 def describe(cls) -> list[dict]:
@@ -61,6 +63,11 @@ class CssConfig(_Config):
                                  "(3 at 6 kHz = 0.5 ms), so a speaker does not click at every symbol edge.  "
                                  "0 = hard edges.", 0.0, 50.0, step=1.0)
     amplitude: float = F(0.8, "TX amplitude", "Band and timing", "Peak level, 0..1.", 0.01, 1.0, step=0.05)
+    rx_rate: str = F("full", "Receive rate", "Band and timing",
+                     "full: the receiver runs at the device rate.  16000: it low-passes and keeps every third sample "
+                     "of 48 kHz, so receive costs about half the CPU, for slow machines; the band must end 750 Hz "
+                     "below 8 kHz.  Transmit and the signal on air do not change.  Both PHY paths, mono audio and "
+                     "the I channel of an I/Q device.  The c89 app only for now.", choices=["full", "16000"])
     chunk_size: int = F(8, "Payload bytes per frame", "Framing and FEC", "", 1, 255)
     short_frames: bool = F(True, "Short header-only frames", "Framing and FEC",
                            "Send ACKs and beacons (2-byte packets) as 2-byte frames, and listen for them: "
@@ -68,6 +75,10 @@ class CssConfig(_Config):
     last_flag: bool = F(False, "Mark the last chunk", "Framing and FEC",
                         "Set bit 7 of the last frame's chunk number, and treat a packet that ends without it as cut: "
                         "no delivery, no ACK.  Every station reads the mark already; turn it on everywhere at once.")
+    short_crc: bool = F(False, "Short frames' own CRC", "Framing and FEC",
+                        "Header-only frames carry their CRC XORed with a fixed mask, so a short frame can never pass "
+                        "as a main-geometry frame.  An on-air format change: a station with it off cannot read the "
+                        "short frames of one with it on.  Turn it on everywhere at once.")
     crc_bytes: int = F(2, "Frame check bytes", "Framing and FEC",
                        "4 = CRC-32, 2 = CRC-16.  CRC-16 is 16 chirps (2.4 s at 0.15 s symbols) shorter "
                        "per frame; the packet header still has to make sense on top.  Every station "
@@ -109,6 +120,10 @@ class CssConfig(_Config):
                      "pll_c / auto = css_decoder.decode() (PLL at symbol_dur <= 0.25 s, matched filter "
                      "above), mf = matched filter at any symbol length.",
                      choices=["pll_c", "auto", "mf"])
+    range_temp_c: float = F(20.0, "Air temperature (C)", "Ranging",
+                            "Sets the speed of sound RANGE SOLVE turns flight time into metres with: "
+                            "331.3 * sqrt(1 + T / 273.15) m/s, 343.2 at 20 C.  Each 1 C is 0.18 %, about 1 cm "
+                            "at 6 m.  RANGE SOLVE temp= or speed= overrides it for one answer.", -40.0, 60.0, step=0.5)
 
 
 @dataclasses.dataclass
@@ -128,7 +143,7 @@ class OfdmConfig(_Config):
     channel: str = F("radio", "Channel", "Link",
                      "Set from Modem > Channel (not shown on the OFDM page).", choices=["radio", "line", "acoustic"])
     keyup_lead_s: float = F(2.0, "Key-up lead tone (s)", "Link",
-                            "Set from Modem > Key-up tone length (not shown on the OFDM page).", 0.0, 5.0)
+                            "Set from Modem > Power save > Key-up tone length (not shown on the OFDM page).", 0.0, 5.0)
     role: str = F("auto", "Role", "Link", "Set from Modem > Role (not shown on the OFDM page).",
                   choices=["auto", "initiator", "responder"])
     mode: str = F("half", "Mode", "Link",
@@ -165,7 +180,8 @@ class OfdmConfig(_Config):
     snr_margin_db: float = F(9.0, "SNR margin (dB)", "OFDM PHY (both ends equal)",
                              "Headroom over the modulation floor; covers fade migration.", 0, 30)
     max_bits_per_bin: int = F(2, "Max bits per carrier", "OFDM PHY (both ends equal)",
-                              "1 BPSK, 2 QPSK, 3 8-PSK, 4 16-QAM, 6 64-QAM.", choices=[1, 2, 3, 4, 6])
+                              "1 BPSK, 2 QPSK, 3 8-PSK, 4 16-QAM, 6 64-QAM, 8 256-QAM, 10 1024-QAM.  8 and 10: c89 only "
+                              "so far; their SNR floors are not measured yet.", choices=[1, 2, 3, 4, 6, 8, 10])
     snr_estimator: str = F("mean", "SNR estimator", "OFDM PHY (both ends equal)", "",
                            choices=["mean", "percentile"])
     isi_derate: float = F(0.0, "ISI de-rating", "OFDM PHY (both ends equal)",
@@ -194,20 +210,37 @@ class OfdmConfig(_Config):
                             "raises a carrier one level, so this sets how fast the link climbs back.  0 = as soon "
                             "as the frames show room.", 0.0, 600.0, step=1.0)
     reprobe_s: float = F(60.0, "Re-probe interval (s)", "Half-duplex windows",
-                         "Full duplex: the receiver asks the peer for a fresh probe (a PRQ1 control frame) this "
-                         "often; the probe brings back only carriers now at 0 bits, the rest keep their table "
-                         "(IqLink's rule).  0 = never.", 0.0, 3600.0, step=5.0)
+                         "Full duplex, and half links with ofdm.half_reprobe on in the c89 build: the receiver asks "
+                         "the peer for a fresh probe with a PRQ1 control frame this often; the probe brings back "
+                         "only carriers now at 0 bits, and the rest keep their table, as IqLink does.  0 = never.",
+                         0.0, 3600.0, step=5.0)
     reprobe_off_s: float = F(15.0, "Re-probe interval, carriers off (s)", "Half-duplex windows",
-                             "Full duplex: the same, while a carrier the handshake loaded is at 0 bits: how fast "
-                             "dropped carriers come back.  0 = reprobe_s.", 0.0, 3600.0, step=5.0)
+                             "Full duplex, and c89 half links with half_reprobe: the same, while a carrier the "
+                             "handshake loaded is at 0 bits: how fast dropped carriers come back.  0 = reprobe_s.",
+                             0.0, 3600.0, step=5.0)
     reprobe_bits: int = F(6, "Bits a carrier comes back at", "Half-duplex windows",
-                          "A carrier a re-probe brings back starts at most at this many bits (the probe's level if "
-                          "lower) and climbs from there by the step-up rate: the probe's slew limit.  6 = the "
-                          "probe's level, as IqLink.", choices=[1, 2, 3, 4, 6])
+                          "A carrier a re-probe brings back starts at most at this many bits, or at the probe's "
+                          "level when that is lower, and climbs from there by the step-up rate: the probe's slew "
+                          "limit.  6 = the probe's level, as IqLink.", choices=[1, 2, 3, 4, 6])
     gap_s: float = F(1.0, "Frame gap (s)", "One-way and stream",
                      "Quiet between frames so the receiver sees separate bursts.", 0, 10)
     hang_s: float = F(0.6, "Burst end after quiet (s)", "One-way and stream", "", 0.1, 10)
+    frame_ms: float = F(0.0, "Frame time (ms)", "One-way and stream",
+                        "0 = frames of chunk_bytes.  Above 0 every link type sizes each direction's frames to this "
+                        "much data air from the agreed tables, both ends alike: about 1000 on audio.  c89 only so "
+                        "far; both ends must set the same value.", 0, 10000, step=10)
+    frame_max_ms: float = F(4000.0, "Frame time ceiling (ms)", "One-way and stream",
+                            "With frame_ms: the longest a frame may grow to hold frame_min_bytes on a slow table; "
+                            "one lost frame costs this much air.  c89 only so far.", 0, 60000, step=100)
+    frame_min_bytes: int = F(16, "Frame payload floor (bytes)", "One-way and stream",
+                             "With frame_ms: a frame grows up to frame_max_ms to carry at least this many bytes, "
+                             "so its header stays a small part of it.  c89 only so far.", 1, 4096)
     stream_poll_s: float = F(1.0, "Stream decode interval (s)", "One-way and stream", "", 0.5, 30)
+    waveform: str = F("adaptive", "Waveform", "Waveform",
+                      "Top bar DSP > OFDM submenu.  adaptive = probe, bit tables per carrier, the link types of Link "
+                      "mode.  robustlink = repetition BPSK with noise-weighted combining (ofdm_modem.RobustLink): "
+                      "one-way, decodes far under the room noise, ~20-200 b/s; Settings > OFDM > RobustLink.  Simple "
+                      "path, P2P one-way only.", choices=["adaptive", "robustlink"])
     duplex: str = F("fdd", "Duplex mechanism", "Full duplex",
                     "How mode full carries both directions at once.  fdd = band split around a guard band, each end "
                     "filters its own half away: radio (a transmitter deafens its own receiver) and acoustic audio.  "
@@ -267,7 +300,15 @@ class OfdmConfig(_Config):
                                "louder than the tune.  CE / sync get the same boost there, so the receiver's channel "
                                "estimate absorbs it: no receive setting, any QAM order.",
                                0, 20)
-    carrier_db: float = F(-55.0, "Carrier threshold (dBFS)", "Receive", "", -100, 0)
+    power_save: bool = F(False, "Power save: decode only above the carrier threshold", "Power save",
+                         "On: the link's receiver decodes only bursts whose 50 ms RMS passes the carrier threshold "
+                         "below, the squelch, so a quiet band costs no decode CPU.  For LINE connections, SIP or "
+                         "dialup, where quiet is silence.  Off, the default and the right choice on radio and audio: "
+                         "every sample is searched for the OFDM frame preamble, so frames under the threshold are "
+                         "found too; the threshold then only feeds level carrier sense.  Both ends may differ.")
+    carrier_db: float = F(-55.0, "Carrier threshold (dBFS)", "Power save",
+                          "Power save on: nothing under this is decoded.  Level carrier sense starts from it either "
+                          "way.", -100, 0)
     carrier_margin_db: float = F(10.0, "Carrier margin over room (dB)", "Receive",
                                  "Level carrier sense: the threshold rises to the measured room floor plus this, so "
                                  "room noise over the carrier threshold does not read busy forever and hold every "
@@ -304,6 +345,11 @@ class GeneralConfig(_Config):
             d = {**d, "modem": cls._MODEM_ALIASES[d["modem"]]}
         return super().from_dict(d)
 
+    phy: str = F("simple", "Modem (PHY)", "Mode",
+                 "Top bar Modem.  simple = one real audio channel: CSS and real OFDM (engine/phy.py AudioPhy).  "
+                 "complex = I/Q baseband: complex OFDM only, point to point (IqPhy); needs an I/Q device on both "
+                 "sides.  This setting picks the PHY, never the device: complex on a device without I/Q is an error, "
+                 "not a quiet switch.", choices=["simple", "complex"])
     modem: str = F("css", "Modem", "Mode", "css = CSS only: robust, slow.  css_promote_ofdm = mixed: a CSS "
                    "control plane, beacons and CSS chirps on the air, with an OFDM link brought up per transfer and "
                    "CSS data as the fallback if OFDM fails.  ofdm_only = OFDM only: no CSS at all, nothing chirps; "
@@ -322,8 +368,11 @@ class GeneralConfig(_Config):
                       "each other with beacons.  hub = hub & spoke: one leader (hub_id) polls, every other station "
                       "answers it only, pages go station <-> hub (the hub may send one to every station at once).  "
                       "hub_relay = hub, plus station -> station pages the hub stores and forwards.  Hub modes are "
-                      "ofdm_only; no failover: when the hub is gone the network is down.",
-                      choices=["p2p", "mesh", "hub", "hub_relay"])
+                      "ofdm_only; no failover: when the hub is gone the network is down.  broadcast = one-way to "
+                      "every listener: the OFDM streaming carrier (modem ofdm_broadcast) or the CSS broadcast port.  "
+                      "ranging / calibrate = no data link: the RANGE and CALIBRATE LINK tools run the air.  The top "
+                      "bar's Link type writes this; engine/modesel.py says which modem and link mode each allows.",
+                      choices=["p2p", "mesh", "hub", "hub_relay", "broadcast", "ranging", "calibrate"])
     link_type: str = F("half", "Link type", "Mode",
                        "How an OFDM link schedules its frames (CSS ignores it).  half = timed windows both ways, "
                        "oneway / stream = one sender, full = both at once (FDD or echo cancel), arq = one-way with "
@@ -337,11 +386,13 @@ class GeneralConfig(_Config):
                     "Link types oneway, stream and arq: which role transmits data; the other listens.  both = "
                     "either direction, a sender waits for the peer's burst to end (turn-taking, no ACK).",
                     choices=["initiator", "responder", "both"])
-    keyup_tone: bool = F(True, "Key-up (PL) tone", "Mode",
-                         "Lead every OFDM burst with a 1 kHz key-up tone, for a radio's PTT and squelch and the far "
-                         "end's receive gate.  Turn it off on a line (SIP, dialup) and on speaker and microphone: "
-                         "there is nothing to key, and over the air the tone false-locks the far end's probe scan.")
-    keyup_lead_s: float = F(2.0, "Key-up tone length (s)", "Mode",
+    keyup_tone: bool = F(False, "Key-up (PL) tone", "Power save",
+                         "Lead every OFDM burst with a 1 kHz key-up tone: the transmit half of power save, waking a far "
+                         "end that sleeps behind a squelch or VOX.  Off by default: only an old radio that "
+                         "keys on VOX or needs warm-up time before its squelch opens wants it, and tests use it as a "
+                         "tool.  Leave it off on a line, SIP or dialup, and on speaker and microphone: there is "
+                         "nothing to key, and over the air the tone false-locks the far end's probe scan.")
+    keyup_lead_s: float = F(2.0, "Key-up tone length (s)", "Power save",
                             "2 s covers a PTT radio's attack and the far squelch; a Bluetooth audio transmitter needs "
                             "only a short wake-up (0.5 s).", 0.1, 5.0)
     hub_id: int = F(1, "Hub id", "Hub & spoke", "Hub topologies: the leader's node id.  A client knows this and "
@@ -592,6 +643,12 @@ class HamConfig(_Config):
                      "at the most robust RobustLink rate, about 37 bps, callsign up to 12 characters, "
                      "for OFDM links.",
                      choices=["cw", "ascii", "both", "ofdm"])
+    link_id: str = F("frame", "ID on an up link", "Mode",
+                     "How the ID goes once a link is up; ID mode above is the ID before the handshake.  frame = an ID "
+                     "frame inside the link's own framing, on the tables in use, like an ACK frame: the link peer reads "
+                     "the 12 character callsign at link speed.  robustlink = the OFDM ID at RobustLink G = 1 as a burst "
+                     "of its own between frames.  cw = CW as a burst of its own between frames.",
+                     choices=["frame", "robustlink", "cw"])
     id_amplitude: float = F(0.3, "ID level", "Mode", "Peak amplitude of the ID audio, 0..1.",
                             0.01, 1.0, step=0.05)
     cw_wpm: float = F(15.0, "CW speed (wpm)", "CW", "", 5, 40, step=1)
@@ -686,6 +743,54 @@ class CssBcastConfig(_Config):
                             "Played this much earlier so a TIME packet's last chirp leaves the sink on the second.", 0.0, 5.0,
                             step=0.05)
 
+@dataclasses.dataclass
+class VoiceConfig(_Config):
+    """Speech over the modem: the ne0k LPC vocoder, vocoder_feasibility/README.md.  The speech side has its own
+    devices, a microphone in and headphones out; the coded voice goes on air through the modem side, the front-page
+    devices and Output Device > I/O type."""
+    enabled: bool = F(False, "Voice channel", "Vocoder",
+                      "Code the microphone and send it over the link; decode what arrives to the headphones.  The "
+                      "link carries 320 ms superframes, one at a time, in place of serial port data.")
+    mode: str = F("700b", "Codec mode", "Vocoder",
+                  "700b = 725 bps, one 12-bit LSP stage.  900b = 925 bps, 12+8 bits.  1200b = 1200 bps, 12+10+9 "
+                  "bits.  Every mode uses 40 ms groups and packs a 320 ms superframe into 29, 37 or 48 bytes.  "
+                  "Pick one the link's rate carries with room to spare.",
+                  choices=["700b", "900b", "1200b"])
+    codebook: str = F("", "Codebook file", "Vocoder",
+                      "ne0k_vq_v1.bin; blank = the one shipped beside the program.  Both ends must use the same "
+                      "file.")
+    mic_device: str = F("", "Microphone", "Speech audio",
+                        "Speech input.  Blank = the system default input.  Not the modem's RX device.",
+                        device="in")
+    phones_device: str = F("", "Headphones", "Speech audio",
+                           "Decoded speech output.  Blank = the system default output.  Not the modem's TX device, "
+                           "or the far end hears its own voice coming back.", device="out")
+    mic_gain_db: float = F(0.0, "Microphone gain (dB)", "Speech audio",
+                           "Applied before the encoder.  Speech peaks near -6 dBFS code best.", -20.0, 40.0, step=1.0)
+    phones_level: float = F(0.8, "Headphone level", "Speech audio", "Output scale, 0..1.", 0.0, 1.0, step=0.05)
+    sidetone: bool = F(False, "Hear own coded voice", "Speech audio",
+                       "While talking, play this end's own speech after encode and decode, to judge the codec.")
+    talk: str = F("ptt", "Talk control", "Talk",
+                  "ptt = send while the talk key or button is held.  vox = send while the microphone is above the "
+                  "VOX level.  open = send all the time; for tests on a link nobody else uses.",
+                  choices=["ptt", "vox", "open"])
+    ptt_key: str = F("F12", "Talk key", "Talk", "Keyboard key held to talk, by its Qt name: F12, Space, Ctrl.")
+    vox_db: float = F(-40.0, "VOX level (dBFS)", "Talk", "Microphone RMS that keys the voice channel.",
+                      -80.0, 0.0, step=1.0)
+    vox_hang_s: float = F(0.6, "VOX hang time (s)", "Talk", "Keep sending this long after the level drops.",
+                          0.0, 5.0, step=0.1)
+    mode_byte: bool = F(True, "Mode byte in each superframe", "Stream",
+                        "Off = the mode is agreed when the link starts and each superframe is bare.  Both ends must "
+                        "match.")
+    lost: str = F("repeat_fade", "Lost superframe", "Stream",
+                  "repeat_fade = play the last envelope again with the gain fading out over the 320 ms.  silence = "
+                  "play nothing until the next good one.",
+                  choices=["repeat_fade", "silence"])
+    playout_ms: int = F(640, "Playout buffer (ms)", "Stream",
+                        "Speech held back before playing so a late superframe still plays in time.  Two superframes "
+                        "is 640.", 0, 5000)
+
+
 PRESETS = {
     "Fast (POC)":   CssConfig(),
     "Robust":       CssConfig(symbol_dur=0.25, chunk_size=2),
@@ -698,6 +803,79 @@ OFDM_PRESETS = {
     "Over the air": dict(snr_margin_db=9.0, max_bits_per_bin=2, cp_ratio=0.375, isi_derate=1.0),
     "Phone line":   dict(freq_lo=400.0, freq_hi=3300.0, snr_margin_db=9.0, max_bits_per_bin=2),
 }
+
+
+@dataclasses.dataclass
+class PortsConfig(_Config):
+    """More than one channel or device at once, c89 only so far: port 0 is the station the other pages set up; ports
+    1 to 3 each run an OFDM link of their own on their own RX and TX device, a second sound card, the other chain of
+    a 2r2t SDR, or another channel inside the same SDR window, sdr:DEVICE,f=FREQ."""
+    p1_enabled: bool = F(False, "Port 1 on", "Port 1",
+                         "Run port 1 while the modem is on.  Each port is a whole OFDM station of its own.")
+    p1_rx: str = F("", "Port 1 RX device", "Port 1",
+                    "Any RX address: pulse:, alsa:, ca:, iq:, sdr:DEVICE,f=FREQ.  Ports on one sdr: DEVICE share "
+                    "the radio: each is a channel inside its window.", device="in")
+    p1_tx: str = F("", "Port 1 TX device", "Port 1", "Any TX address, with ;rf: for the TX rules.", device="out")
+    p1_topology: str = F("p2p", "Port 1 topology", "Port 1", "As Modem > Topology, for this port alone.",
+                          choices=["p2p", "mesh", "hub", "hub_relay"])
+    p1_link_type: str = F("half", "Port 1 link type", "Port 1", "As Modem > Link type, for this port alone.",
+                           choices=["half", "oneway", "stream", "arq"])
+    p1_role: str = F("auto", "Port 1 role", "Port 1", "As Modem > Role, for this port alone.",
+                      choices=["auto", "initiator", "responder"])
+    p1_node_id: int = F(0, "Port 1 node id", "Port 1", "0 = the station's own node id.", 0, 15)
+    p1_peer_id: int = F(15, "Port 1 peer id", "Port 1", "p2p: the station at the other end.", 0, 15)
+    p1_hub_id: int = F(1, "Port 1 hub id", "Port 1", "hub topologies: the hub's node id on this port.", 0, 15)
+    p2_enabled: bool = F(False, "Port 2 on", "Port 2",
+                         "Run port 2 while the modem is on.  Each port is a whole OFDM station of its own.")
+    p2_rx: str = F("", "Port 2 RX device", "Port 2",
+                    "Any RX address: pulse:, alsa:, ca:, iq:, sdr:DEVICE,f=FREQ.  Ports on one sdr: DEVICE share "
+                    "the radio: each is a channel inside its window.", device="in")
+    p2_tx: str = F("", "Port 2 TX device", "Port 2", "Any TX address, with ;rf: for the TX rules.", device="out")
+    p2_topology: str = F("p2p", "Port 2 topology", "Port 2", "As Modem > Topology, for this port alone.",
+                          choices=["p2p", "mesh", "hub", "hub_relay"])
+    p2_link_type: str = F("half", "Port 2 link type", "Port 2", "As Modem > Link type, for this port alone.",
+                           choices=["half", "oneway", "stream", "arq"])
+    p2_role: str = F("auto", "Port 2 role", "Port 2", "As Modem > Role, for this port alone.",
+                      choices=["auto", "initiator", "responder"])
+    p2_node_id: int = F(0, "Port 2 node id", "Port 2", "0 = the station's own node id.", 0, 15)
+    p2_peer_id: int = F(15, "Port 2 peer id", "Port 2", "p2p: the station at the other end.", 0, 15)
+    p2_hub_id: int = F(1, "Port 2 hub id", "Port 2", "hub topologies: the hub's node id on this port.", 0, 15)
+    p3_enabled: bool = F(False, "Port 3 on", "Port 3",
+                         "Run port 3 while the modem is on.  Each port is a whole OFDM station of its own.")
+    p3_rx: str = F("", "Port 3 RX device", "Port 3",
+                    "Any RX address: pulse:, alsa:, ca:, iq:, sdr:DEVICE,f=FREQ.  Ports on one sdr: DEVICE share "
+                    "the radio: each is a channel inside its window.", device="in")
+    p3_tx: str = F("", "Port 3 TX device", "Port 3", "Any TX address, with ;rf: for the TX rules.", device="out")
+    p3_topology: str = F("p2p", "Port 3 topology", "Port 3", "As Modem > Topology, for this port alone.",
+                          choices=["p2p", "mesh", "hub", "hub_relay"])
+    p3_link_type: str = F("half", "Port 3 link type", "Port 3", "As Modem > Link type, for this port alone.",
+                           choices=["half", "oneway", "stream", "arq"])
+    p3_role: str = F("auto", "Port 3 role", "Port 3", "As Modem > Role, for this port alone.",
+                      choices=["auto", "initiator", "responder"])
+    p3_node_id: int = F(0, "Port 3 node id", "Port 3", "0 = the station's own node id.", 0, 15)
+    p3_peer_id: int = F(15, "Port 3 peer id", "Port 3", "p2p: the station at the other end.", 0, 15)
+    p3_hub_id: int = F(1, "Port 3 hub id", "Port 3", "hub topologies: the hub's node id on this port.", 0, 15)
+    iso_01: str = F("mute", "Ports 0 and 1", "TX against the other ports",
+                       "independent = full duplex across the two, nothing in common.  mute = while one transmits the other's receiver is muted.  turns = one transmits at a time across the two, and neither while the other hears a burst.  It depends on the hardware: one board or two, shared or separate antennas, filters, spacing.", choices=["independent", "mute", "turns"])
+    iso_02: str = F("mute", "Ports 0 and 2", "TX against the other ports",
+                       "As ports 0 and 1.", choices=["independent", "mute", "turns"])
+    iso_03: str = F("mute", "Ports 0 and 3", "TX against the other ports",
+                       "As ports 0 and 1.", choices=["independent", "mute", "turns"])
+    iso_12: str = F("mute", "Ports 1 and 2", "TX against the other ports",
+                       "As ports 0 and 1.", choices=["independent", "mute", "turns"])
+    iso_13: str = F("mute", "Ports 1 and 3", "TX against the other ports",
+                       "As ports 0 and 1.", choices=["independent", "mute", "turns"])
+    iso_23: str = F("mute", "Ports 2 and 3", "TX against the other ports",
+                       "As ports 0 and 1.", choices=["independent", "mute", "turns"])
+    bridge: str = F("off", "Bridge", "Topology across ports",
+                    "off = each port alone.  repeat = every message heard on one port goes out on every other once, a "
+                    "repeater chain east and west.  mesh = a mesh broadcast-plane frame heard on one port goes out on "
+                    "the others once, by the plane's own hop count and duplicate check.  hub_backbone = this node is "
+                    "a client on the backbone port and the hub on the others: pages for another cell go up the "
+                    "backbone, pages for its own spokes go down.",
+                    choices=["off", "repeat", "mesh", "hub_backbone"])
+    backbone_port: int = F(1, "Backbone port", "Topology across ports", "bridge hub_backbone: the port it is a client on.",
+                           0, 3)
 
 
 @dataclasses.dataclass

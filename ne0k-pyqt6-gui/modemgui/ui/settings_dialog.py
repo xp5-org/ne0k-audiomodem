@@ -13,58 +13,29 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QPushButton, QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
 from ..engine.modemcfg import OFDM_PRESETS, PRESETS, CssConfig, describe
+from ..engine.uipages import HIDDEN, PAGE_ALIASES, SECTION_CAPTIONS, TABS, tab_fields, widget_range
 from .appsettings import SECTIONS, AppSettings
 
 SECTION_OF = {c: k for k, c in SECTIONS.items()}      # config class -> its inspector / help prefix
 
-# Settings-menu pages: (key, title, ((section, groups), ...)).  groups None = every group of that section that no
-# other page claims, so a new group lands on its section's home page.  "Modem" holds what every mode shares; each
-# topology / PHY / mode has its own page.
-TABS = (("output", "Output Device", (("output", None),)),
-        ("mode", "Modem", (("general", ("Mode", "Addressing", "Carrier sense")),)),
-        ("css", "CSS", (("css", None),)),
-        ("ofdm", "OFDM", (("ofdm", None),)),
-        ("mesh", "Mesh", (("general", None),)),
-        ("hub", "Hub && Spoke", (("general", ("Hub & spoke",)),)),
-        ("bcast", "Broadcast", (("udp", None), ("cssbcast", None))),
-        ("sched", "Scheduled Carriers", (("ofdm", ("Carrier schedule",)),)),
-        ("ham", "Ident", (("ham", None),)),
-        ("serial", "Serial Port", (("serial", None),)),
-        ("remote", "Remote Control", (("remote", None),)),
-        ("diag", "Debug && Logging", (("diag", None),)))
-PAGE_ALIASES = {"ports": "serial", "general": "mode", "udp": "bcast", "cssbcast": "bcast"}   # older page keys
-# Set once elsewhere, the CSS / OFDM copies follow (apply(), MainWindow._apply_view_settings): addressing and the
-# channel on the Modem page, the sample rate on Output Device (an audio-device setting; I/Q devices have their own).
-HIDDEN = {"css": ("node_id", "peer_id", "fs"),
-          "ofdm": ("node_id", "peer_id", "fs", "channel", "mode", "role", "sender", "keyup_lead_s")}   # Modem > Mode
-# A page showing several sections heads each with a caption and what it is for.
-SECTION_CAPTIONS = {
-    "udp": ("OFDM streaming broadcast (UDP)",
-            "Modem = ofdm_broadcast: one continuous OFDM carrier, no handshake.  The sender airs the UDP datagrams an "
-            "encoder (ffmpeg) sends to it; every listener hands what it decodes to a player (VLC)."),
-    "cssbcast": ("CSS text broadcast (virtual serial port)",
-                 "A separate one-way port: text the host writes to a tty (a pty, like the serial port) goes out as CSS "
-                 "broadcast packets with a time code; each listener writes it to its own tty and keeps the clock.  "
-                 "Uses the CSS page's band and symbol settings.  Opened instead of the serial port, not with it."),
-}
 # Text fields that name a file or folder get a Browse... button: (folder?, dialog title, file filter).
 BROWSE = {"out_dir": (True, "Capture folder", ""),
           "schedule_tx": (False, "Carrier score for frames we send", "Carrier score (*.json)"),
           "schedule_rx": (False, "Carrier score for frames we receive", "Carrier score (*.json)"),
-          "bat_file": (False, "Saved BAT", "BAT (*.json)")}
+          "bat_file": (False, "Saved BAT", "BAT (*.json)"),
+          "codebook": (False, "Vocoder codebook", "Codebook (*.bin)")}
+SPEECH_CONNECTORS = ("sd", "pulse")         # sound cards: the only devices the voice page offers
 KEEP_ON_PRESET = ("node_id", "peer_id", "role", "mode", "sender", "hear_own", "backend", "fs")
 
 
-def tab_fields(cls, sec: str, groups) -> list[dict]:
-    """The described fields of ``cls`` that page (sec, groups) shows."""
-    claimed = {g for _k, _t, parts in TABS for s, gs in parts if s == sec and gs for g in gs}
-    return [d for d in describe(cls) if d["name"] not in HIDDEN.get(sec, ())
-            and (d["group"] in groups if groups else d["group"] not in claimed)]
-
-
-def _make(d: dict):
-    """Widget for one described field."""
+def _make(d: dict, devices=None):
+    """Widget for one described field.  devices maps "in" and "out" to the label, address pairs a device field offers."""
     kind, val = d["kind"], d["default"]
+    if d.get("device"):
+        w = QComboBox(); w.setEditable(True); w.addItem("(system default)", "")
+        for label, addr in (devices or {}).get(d["device"], ()):
+            w.addItem(label, addr)
+        return w
     if d.get("choices"):
         w = QComboBox()
         for c in d["choices"]:
@@ -73,13 +44,12 @@ def _make(d: dict):
     if kind is bool:
         return QCheckBox()
     if kind is int:
-        w = QSpinBox(); w.setRange(int(d.get("lo") if d.get("lo") is not None else 0),
-                                   int(d.get("hi") if d.get("hi") is not None else 1_000_000))
+        lo, hi = widget_range(d)
+        w = QSpinBox(); w.setRange(int(lo), int(hi))
         return w
     if kind is float:
         w = QDoubleSpinBox(); w.setDecimals(3)
-        w.setRange(d.get("lo") if d.get("lo") is not None else -1e6,
-                   d.get("hi") if d.get("hi") is not None else 1e6)
+        w.setRange(*widget_range(d))
         w.setSingleStep(d.get("step") or 0.1)
         return w
     return QLineEdit()
@@ -90,6 +60,8 @@ def _set(w, v) -> None:
         i = w.findData(v)
         if i < 0:
             i = w.findText(str(v))
+        if i < 0 and w.isEditable() and v:      # a device not plugged in now: keep the saved address
+            w.addItem(f"{v}  (not found)", v); i = w.count() - 1
         w.setCurrentIndex(max(i, 0))
     elif isinstance(w, QCheckBox):
         w.setChecked(bool(v))
@@ -101,6 +73,8 @@ def _set(w, v) -> None:
 
 def _get(w):
     if isinstance(w, QComboBox):
+        if w.isEditable() and w.currentText() != w.itemText(w.currentIndex()):
+            return w.currentText().strip()       # an address typed in by hand
         return w.currentData()
     if isinstance(w, QCheckBox):
         return w.isChecked()
@@ -130,7 +104,7 @@ class _Page(QWidget):
     """Part of one section on a settings page: optional caption, then one group box per field group.  The page
     holding it scrolls them all together (one scroll area per page)."""
 
-    def __init__(self, sect: _Section, sec: str, fields: list[dict], caption=None) -> None:
+    def __init__(self, sect: _Section, sec: str, fields: list[dict], caption=None, devices=None) -> None:
         super().__init__()
         cls = sect.cls
         self.names = [d["name"] for d in fields]
@@ -145,7 +119,7 @@ class _Page(QWidget):
             if form is None:
                 box = QGroupBox(d["group"]); form = QFormLayout(box); col.addWidget(box)
                 forms[d["group"]] = form
-            w = _make(d)
+            w = _make(d, devices)
             key = f"{SECTION_OF[cls]}.{d['name']}"
             w.setObjectName(d["name"]); w.setProperty("helpKey", key)
             if d.get("tip"):
@@ -316,6 +290,7 @@ class SettingsDialog(QDialog):
         self.pages: dict[str, _Section] = {}         # section -> its widgets (one section may span pages)
         self.tab_names: dict[str, list[tuple[str, list[str]]]] = {}   # page key -> (section, field names)
         tabs = self.tabs = QTabWidget(); tabs.setUsesScrollButtons(True)
+        devices = self._devices()
         for key, title, parts in TABS:
             holder = QWidget(); lay = QVBoxLayout(holder); lay.setContentsMargins(0, 0, 0, 0)
             inner = QWidget(); col = QVBoxLayout(inner)
@@ -328,14 +303,17 @@ class SettingsDialog(QDialog):
                     sect.preset = QComboBox(); sect.preset.addItem("(custom)"); sect.preset.addItems(presets)
                     row = QHBoxLayout(); row.addWidget(QLabel("Preset")); row.addWidget(sect.preset, 1)
                     lay.addLayout(row)
-                pg = _Page(sect, sec, tab_fields(sect.cls, sec, groups),
-                           SECTION_CAPTIONS.get(sec) if len(parts) > 1 else None)
+                pg = _Page(sect, sec, tab_fields(sect.cls, sec, groups), SECTION_CAPTIONS.get(sec), devices)
                 self.tab_names[key].append((sec, pg.names))
                 col.addWidget(pg)
             if key == "output":
                 col.addWidget(self._audio_mirror()); col.addLayout(self._responding_row())
             if key == "sched":
                 col.addWidget(self._schedule_summary())
+            if key == "voice":
+                self.voice_note = QLabel(""); self.voice_note.setObjectName("voice_clash")
+                self.voice_note.setWordWrap(True); self.voice_note.setStyleSheet("color:#c62828")
+                col.addWidget(self.voice_note)
             col.addStretch(1)
             sc = QScrollArea(); sc.setWidgetResizable(True); sc.setWidget(inner)
             lay.addWidget(sc, 1)
@@ -345,6 +323,11 @@ class SettingsDialog(QDialog):
         tabs.addTab(sc, RF_TAB[1])
         for sect in self.pages.values():
             sect.load(sect._cfg)
+        v = self.pages["voice"].w
+        for k in ("mic_device", "phones_device"):
+            v[k].currentTextChanged.connect(self._voice_changed)
+        v["talk"].currentIndexChanged.connect(self._voice_changed)
+        self._voice_changed()
         sched_at = [k for k, _t, _p in TABS].index("sched")
         tabs.currentChanged.connect(lambda i: i == sched_at and self.update_schedule_summary())
         g = self.pages["general"].w
@@ -366,6 +349,42 @@ class SettingsDialog(QDialog):
         lay = QVBoxLayout(self)
         lay.addWidget(QLabel("Both ends of a link must use the same band, timing and PHY settings."))
         lay.addWidget(tabs, 1); lay.addWidget(bb)
+
+    def _devices(self) -> dict:
+        """Sound devices for the device pickers, from the front page's registry: {"in": [...], "out": [...]}.
+        Only plain sound devices: a voice device is a microphone or headphones, never an I/Q or network one."""
+        out = {"in": [], "out": []}
+        session = getattr(self.io, "session", None)
+        if session is None:
+            return out
+        from ..audio import SINK, SOURCE
+        for k, kind in (("in", SOURCE), ("out", SINK)):
+            try:
+                devs = session.devices(kind)
+            except Exception:                 # a registry fault must not take the dialog down
+                continue
+            out[k] = [(f"{d.name}  [{d.address}]", d.address) for d in devs
+                      if d.connector in SPEECH_CONNECTORS and not d.monitor]
+        return out
+
+    def voice_clashes(self) -> list[str]:
+        """Voice devices that are also the modem's front-page devices: speech and modem audio would mix."""
+        if not self.io or "voice" not in self.pages:
+            return []
+        v, out = self.pages["voice"].w, []
+        if _get(v["mic_device"]) and _get(v["mic_device"]) == self.io.rx.currentData():
+            out.append("The microphone is the modem's RX device.")
+        if _get(v["phones_device"]) and _get(v["phones_device"]) == self.io.tx.currentData():
+            out.append("The headphones are the modem's TX device.")
+        return out
+
+    def _voice_changed(self, *_a) -> None:
+        v = self.pages["voice"].w
+        talk = _get(v["talk"])
+        v["ptt_key"].setEnabled(talk == "ptt")
+        for k in ("vox_db", "vox_hang_s"):
+            v[k].setEnabled(talk == "vox")
+        self.voice_note.setText("  ".join(self.voice_clashes()))
 
     def _topology_changed(self) -> None:
         """A mesh has no configured peer and beacons; point to point has a peer and no beacons."""

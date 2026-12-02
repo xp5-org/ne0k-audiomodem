@@ -24,6 +24,11 @@ Node a sits on BASE+0, b on BASE+1.  Both ends derive every length (message airt
 same arguments, so they need no channel between them other than the medium.  Prints ``GR CELL PASS|FAIL <kind>
 <mode> ...`` and writes --out JSON (what was sent, what was received, per message / frame).  A receiving end
 passes when at least --min-ok of what was sent arrived intact; a sending-only end passes when it sent everything.
+
+css --clock-truth PPM: the receiving end also checks its clock lock against the channel's known clock, the sender's
+clock against ours with fast = positive, from prereqs/gnuradio/gr_clock_truth.py.  Every delivered message's packet
+clock must sit within --clock-tol of it, and must move at most --clock-hold from the message before.  "none" = the
+channel's rate is not constant: only the hold is checked.
 """
 from __future__ import annotations
 
@@ -112,7 +117,7 @@ def run_css(a) -> int:
     s = _session(_addr(a.gr, a.end))
     link = CssLink(s, _css_cfg(a, me, peer), log=lambda m: print("[css]", m, flush=True) if a.verbose else None)
     link.start()
-    out = {"sent": [], "got": [], "sym": a.sym, "band": a.band, "amp": a.amp}
+    out = {"sent": [], "got": [], "sym": a.sym, "band": a.band, "amp": a.amp, "clock_truth": a.clock_truth}
     t_end = time.monotonic() + a.seconds
 
     def send_all(texts):
@@ -129,9 +134,11 @@ def run_css(a) -> int:
             for ev in s.drain():
                 if isinstance(ev, Decoded):
                     rec = {"text": ev.text, "src": ev.src, "seq": ev.seq, "ok": bool(ev.ok),
-                           "snr_db": round(float(ev.snr_db), 1), "t": round(time.monotonic(), 1)}
+                           "snr_db": round(float(ev.snr_db), 1), "t": round(time.monotonic(), 1),
+                           "clock_ppm": _sender_ppm(link, ev.grid_sps), "trk_ppm": _sender_ppm(link, None)}
                     out["got"].append(rec)
-                    print("RX %r src=%s ok=%s snr=%.1f" % (ev.text, ev.src, ev.ok, ev.snr_db), flush=True)
+                    print("RX %r src=%s ok=%s snr=%.1f clock %s ppm" % (ev.text, ev.src, ev.ok, ev.snr_db,
+                                                                        _fmt(rec["clock_ppm"])), flush=True)
                     need.discard(ev.text)
             time.sleep(0.1)
 
@@ -157,9 +164,48 @@ def run_css(a) -> int:
     out["delivered"] = len(got)
     min_ok = a.amount if a.min_ok is None else a.min_ok
     snr = [g["snr_db"] for g in out["got"] if g["text"] in got]
-    return _report(a, "PASS" if len(got) >= min_ok else "FAIL",
-                   "delivered=%d/%d (need %d) sent=%d snr=%s" % (len(got), a.amount, min_ok, len(out["sent"]),
-                                                                 "%.1f" % np.median(snr) if snr else "-"), out)
+    first = {}
+    for g in out["got"]:
+        if g["ok"] and g["text"] in got and g["text"] not in first:
+            first[g["text"]] = g["clock_ppm"]
+    clock_ok, clock_msg = clock_check([first[t] for t in theirs if t in first], a.clock_truth, a.clock_tol, a.clock_hold)
+    out["clock"] = clock_msg
+    return _report(a, "PASS" if len(got) >= min_ok and clock_ok else "FAIL",
+                   "delivered=%d/%d (need %d) sent=%d snr=%s %s" % (len(got), a.amount, min_ok, len(out["sent"]),
+                                                                    "%.1f" % np.median(snr) if snr else "-", clock_msg), out)
+
+
+def _fmt(v):
+    return "-" if v is None else "%+.1f" % v
+
+
+def _sender_ppm(link, grid_sps):
+    """The sender's clock against ours, fast = positive, from a packet's grid; grid None = the receiver's tracked
+    clock now.  The Python receiver's ppm of a grid is samples per symbol over nominal, the opposite sign."""
+    rx = getattr(link, "stream", None)
+    if rx is None:
+        return None
+    if grid_sps is None:
+        v = (getattr(rx, "clock", None) or {}).get("ppm")
+    else:
+        v = rx.ppm(grid_sps)
+    return None if v is None or v != v else round(-float(v), 2)
+
+
+def clock_check(vals, truth, tol, hold):
+    """vals = the packet clock of each delivered message, in order.  -> (ok, text)."""
+    if truth is None:
+        return True, "clock=unchecked"
+    have = [v for v in vals if v is not None]
+    if len(have) < len(vals):
+        return False, "clock=missing on %d message(s)" % (len(vals) - len(have))
+    bad = []
+    if truth is not None and truth != "none":
+        bad += ["%+.1f off truth %+.1f" % (v, truth) for v in have if abs(v - truth) > tol]
+    bad += ["step %+.1f -> %+.1f" % (p, q) for p, q in zip(have, have[1:]) if abs(q - p) > hold]
+    txt = "clock=[%s] truth=%s tol=%g hold=%g" % (" ".join("%+.1f" % v for v in have),
+                                                  "none" if truth in (None, "none") else "%+.1f" % truth, tol, hold)
+    return not bad, txt + ("" if not bad else " BAD: " + "; ".join(bad))
 
 
 # -- rl ---------------------------------------------------------------------------------------------------------------
@@ -304,6 +350,10 @@ def main(argv=None) -> int:
     ap.add_argument("--gap", type=float, default=1.0, help="silence between messages / frames (s)")
     ap.add_argument("--sym", type=float, default=0.05, help="css / mesh: CSS symbol_dur (s)")
     ap.add_argument("--chunk", type=int, default=2, help="css / mesh: CSS chunk_size")
+    ap.add_argument("--clock-truth", default=None, type=lambda v: v if v == "none" else float(v),
+                    help="css end b: the channel's clock in ppm, sender fast = positive, or none; unset = no clock check")
+    ap.add_argument("--clock-tol", type=float, default=20.0, help="css: packet clock within this many ppm of the truth")
+    ap.add_argument("--clock-hold", type=float, default=10.0, help="css: packet clock moves at most this many ppm per message")
     ap.add_argument("--backend", default="c", choices=["c", "python"], help="css / mesh: CSS codec backend")
     ap.add_argument("--rl", default="G=16,fec=cc,acq=wide,track=clock,mrc=noise", help="rl: G and RobustLink options")
     ap.add_argument("--n-fft", type=int, default=4096)

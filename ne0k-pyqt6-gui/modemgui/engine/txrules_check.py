@@ -45,13 +45,14 @@ NUM, BOOL, TEXT, IDENT, LIST, OBJ = "number", "true/false", "text", "id", "list"
 TOP_KEYS = {"rulesets": (OBJ, True), "about": (TEXT, False)}
 RULESET_KEYS = {"name": (TEXT, True), "verify": (BOOL, True), "sub_bands": (LIST, True)}
 SUB_KEYS = {"id": (IDENT, True), "lo_hz": (NUM, True), "hi_hz": (NUM, True), "max_eirp_dbm": (NUM, True),
-            "src": (TEXT, True), "access": (LIST, False), "min_bw_hz": (NUM, False),
-            "requires_hopping": (BOOL, False)}
+            "src": (TEXT, True), "access": (LIST, False), "min_bw_hz": (NUM, False), "max_bw_hz": (NUM, False),
+            "requires_hopping": (BOOL, False), "hop": (OBJ, False)}
+HOP_KEYS = {"min_channels": (NUM, True), "min_spacing_hz": (NUM, False), "spacing_bw_frac": (NUM, False)}
 ACCESS_KEYS = {"mode": (IDENT, True), "max_eirp_dbm": (NUM, False), "duty_max": (NUM, False),
                "duty_window_s": (NUM, False), "mu_max": (NUM, False), "max_burst_s": (NUM, False),
                "on_max_s": (NUM, False), "on_window_s": (NUM, False), "min_off_s": (NUM, False),
                "min_off_frac": (NUM, False), "lbt": (OBJ, False), "requires_afa": (BOOL, False),
-               "src": (TEXT, False)}
+               "afa_min_channels": (NUM, False), "per_channel": (BOOL, False), "src": (TEXT, False)}
 LBT_KEYS = {"listen_s": (NUM, True), "listen_rand_s": (NUM, False), "threshold_dbm": (NUM, False),
             "threshold_dbm_per_mhz": (NUM, False), "power_ref_dbm": (NUM, False)}
 
@@ -182,6 +183,9 @@ def _check_access(where, d, errs):
         errs.append(f"{where}: 'duty_max' or 'mu_max' needs 'duty_window_s'")
     if "duty_window_s" in d and "duty_max" not in d and "mu_max" not in d:
         errs.append(f"{where}: 'duty_window_s' needs 'duty_max' or 'mu_max'")
+    _range(where, d, "afa_min_channels", 1.0, 1000.0, errs)
+    if "afa_min_channels" in d and not d.get("requires_afa"):
+        errs.append(f"{where}: 'afa_min_channels' only goes with 'requires_afa': true")
     on, win = _num(d, "on_max_s"), _num(d, "on_window_s")
     if on is not None and win is not None and on > win:
         errs.append(f"{where}: on_max_s {on:g} is longer than on_window_s {win:g}")
@@ -196,6 +200,18 @@ def _check_sub(where, d, errs):
     _range(where, d, "hi_hz", LO_HZ_MIN, HI_HZ_MAX, errs)
     _range(where, d, "max_eirp_dbm", EIRP_MIN, EIRP_MAX, errs)
     _range(where, d, "min_bw_hz", 0.0, HI_HZ_MAX, errs)
+    _range(where, d, "max_bw_hz", 0.0, HI_HZ_MAX, errs, lo_open=True)
+    bmin, bmax = _num(d, "min_bw_hz"), _num(d, "max_bw_hz")
+    if bmin is not None and bmax is not None and not bmin < bmax:
+        errs.append(f"{where}: min_bw_hz {bmin:g} must be below max_bw_hz {bmax:g}")
+    if "hop" in d:
+        hw = f"{where}.hop"
+        if not d.get("requires_hopping"):
+            errs.append(f"{where}: 'hop' only goes with 'requires_hopping': true")
+        if _keys(hw, d["hop"], HOP_KEYS, errs):
+            _range(hw, d["hop"], "min_channels", 1.0, 10000.0, errs)
+            _range(hw, d["hop"], "min_spacing_hz", 0.0, HI_HZ_MAX, errs)
+            _range(hw, d["hop"], "spacing_bw_frac", 0.0, 100.0, errs)
     lo, hi = _num(d, "lo_hz"), _num(d, "hi_hz")
     if lo is not None and hi is not None and not lo < hi:
         errs.append(f"{where}: lo_hz {lo:g} must be below hi_hz {hi:g}")
@@ -252,7 +268,7 @@ RESERVED_KEYS = ("describe",)
 CODE_KINDS = {"f": "number", "mod": "choice", "dev": "number", "af": "number", "occ": "number", "eirp": "number",
               "pout": "number", "ant": "number", "loss": "number", "atten": "number", "region": "choice",
               "access": "choice", "margin": "number", "fs_dbm": "number", "tail": "number", "hop": "flag",
-              "afa": "flag"}
+              "afa": "flag", "channels": "text", "hop_dwell": "number", "hop_seed": "number"}
 PTOP_KEYS = {"about": (TEXT, False), "groups": (LIST, True), "params": (LIST, True)}
 PARAM_KEYS = {"key": (TEXT, True), "label": (TEXT, True), "group": (TEXT, True), "kind": (TEXT, True),
               "help": (TEXT, False), "lo": (NUM, False), "hi": (NUM, False), "step": (NUM, False),

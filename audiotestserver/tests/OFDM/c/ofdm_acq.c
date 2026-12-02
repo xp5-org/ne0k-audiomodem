@@ -273,6 +273,13 @@ static float top_k_mean(const float *mag, const float *ck, float *scratch,
 int ofdm_acq_run(ofdm_acq *a, const double *rx, int n,
                  double *metric_out, int metric_cap, ofdm_acq_info *info)
 {
+    return ofdm_acq_run_from(a, rx, n, metric_out, metric_cap, info, 0);
+}
+
+int ofdm_acq_run_from(ofdm_acq *a, const double *rx, int n,
+                      double *metric_out, int metric_cap, ofdm_acq_info *info,
+                      int c_from)
+{
     int n_pos, n_cand, p, c, i, j;
 
     if (!a || !rx || !metric_out || !info) return -1;
@@ -289,8 +296,10 @@ int ofdm_acq_run(ofdm_acq *a, const double *rx, int n,
     if (metric_cap < n_cand) return -2;
 
     info->n_cand = n_cand; info->n_pos = n_pos; info->start_step = a->step;
+    if (c_from < 0) c_from = 0;
+    if (c_from >= n_cand) return 0;
 
-    for (p = 0; p < n_pos; p++) {
+    for (p = c_from; p < n_pos; p++) {
         size_t ro = (size_t)(p % a->ring_rows) * a->n_occupied;
         row_at(a, rx, p, a->ring + ro);
 #ifdef ACQ_MAG_CACHE
@@ -299,7 +308,7 @@ int ofdm_acq_run(ofdm_acq *a, const double *rx, int n,
 #endif
 
         c = p - a->span;
-        if (c < 0) continue;
+        if (c < c_from) continue;
 
         for (i = 0; i < a->n_occupied; i++) {
             a->acc[i].re = a->acc[i].im = 0.0f;

@@ -20,6 +20,7 @@ METER_FLOOR_DB = -80
 class IoPanel(QWidget):
     message = Signal(str)
     power_clicked = Signal()
+    calibrate_clicked = Signal()        # Calibrate link: start, or stop the one running
     _test_done = Signal(str)            # worker thread -> GUI thread
 
     def __init__(self, session: Session, settings: QSettings | None = None, parent=None):
@@ -37,6 +38,15 @@ class IoPanel(QWidget):
         self.power_btn.setToolTip("Power the modem on: it handshakes and trains with its peer right away. "
                                   "Stop it to change modem settings.")
         self.test_btn = QPushButton("Test loopback")
+        self.cal_btn = QPushButton("Calibrate link")
+        self.cal_btn.setEnabled(False)
+        self.cal_btn.setToolTip("Run the modem's real OFDM handshake probe, table and DATA frames with the peer a few "
+                                "times and PASS or FAIL the pair, with each side's clock offset and device rates.  "
+                                "Modem off; press it on both hosts within a minute or so, with the same OFDM "
+                                "settings.  Same as CALIBRATE LINK on the control port.")
+        self.fpu_lbl = QLabel(); self.fpu_lbl.setWordWrap(True)    # the start-up FPU check failed: set_fpu
+        self.fpu_lbl.setStyleSheet("color: #c62828; font-weight: bold")
+        self.fpu_lbl.hide()
         self.unavail = QLabel(); self.unavail.setWordWrap(True)
         self.unavail.setStyleSheet("color: gray")
         self.route = QLabel(); self.route.setWordWrap(True)       # what a non-audio I/O type opens
@@ -59,12 +69,14 @@ class IoPanel(QWidget):
         row = QGridLayout()                 # 2 x 2: four buttons in one row made the column ~400 px wide
         for i, b in enumerate((self.open_btn, self.power_btn, self.refresh_btn, self.test_btn)):
             row.addWidget(b, i // 2, i % 2)
+        row.addWidget(self.cal_btn, 2, 0, 1, 2)
         meters = QHBoxLayout()
         meters.addWidget(self.peak, 1); meters.addWidget(self.peak_lbl)
         meters.addWidget(self.clip_lbl); meters.addWidget(self.tx_lbl)
         box = QGroupBox("Audio I/O")
         lay = QVBoxLayout(box)
-        lay.addLayout(dev); lay.addWidget(self.route); lay.addWidget(self.unavail); lay.addLayout(row); lay.addLayout(meters)
+        lay.addLayout(dev); lay.addWidget(self.route); lay.addWidget(self.unavail); lay.addLayout(row); lay.addWidget(self.fpu_lbl)
+        lay.addLayout(meters)
         outer = QVBoxLayout(self); outer.setContentsMargins(0, 0, 0, 0); outer.addWidget(box)
 
         self.rx.currentIndexChanged.connect(lambda _i: self.show_io_type())
@@ -73,6 +85,7 @@ class IoPanel(QWidget):
         self.open_btn.clicked.connect(self.toggle_open)
         self.test_btn.clicked.connect(self.run_test)
         self.power_btn.clicked.connect(self.power_clicked)
+        self.cal_btn.clicked.connect(self.calibrate_clicked)
         self._test_done.connect(self._on_test_done)
         self.refresh()
 
@@ -224,9 +237,19 @@ class IoPanel(QWidget):
 
     # -- engine events ------------------------------------------------------
 
+    def set_fpu(self, res) -> None:
+        """Show the FPU warning under the modem buttons when the start-up check failed; engine/fpucheck.py."""
+        if res.ok:
+            self.fpu_lbl.hide()
+            return
+        self.fpu_lbl.setText(f"FPU {res.summary}.  Faulty FPU: the modem may decode nothing or garbage.")
+        self.fpu_lbl.setToolTip("\n".join(f"{c.name}: {'ok' if c.ok else 'FAILED'}  {c.detail}" for c in res.checks))
+        self.fpu_lbl.show()
+
     def on_status(self, st: Status) -> None:
         self.open_btn.setText("Close audio" if st.state == "open" else "Open audio")
         self.power_btn.setEnabled(st.state == "open")
+        self.cal_btn.setEnabled(st.state == "open" and self.power_btn.text() == "Start modem")
         if st.state != "open":
             self.set_powered(False)
         for w in (self.rx, self.tx, self.refresh_btn, self.test_btn):
@@ -242,6 +265,14 @@ class IoPanel(QWidget):
     def set_powered(self, on: bool) -> None:
         self.power_btn.setText("Stop modem" if on else "Start modem")
         self.open_btn.setEnabled(not on)             # audio stays open while the modem runs
+        self.cal_btn.setEnabled(not on and self.session.is_open)     # link calibration runs its own links
+
+    def set_calibrating(self, on: bool) -> None:
+        """While a link calibration runs its button stops it, and the modem and the audio stay as they are."""
+        self.cal_btn.setText("Stop calibration" if on else "Calibrate link")
+        self.cal_btn.setEnabled(on or self.session.is_open)
+        self.power_btn.setEnabled(not on and self.session.is_open)
+        self.open_btn.setEnabled(not on)
 
     def on_levels(self, lv: Levels) -> None:
         self.peak.setValue(int(max(METER_FLOOR_DB, lv.peak_db)))

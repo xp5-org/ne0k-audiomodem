@@ -211,8 +211,12 @@ def test_gui_host_settings_actions_and_serial_port(tmp_path):
         # two-way ranging: SOLVE is pure arithmetic; INIT over the loopback hears its own burst but nobody answers
         assert ask("RANGE BOGUS")[1].startswith("ERR RANGE RESPOND")
         assert ask("RANGE SOLVE rtt=1.0")[1].startswith("ERR turn= is required")
-        lines, ok = ask("RANGE SOLVE rtt=0.517492711 turn=0.5")
-        assert ok == "OK" and "range.distance_m=3.000" in lines, lines
+        lines, ok = ask("RANGE SOLVE rtt=0.517492711 turn=0.5 speed=343")
+        assert ok == "OK" and "range.distance_m=3.000" in lines and "range.temp_c=-" in lines, lines
+        lines, ok = ask("RANGE SOLVE rtt=0.517492711 turn=0.5 temp=0")
+        assert ok == "OK" and "range.distance_m=2.898" in lines and "range.speed_m_s=331.30" in lines, lines
+        lines, ok = ask("RANGE SOLVE rtt=0.517492711 turn=0.5")             # css.range_temp_c, 20 C
+        assert ok == "OK" and "range.temp_c=20" in lines and "range.speed_m_s=343.21" in lines, lines
         assert ask("RANGE INIT sym=5")[1].startswith("ERR symbol_dur 5")
         lines, ok = ask("RANGE INIT 2 sym=0.05", timeout=30)
         assert ok == "OK" and "range.ok=no" in lines and any("no reply within" in ln for ln in lines), lines

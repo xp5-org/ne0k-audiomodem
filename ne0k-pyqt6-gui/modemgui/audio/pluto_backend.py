@@ -470,6 +470,10 @@ class _Board:
                                 region=o.get("region", ""), access=o.get("access", ""),
                                 burst_tail_s=self.unkey_blocks() * self.nblock / self.spec.rate + HW_BLOCK_S)
 
+    def tune(self, lo: str, hz: float) -> None:
+        """Retune one LO, altvoltage0 RX or altvoltage1 TX: the TX gate's hop or agile channel."""
+        self.drv.write_attr(self.ctx, PHY, lo, True, "frequency", str(int(hz)))
+
     def unkey_blocks(self) -> int:
         return max(1, math.ceil(self.o["unkey"] * self.spec.rate / self.nblock))
 
@@ -512,6 +516,10 @@ class PlutoSource(Source):
         self._t: threading.Thread | None = None
         self._buf = None
         board.attach(self)
+
+    def tune(self, hz: float) -> None:
+        """The RX LO follows the TX gate's channel: the hop slot's, or the agile one."""
+        self.b.tune("altvoltage0", hz)
 
     def start(self, on_block: Callable[[np.ndarray], None]) -> None:
         b = self.b
@@ -562,6 +570,10 @@ class PlutoSink(Sink):
         self._t: threading.Thread | None = None
         self._buf = None
         board.attach(self)
+
+    def tune(self, hz: float) -> None:
+        """Retune the TX LO before a burst on another channel; the pipe calls it from the gate's decision."""
+        self.b.tune("altvoltage1", hz)
 
     def start(self, pull: Callable[[int], np.ndarray]) -> None:
         b = self.b

@@ -130,9 +130,23 @@ static int key_of(unsigned short kc)
     case 115: return PK_HOME;
     case 119: return PK_END;
     case 53: return PK_ESC;
+    case 122: return PK_F1;
+    case 120: return PK_F2;
+    case 99: return PK_F3;
+    case 118: return PK_F4;
+    case 96: return PK_F5;
+    case 97: return PK_F6;
+    case 98: return PK_F7;
+    case 100: return PK_F8;
+    case 101: return PK_F9;
+    case 109: return PK_F10;
+    case 103: return PK_F11;
+    case 111: return PK_F12;
     default: return PK_NONE;
     }
 }
+
+static int ctrl_owed = -1;   /* a Control edge not handed out yet: Shift changed in the same event */
 
 /* one NSEvent -> at most one PEvent; returns 1 when *e was filled */
 static int translate(id ev, PEvent *e)
@@ -171,10 +185,12 @@ static int translate(id ev, PEvent *e)
         if (e->key == PK_NONE && u && (unsigned char)u[0] >= 32 && (unsigned char)u[0] < 127) e->ch = u[0];
         out = e->key != PK_NONE || e->ch;
     } break;
-    case 12: {                                                        /* modifiers changed: shift for text selection */
-        static int shift;
-        int now = (fl & (1UL << 17)) != 0;
+    case 12: {                                 /* modifiers changed: Shift for text selection, Control as a key of its own */
+        static int shift, ctrl;
+        int now = (fl & (1UL << 17)) != 0, cnow = (fl & (1UL << 18)) != 0;
+        if (cnow != ctrl) { ctrl = cnow; ctrl_owed = cnow; }
         if (now != shift) { shift = now; e->type = PE_KEY; e->key = PK_SHIFT; e->down = now; out = 1; }
+        else if (ctrl_owed >= 0) { e->type = PE_KEY; e->key = PK_CTRL; e->down = ctrl_owed; ctrl_owed = -1; out = 1; }
     } break;
     default: break;
     }
@@ -208,6 +224,10 @@ int plat_next(PEvent *e)
         pending = 0;
         got = translate(ev, e);
         MSG(MsgV)(ev, S("release"));
+    }
+    if (!got && ctrl_owed >= 0) {
+        memset(e, 0, sizeof *e);
+        e->type = PE_KEY; e->key = PK_CTRL; e->down = ctrl_owed; ctrl_owed = -1; got = 1;
     }
     while (!got) {
         id ev = MSG(MsgNext)(app, S("nextEventMatchingMask:untilDate:inMode:dequeue:"), ~0UL,

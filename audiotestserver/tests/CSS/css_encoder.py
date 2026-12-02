@@ -80,7 +80,7 @@ from pathlib import Path
 
 import numpy as np
 
-from css_fec import SEQ_CHUNKS, SEQ_LAST
+from css_fec import SEQ_CHUNKS, SEQ_LAST, crc_mask
 
 # css_encoder runs as a standalone subprocess from tests/CSS/, so reach
 # shared.py (at the repo root) by adding THAT to sys.path -- two levels up,
@@ -318,6 +318,8 @@ def encode(cfg):
     crc_bytes       = int(  cfg.get("crc_bytes",       CRC_BYTES))
     if crc_bytes not in (4, 2):
         raise ValueError(f"crc_bytes={crc_bytes} (must be 4 or 2)")
+    # The geometry's own CRC mask, css_fec.SHORT_CRC_XOR: 0 = the plain CRC.  Written into info.json too.
+    crc_xor         = int(  cfg.get("crc_xor",         0))
     interleave_rows = int(  cfg.get("interleave_rows", 0))
     diff_enc        = bool( cfg.get("diff_encode",     False))
     conv_code       = cfg.get("conv_code", None)
@@ -577,7 +579,7 @@ def encode(cfg):
             if last_flag and i + chunk_size >= len(raw_data):
                 seq_num |= SEQ_LAST
             if enc_c is not None:
-                inner = enc_c.enc_inner(enc_g, seq_num, chunk)
+                inner = crc_mask(enc_c.enc_inner(enc_g, seq_num, chunk), chunk_size, crc_bytes, crc_xor)
                 frame = rs_encode_frame(inner, rs_codec)
                 bits = enc_c.enc_bits(enc_g, frame,
                                       diff_ref=preamble[-1] if diff_enc else 0)
@@ -589,7 +591,7 @@ def encode(cfg):
                 continue
             crc     = frame_crc(seq_num, chunk, crc_bytes)
 
-            inner = bytes([seq_num]) + chunk + crc
+            inner = crc_mask(bytes([seq_num]) + chunk + crc, chunk_size, crc_bytes, crc_xor)
             frame = rs_encode_frame(inner, rs_codec)
 
             bits = []
@@ -643,7 +645,7 @@ def encode(cfg):
         info = {
             "fs": fs, "f_min": f_min, "f_max": f_max,
             "symbol_dur": symbol_dur, "chunk_size": chunk_size,
-            "crc_bytes": crc_bytes, "rs_t": rs_t,
+            "crc_bytes": crc_bytes, "crc_xor": crc_xor, "rs_t": rs_t,
             "rs_parity_bytes": rs_parity_bytes,
             "interleave_rows": interleave_rows,
             "training_symbols": training_symbols,

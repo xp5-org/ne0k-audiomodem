@@ -1334,6 +1334,41 @@ def _resample(x: np.ndarray, fs_in: int, fs_out: int) -> np.ndarray:
                          fs_out // g, fs_in // g).astype(np.float32)
 
 
+CLOCK_PPM_AGREE = 10.0          # the two quarter pairs must agree this closely, ppm, or no clock offset is reported
+
+
+def probe_clock_ppm(cap: np.ndarray, start: int, n_syms: int, cfg: dict):
+    """Sample-clock offset of the probe's sender against this receiver, in ppm, or None.
+
+    The periodic block repeats one symbol with its cyclic prefix, so the waveform there is periodic in
+    symbol_samples, and a window of exactly that length anywhere inside it is a cyclic shift of one period: no
+    alignment is needed, and a frame_start a fraction of a symbol out does no harm.  A clock offset shows only as a
+    delay that grows by the same amount every symbol.  The run, less one symbol at each end, is cut into four
+    quarters, each summed into one window and transformed; the phase slope across the band's harmonics of quarter 3
+    against quarter 1, and of 4 against 2, is the delay over half the run.  The mean of the two is the offset; when
+    they differ by more than CLOCK_PPM_AGREE the probe is too weak to tell and the answer is None.  Positive = the
+    peer's symbols arrive longer than nominal: this receiver's clock runs fast against the sender's, the sign
+    calibrate.py's clock_ppm uses.  Mirrored by hsp_clock_ppm in the c89 app's hs_probe.c."""
+    N, CP, lo, n_occ = int(cfg["n_fft"]), int(cfg["cp_len"]), int(cfg["bin_lo"]), int(cfg["n_occupied"])
+    sym, q = N + CP, (int(n_syms) - 2) // 4
+    base = start + sym
+    if q < 4 or base < 0 or base + 4 * q * sym > len(cap):
+        return None
+    m_lo, m_hi = lo * sym // N, -(-(lo + n_occ - 1) * sym // N)
+    w = np.asarray(cap[base:base + 4 * q * sym], np.float64).reshape(4, q, sym).sum(axis=1)
+    f = np.fft.rfft(w, axis=1)[:, m_lo:m_hi + 1]
+    d = []
+    for a, b in ((0, 2), (1, 3)):
+        x = f[b] * np.conj(f[a])
+        z = np.sum(x[1:] * np.conj(x[:-1]))
+        if abs(z) == 0.0:
+            return None
+        d.append(-math.atan2(z.imag, z.real) * sym / (2.0 * math.pi) / (2 * q * sym) * 1e6)
+    if abs(d[0] - d[1]) > CLOCK_PPM_AGREE:
+        return None
+    return round(0.5 * (d[0] + d[1]), 2)
+
+
 def try_decode_probe(capture: np.ndarray, mic_fs: int,
                      rates=HS_RATES, threshold: float = 0.25,
                      min_syms: int = 12, band: tuple | None = None):
@@ -1403,6 +1438,8 @@ def try_decode_probe(capture: np.ndarray, mic_fs: int,
             "bat_summary":   modem.bat_summary(bat),
             "n_carriers":    int(cfg["n_data_carriers"]),
             "n_active":      int(np.sum(bat > 0)),
+            # the sender's sample clock against ours, from the periodic block's drift
+            "clock_ppm":     probe_clock_ppm(cap, int(res["frame_start"]), int(res["n_syms"]), cfg),
             "bat_cost":      bat_cost,
             # per-subcarrier frequency/SNR/bits for the report's BAT chart;
             # this is the only place the measurement still exists unreduced

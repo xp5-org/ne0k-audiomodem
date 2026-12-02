@@ -226,11 +226,14 @@ def eirp_dbm(o: dict, where: str = "rf") -> float:
 
 def make_hint(centre_hz: float, bw_hz: float, eirp: float | None, *, region: str = "", access: str = "",
               rx_fs_dbm: float | None = None, burst_tail_s: float = 0.0, hopping: bool = False,
-              afa: bool = False, margin: float | None = None, params: dict | None = None) -> dict:
-    """The ``tx_gate_hint`` dict engine/txrules reads.  A connector that drives a radio calls this itself."""
+              afa: bool = False, margin: float | None = None, params: dict | None = None,
+              channels: str = "", hop_dwell_s: float = 0.0, hop_seed: int = 1) -> dict:
+    """The ``tx_gate_hint`` dict engine/txrules reads.  A connector that drives a radio calls this itself.
+    ``channels``: the hop or agility set as the channels parameter writes it."""
     h = dict(centre_hz=float(centre_hz), bw_hz=float(bw_hz), eirp_dbm=None if eirp is None else float(eirp),
              rx_fs_dbm=rx_fs_dbm, region=region, access=access, burst_tail_s=float(burst_tail_s),
-             hopping=bool(hopping), afa=bool(afa))
+             hopping=bool(hopping), afa=bool(afa), channels=str(channels or ""), hop_dwell_s=float(hop_dwell_s or 0.0),
+             hop_seed=int(hop_seed if hop_seed is not None else 1))
     if margin is not None:
         h["margin"] = float(margin)
     if params:
@@ -251,7 +254,8 @@ def hint_from(text: str, spec: StreamSpec, where: str = "rf") -> dict:
     return make_hint(o["f"], occupied_hz(o, spec, where), eirp_dbm(o, where), region=o.get("region", ""),
                      access=o.get("access", ""), rx_fs_dbm=o.get("fs_dbm"), burst_tail_s=o.get("tail", 0.0),
                      hopping=o.get("hop", False), afa=o.get("afa", False), margin=o.get("margin"),
-                     params=_extra(o))
+                     params=_extra(o), channels=o.get("channels", ""), hop_dwell_s=o.get("hop_dwell", 0.0),
+                     hop_seed=o.get("hop_seed", 1))
 
 
 def apply(sink, text: str, spec: StreamSpec, where: str = "rf") -> None:
@@ -268,7 +272,8 @@ def apply(sink, text: str, spec: StreamSpec, where: str = "rf") -> None:
                          f"{', '.join(bad)} as its own options, the rf suffix may set only {', '.join(allowed)}")
     h = dict(own)
     for k, hk in (("region", "region"), ("access", "access"), ("fs_dbm", "rx_fs_dbm"), ("tail", "burst_tail_s"),
-                  ("margin", "margin")):
+                  ("margin", "margin"), ("hop", "hopping"), ("afa", "afa"), ("channels", "channels"),
+                  ("hop_dwell", "hop_dwell_s"), ("hop_seed", "hop_seed")):
         if k in o:
             h[hk] = o[k]
     extra = _extra(o)

@@ -63,6 +63,14 @@ int ofdm_acq_init(ofdm_acq **a, void *mem, size_t memlen,
 int ofdm_acq_run(ofdm_acq *a, const double *rx, int n,
                  double *metric_out, int metric_cap, ofdm_acq_info *info);
 
+/* The same scan for candidates c >= c_from only: metric_out[0..c_from) must
+ * already hold what ofdm_acq_run wrote for these samples, and is left alone.
+ * Candidate c reads only grid rows c .. c + span, so each value is the one
+ * the full scan gives.  c_from <= 0 is ofdm_acq_run. */
+int ofdm_acq_run_from(ofdm_acq *a, const double *rx, int n,
+                      double *metric_out, int metric_cap, ofdm_acq_info *info,
+                      int c_from);
+
 /* Introspection for the host harness / sizing reports. 0 on NULL. */
 int ofdm_acq_ring_rows(const ofdm_acq *a);
 int ofdm_acq_nfft(const ofdm_acq *a);

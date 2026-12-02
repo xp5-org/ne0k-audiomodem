@@ -14,7 +14,7 @@ from PySide6.QtCore import QSettings
 
 from ..audio import rfhint
 from ..engine.appconfig import SECTIONS
-from ..engine.modemcfg import CssBcastConfig, CssConfig, DiagConfig, GeneralConfig, HamConfig, OfdmConfig, OutputConfig, RemoteConfig, SerialConfig, UdpConfig
+from ..engine.modemcfg import CssBcastConfig, CssConfig, DiagConfig, GeneralConfig, HamConfig, OfdmConfig, OutputConfig, RemoteConfig, SerialConfig, UdpConfig, VoiceConfig
 
 
 class AppSettings:
@@ -30,6 +30,7 @@ class AppSettings:
         self.cssbcast: CssBcastConfig
         self.diag: DiagConfig
         self.remote: RemoteConfig
+        self.voice: VoiceConfig
         for name, cls in SECTIONS.items():
             setattr(self, name, self._load(name, cls))
         self.rf: dict = self._load_rf()           # RF / TX rules page: keys from txrules/rf_params.json

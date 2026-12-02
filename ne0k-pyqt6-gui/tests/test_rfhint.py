@@ -86,7 +86,7 @@ def test_hint_needs_centre_and_power():
         rfhint.hint_from("f=915M", IQ)
     h = rfhint.hint_from("f=915M,eirp=-3,region=us-15.249,tail=0.01", IQ)
     assert h == dict(centre_hz=915e6, bw_hz=200e3, eirp_dbm=-3.0, rx_fs_dbm=None, region="us-15.249", access="",
-                     burst_tail_s=0.01, hopping=False, afa=False)
+                     burst_tail_s=0.01, hopping=False, afa=False, channels="", hop_dwell_s=0.0, hop_seed=1)
 
 
 # -- registry: any sink ----------------------------------------------------------------

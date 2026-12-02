@@ -62,6 +62,10 @@ size_t ofdm_cxmod_workspace_fec(const ofdm_cxcfg *x, const int *bits_per_bin, in
 int ofdm_cxmod_init_fec(ofdm_cxmod **m, void *mem, size_t memlen,
                         const ofdm_cxcfg *x, const int *bits_per_bin, int fec);
 
+/* The frame arithmetic alone, no workspace: data symbols and body symbols, CE + data + SYNCs, of one frame at this
+ * geometry, table and fec.  0, or -1 when the table or fec does not fit. */
+int  ofdm_cxmod_plan_syms(const ofdm_cxcfg *x, const int *bits_per_bin, int fec, int *data_syms, int *body_syms);
+
 int  ofdm_cxmod_bits_per_sym(const ofdm_cxmod *m);
 int  ofdm_cxmod_data_syms(const ofdm_cxmod *m);
 int  ofdm_cxmod_body_syms(const ofdm_cxmod *m);      /* CE + data + SYNCs */
@@ -84,6 +88,30 @@ long ofdm_cxmod_encode_ex(ofdm_cxmod *m, const unsigned char *data, int n_bytes,
  * number and exactly c.chunk_bytes of chunk.  Same error codes. */
 long ofdm_cxmod_frame(ofdm_cxmod *m, unsigned seq, const unsigned char *chunk,
                       double *out_iq, long out_cap);
+
+/* Transmit diversity: ntx 1 is the frame above, ntx 2 the same bytes over two TX chains that share a sample clock
+ * and LO, an Alamouti code per data carrier over pairs of data symbols.  Both ends must use the same ntx.
+ *   - The data symbols come in pairs, A then B, so ntx 2 rounds data_syms up to even; a SYNC may sit between the
+ *     two.  Chain 1 sends A then -conj(B), chain 2 sends B then conj(A), cell by cell; the pilots are plain on both.
+ *   - The CE is +ce on both chains; SYNC j is +ce on chain 1 and (-1)^(j+1) ce on chain 2, so the receiver gets each
+ *     chain's channel from the CE and SYNC 0, and again from each later SYNC and the one before it.  sync_period
+ *     must be at least 1.
+ *   - Every cell of chain 2, its SC preamble included, is cyclically delayed by max(1, cp_len / 8) samples: the sum
+ *     the receiver's sync and pilots see is then frequency selective instead of one flat fade.
+ * Each chain carries the level one chain would; splitting the power is the caller's choice.  frame_tx and
+ * encode_tx write chain 1 to out0 and chain 2 to out1, each out_cap complex samples; with ntx 1, out1 must be 0.
+ * ofdm_cxmod_frame and encode_ex refuse an ntx 2 modulator. */
+size_t ofdm_cxmod_workspace_tx(const ofdm_cxcfg *x, const int *bits_per_bin, int fec, int ntx);
+int ofdm_cxmod_init_tx(ofdm_cxmod **m, void *mem, size_t memlen,
+                       const ofdm_cxcfg *x, const int *bits_per_bin, int fec, int ntx);
+int ofdm_cxmod_plan_syms_tx(const ofdm_cxcfg *x, const int *bits_per_bin, int fec, int ntx,
+                            int *data_syms, int *body_syms);
+int ofdm_cxmod_ntx(const ofdm_cxmod *m);
+long ofdm_cxmod_frame_tx(ofdm_cxmod *m, unsigned seq, const unsigned char *chunk,
+                         double *out0, double *out1, long out_cap);
+long ofdm_cxmod_encode_tx(ofdm_cxmod *m, const unsigned char *data, int n_bytes,
+                          unsigned long seq0, int gap,
+                          double *out0, double *out1, long out_cap);
 
 /* The unscaled SC preamble, symbol_samples complex samples interleaved: the
  * receiver's matched-filter reference.  NULL if m is NULL. */

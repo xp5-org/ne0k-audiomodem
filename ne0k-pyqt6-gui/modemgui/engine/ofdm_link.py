@@ -75,6 +75,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import importlib.util
+import math
 import os
 import random
 import sys
@@ -129,6 +130,19 @@ TBF_MAX = 15
 # sender plays the handshake probe on its own TX band once per id, between two chunks of its stream.
 PRQ_MAGIC = b"PRQ1"
 PRQ_SENDS = 3                       # a re-probe request is sent this many times while no probe is heard
+# half: a station ID longer than one window's slot.  The sender's window carries an IDX1 control frame, the data of an
+# ACK-type frame like TBL1: magic, windows added, crc16 of both.  The ID follows OWN_GAP_S after it and runs on
+# through that many windows, as few as hold it; both ends skip them.  The turn order after the slot follows from the
+# window parity: an odd count costs the peer one turn and the sender keeps its next window.
+IDX_MAGIC = b"IDX1"
+IDX_MAX_WINDOWS = 8                 # an ID needing more than this many added windows is owed to the end-of-TX timer
+
+
+def id_ext_windows(need_s: float, window_s: float, guard_s: float) -> int:
+    """Windows an ID slot must add so ``need_s`` of air, from guard_s after the window start, ends guard_s before the
+    last added window ends: 0 when it fits one window."""
+    over = need_s - (window_s - 2 * guard_s)
+    return 0 if over <= 1e-9 else int(math.ceil(over / window_s - 1e-9))
 _TESTS = Path(os.environ.get("MODEMGUI_TESTS_DIR",
                              Path(__file__).resolve().parents[3] / "audiotestserver" / "tests"))
 _dsp_lock = threading.Lock()        # one reference-DSP call at a time
@@ -196,7 +210,7 @@ def _keyup_lock(session) -> threading.Lock:
 
 def keyup_lead(session) -> float:
     """Seconds of lead tone keyup() puts in front of a burst: 0 when the session has keyup_tone off."""
-    if not getattr(session, "keyup_tone", True):
+    if not getattr(session, "keyup_tone", False):
         return 0.0
     return max(0.0, float(getattr(session, "keyup_lead_s", KEYUP_LEAD_S)))   # OfdmConfig.keyup_lead_s
 
@@ -470,6 +484,7 @@ class OfdmLink:
         self.state = "idle"             # idle | handshake | up | failed | closed
         self.fail_reason = ""
         self.on_data = None             # f(bytes): a delivered payload
+        self.on_probe = None            # f(info, wire_bat): the peer's handshake probe as graded here
         self.on_state = None            # f(state)
         self.rx_gate = None             # f() -> bool: may a responder act on a probe heard NOW (its pair's window)
         self.on_retry = None            # f(k): window resent for the k-th time
@@ -481,6 +496,14 @@ class OfdmLink:
         self.shared_rx = False          # True (mesh): once up, frames come from the node's one MeshReceiver via
                                         # deliver(); this link runs no data listener of its own (arq mode only)
         self._dem = None                # cached demodulator for _rx_bat
+        # gate-free receive, ofdm.power_save off: the frame finder for the peer's table, the preamble starts it found,
+        # the end of what was searched, one frame's length
+        self._gf_key = None
+        self._gf_dem = None
+        self._gf_st: list[int] = []
+        self._gf_scanned: int | None = None
+        self._gf_frame = 0
+        self._gf_lock = threading.Lock()
         self.sm = None
         self.preset = None              # (my_tx_bat, peer_tx_bat) wire tables from the mesh's broadcast BAT round:
                                         # the link comes up on them without a handshake of its own
@@ -513,6 +536,8 @@ class OfdmLink:
         self._rx_next = 0               # next seq expected from the peer
         self._owe_ack = False
         self._resend_go = False
+        self._ext_rx = 0                # half: windows the peer's IDX1 said its ID slot runs on
+        self.tx_refused = 0             # bursts the TX rules refused: never sent, never counted as sent
         self._tx_bat = self._rx_bat = None
         # Table change during the link (half; see "Table change" in _rx_window): the wire tables and a generation per
         # direction, the grader for the peer's TX, our update for the peer's TX that it has not been seen using yet,
@@ -695,13 +720,72 @@ class OfdmLink:
     def carrier_state(self) -> str:
         return carrier_state(self._cap, self._thr())
 
-    def _bursts(self, i0: int, i1: int | None = None, gap_s: float = 0.5):
-        """Contiguous busy spans (idx0, idx1) in the capture, 50 ms RMS gate.  Callers poll this
+    def _gate_free(self) -> bool:
+        """The receive tiers on the data plane.  ofdm.power_save off, the default: the light tier searches every sample
+        for the peer's frame preamble with no level threshold, and a preamble found opens a span for the full decode, so
+        frames far under carrier_db are found as well as loud ones.  ofdm.power_save on: the level squelch at carrier_db,
+        for LINE connections, where quiet is silence.  The handshake and station IDs keep the level spans."""
+        return not getattr(self.cfg, "power_save", False) and self._rx_bat is not None
+
+    def _gf_update(self) -> None:
+        """The light tier: the capture since the last search, one frame of overlap, searched for frame preambles."""
+        H, _ = _imports()
+        fs = self.cfg.fs
+        key = (id(self._rx_bat), None if self._rx_band is None else tuple(self._rx_band))
+        if key != self._gf_key:
+            self._gf_key, self._gf_st, self._gf_scanned = key, [], None
+            self._gf_dem = H_dem(H, self.cfg, self._rx_bat, self._rx_band)
+            self._gf_frame = int(self._gf_dem.frame_samples())
+        F, n = self._gf_frame, self._cap.n
+        if self._gf_scanned is not None and n - self._gf_scanned < fs // 10:
+            return
+        w0 = self._cap._start if self._gf_scanned is None else self._gf_scanned - F
+        w0 = max(w0, self._cap._start, n - 60 * fs)
+        x = self._rx_get(w0, n)
+        starts = []
+        if len(x) > F:
+            with _quiet("decode"):
+                starts = self._gf_dem.find_frames(np.asarray(x, np.float64))
+        keep = [s for s in self._gf_st if s >= self._cap._start]
+        for d in starts:
+            s0 = w0 + int(d)
+            if s0 + F > n or any(abs(s - s0) < F // 2 for s in keep):
+                continue                         # not all heard yet: the next search sees it whole; or found again
+            keep.append(s0)
+        self._gf_st = sorted(keep)[-64:]
+        self._gf_scanned = n
+
+    def _gf_spans(self, i0: int, i1: int | None, gap_s: float):
+        """Every frame whose preamble starts in [i0, i1) spans one frame, merged across gaps of gap_s."""
+        with self._gf_lock:
+            self._gf_update()
+            F, i1 = self._gf_frame, self._cap.n if i1 is None else i1
+            out: list[list[int]] = []
+            for s0 in self._gf_st:
+                if not (i0 <= s0 < i1):
+                    continue
+                if out and s0 - out[-1][1] <= int(gap_s * self.cfg.fs):
+                    out[-1][1] = s0 + F
+                else:
+                    out.append([s0, s0 + F])
+            return [(a, b) for a, b in out]
+
+    def _rx_hang(self, hang_s: float) -> int:
+        """Samples after a span's end before it is closed: hang_s of quiet; gate-free, one frame more, since a frame's
+        preamble is found only once the whole frame is heard."""
+        q = int(hang_s * self.cfg.fs)
+        return q + self._gf_frame + int(0.05 * self.cfg.fs) if self._gate_free() else q
+
+    def _bursts(self, i0: int, i1: int | None = None, gap_s: float = 0.5, level: bool = False):
+        """Spans (idx0, idx1) in the capture: gate-free, the frames the preamble search found (_gf_spans); with
+        ofdm.power_save, before the link is up, or level=True, contiguous busy spans by the 50 ms RMS gate.  Callers poll this
         every 0.25s against a still-growing capture, so a span here may not be closed yet --
         _is_ident is deliberately NOT applied here: judging a truncated prefix of an ongoing
         burst risks a wrong, PERMANENT verdict once the caller caches it by span start (see
         _is_ident's _id_seen).  Callers must call _is_ident themselves, only once a span is
         actually closed."""
+        if not level and self._gate_free():
+            return self._gf_spans(i0, i1, gap_s)
         fs = self.cfg.fs
         win = int(0.05 * fs)
         base = max(i0, self._cap._start)
@@ -809,9 +893,49 @@ class OfdmLink:
         if not self._stop.is_set():
             self.log(f"carrier sense: channel still busy after {max_s:.0f} s ({self.carrier_state()}), sending anyway")
 
+    def _burst_s(self, audio: np.ndarray) -> float:
+        """Air of ``audio`` as the TX gate sees it: the key-up lead keyup() puts in the same buffer included."""
+        return len(audio) / self.cfg.fs + keyup_lead(self.session)
+
+    def _gated(self) -> bool:
+        """A TX gate is installed.  With none every burst is clear, so nothing is measured or encoded ahead of key-up."""
+        return getattr(self.session, "tx_gate", None) is not None
+
+    def _gate_wait(self, air: float, what: str, latest: float | None = None):
+        """Ask the session's TX gate before keying ``air`` seconds, and wait out a hold here, before key-up: a hold
+        then never runs on the pipe or on a scheduler's airtime timer, which all start once _play returns.
+        True = clear now; False = not clear by ``latest``, nothing waited, nothing sent; None = the rules refuse a
+        burst this long outright."""
+        hold = getattr(self.session, "tx_hold_s", None)
+        if hold is None or not self._gated():
+            return True
+        while not self._stop.is_set():
+            w = hold(air)
+            if w is None:
+                self.tx_refused += 1
+                self.log(f"tx {what}: refused by the TX rules, a {air:.2f}s burst can never comply")
+                return None
+            if w <= 0:
+                self._gate_said = False
+                return True
+            if not getattr(self, "_gate_said", False):
+                self._gate_said = True
+                self.log(f"tx {what}: TX rules hold {w:.1f}s" + (", not inside this window" if latest is not None
+                                                                   and time.monotonic() + w > latest else ""))
+            if latest is not None and time.monotonic() + w > latest:
+                return False
+            self._stop.wait(min(w, 1.0))
+        return False
+
     def _play(self, audio: np.ndarray, what: str, ident: bool = False) -> float:
+        """Key ``audio`` up and send it; the air time, or 0.0 when the TX rules refused it.  Callers count a frame
+        in tx_frames before keying, so a refused one is taken off again here: it never went out."""
         if what.startswith(("DATA", "STREAM")) and self.cfg.mode != "full":
             self._defer_for_air()                # full duplex: our sub-band is ours alone, the peer is always "on air"
+        if self._gate_wait(self._burst_s(audio), what) is not True:
+            if what.startswith(("DATA", "ACK", "STREAM", "TABLE", "IDX")):
+                self.tx_frames = max(0, self.tx_frames - 1)
+            return 0.0
         audio = keyup(self.session, audio, self.cfg.fs)
         air = len(audio) / self.cfg.fs
         now = time.monotonic()
@@ -1009,7 +1133,7 @@ class OfdmLink:
             if got:
                 _, mtype, proof, body = got
                 self.log(f"hs rx {H._MSG_NAMES.get(mtype)}")
-                self._mark_rx(listen, f"{H._MSG_NAMES.get(mtype)}")
+                self._mark_rx(listen, f"{H._MSG_NAMES.get(mtype)}", self._msg_span(H, listen, st, got))
                 sm.heard_msg(mtype, proof, body, self._hs_now())
                 self._emit_peer_report(H, sm)
                 return self._cap.n
@@ -1035,6 +1159,8 @@ class OfdmLink:
                                  info["bat_summary"])
                 from . import batstore           # BAT GET on the control port: the table for a one-way sender
                 batstore.record(c.peer_id, c.node_id, bat_bytes, c, info)
+                if self.on_probe:
+                    self.on_probe(info, bat_bytes)
                 sm.heard_probe(bat_bytes, self._hs_now())
         return listen
 
@@ -1046,7 +1172,7 @@ class OfdmLink:
         """Handshake: another station's ID, such as the peer's start ID before its first burst, is logged whatever
         the state machine expects.  Each closed burst is judged once."""
         n = self._cap.n
-        for a, b in self._bursts(listen, n):
+        for a, b in self._bursts(listen, n, level=True):
             if n - b < int(0.5 * self.cfg.fs) or a in self._id_checked:
                 continue
             self._id_checked.add(a)
@@ -1076,8 +1202,26 @@ class OfdmLink:
     def _hs_now(self) -> float:
         return time.monotonic() - self._hs_t0
 
-    def _mark_rx(self, listen: int, what: str) -> None:
-        spans = self._bursts(listen)
+    def _msg_span(self, H, listen: int, st: dict, got) -> tuple[int, int] | None:
+        """The capture span of a decoded handshake message: its preamble, frame_start, to its last symbol at the G it
+        decoded at"""
+        if "frame_start" not in st:
+            return None
+        c, (_, mtype, proof, body) = self.cfg, got
+        with _quiet("encode"):
+            rl = H.RobustLink(H.hs_msg_cfg(c.fs, self._band), ecc_bytes=H.HS_ECC)
+            air = len(H.make_msg_audio(c.fs, mtype, proof, body, self._band, n_groups=st.get("n_groups")))
+        at = listen + int(st["frame_start"])
+        return at, at + air - rl.n_lead * (rl.n_fft + rl.cp_len)
+
+    def _mark_rx(self, listen: int, what: str, span: tuple[int, int] | None = None) -> None:
+        """The last handshake burst heard, where the data listeners start.  ofdm.power_save off: the decoded message's
+        own span, since a message under carrier_db opens no level span; on, or for a probe, the level spans."""
+        if span is not None and not getattr(self.cfg, "power_save", False):
+            self._hs_rx_end = span[1]
+            self._note_rx(span[0], span[1], what)
+            return
+        spans = self._bursts(listen, level=True)
         if spans:
             self._hs_rx_end = spans[-1][1]
             self._note_rx(spans[-1][0], spans[-1][1], what)
@@ -1149,12 +1293,26 @@ class OfdmLink:
             if k % 2 == mine:
                 if not self._sleep_until(w0 + c.guard_s):
                     return
-                self._tx_window(H, k)
+                k += self._tx_window(H, k, w0 + c.window_s - c.guard_s) or 0
             else:
                 if not self._sleep_until(w0 + c.window_s + c.guard_s / 2):
                     return
                 self._rx_window(H, w0 - c.guard_s / 2, w0 + c.window_s + c.guard_s / 2)
+                ext, self._ext_rx = self._ext_rx, 0
+                if ext:                        # the peer's IDX1: its ID slot runs on through ext more windows
+                    end = w0 + (ext + 1) * c.window_s + c.guard_s / 2
+                    self.log(f"window {k}: the peer's station ID runs {ext} windows on, to window {k + ext}")
+                    if not self._sleep_until(end):
+                        return
+                    self._hear_id_span(w0 - c.guard_s / 2, end)
+                    k += ext
             k += 1
+
+    def _hear_id_span(self, t_from: float, t_to: float) -> None:
+        """The peer's extended ID slot is over: log the ID it carried, the last burst in the span."""
+        spans = self._bursts(self._cap.idx_of(t_from), self._cap.idx_of(t_to), level=True)
+        if spans and not self._is_ident(spans[-1]):
+            self.log("the peer's ID slot held no ID this end could read")
 
     def _next_frame(self):
         """(seq, ack, body) for this window or None to stay silent."""
@@ -1187,64 +1345,154 @@ class OfdmLink:
                 return (self._tx_seq - 1) & 0xFF, self._rx_next, b""
         return None
 
-    def _window_id(self) -> bool:
-        """Half duplex has no slack for in-line audio, so a due station ID takes this window's
-        slot instead of the frame (which goes out in our next window).  CW that is longer than
-        the window falls back to binary ASCII; if neither fits, the end-of-transmission timer
-        is all that is left and we say so."""
+    @staticmethod
+    def _idx_payload(windows: int) -> bytes:
+        from ofdm_handshake import crc16
+        body = IDX_MAGIC + bytes([windows & 0xFF])
+        return body + crc16(body).to_bytes(2, "big")
+
+    @staticmethod
+    def _idx_parse(data: bytes) -> int | None:
+        """Windows an IDX1 control frame adds, else None: user data that happens to start alike."""
+        if len(data) != len(IDX_MAGIC) + 3 or data[:4] != IDX_MAGIC:
+            return None
+        from ofdm_handshake import crc16
+        if crc16(data[:-2]) != int.from_bytes(data[-2:], "big") or not 1 <= data[4] <= IDX_MAX_WINDOWS:
+            return None
+        return data[4]
+
+    def _window_id(self, H, latest: float) -> int | None:
+        """Half duplex has no slack for in-line audio, so a due station ID takes this window's slot instead of the
+        frame, which goes out in our next window.  An ID longer than the slot, the OFDM ID above all, gets a longer
+        one: an IDX1 frame tells the peer how many windows the slot adds, the ID follows, and both ends skip those
+        windows.  Returns the windows added, 0 for an ID in the plain slot, None when no ID went out: none due, more
+        than IDX_MAX_WINDOWS needed, or the TX rules held or refused it, so it stays owed."""
         idt = self.session.ident
-        if not idt.due():
-            return False
+        if not idt.due() or getattr(self, "_id_refused", False):
+            return None
         c = self.cfg
-        usable = c.window_s - 2 * c.guard_s - keyup_lead(self.session)
+        lead = keyup_lead(self.session)
         pcm = idt.standalone(lead=False)                 # _play keys it up
-        if len(pcm) / c.fs > usable:
-            if idt.cfg.id_mode == "ofdm" and not getattr(self, "_id_fb_said", False):
-                self._id_fb_said = True
-                self.log(f"ident: the OFDM ID ({len(pcm) / c.fs:.1f}s) does not fit a {usable:.1f}s window; "
-                         "binary ASCII in the window slot, the OFDM ID goes before handshake bursts and at the "
-                         "end of transmission")
-            pcm = idt.ascii()
-        if len(pcm) / c.fs > usable:
+        air = len(pcm) / c.fs
+        if air <= c.window_s - 2 * c.guard_s - lead:
+            ok = self._gate_wait(air + lead, "ID", latest - air - lead)
+            self._id_refused = ok is None
+            if ok is not True:
+                return None
+            idt.mark_sent("window slot", len(pcm))
+            self._play(pcm, "ID")
+            return 0
+        with self._lock:
+            seq, ack = (self._tx_seq - 1) & 0xFF, self._rx_next
+        with _quiet("encode"):
+            frame = self._frame_audio(H, self._pack(seq, ack, self._idx_payload(1)))
+        f_air = self._burst_s(frame)
+        windows = id_ext_windows(f_air + OWN_GAP_S + lead + air, c.window_s, c.guard_s)
+        if windows > IDX_MAX_WINDOWS:
             if not getattr(self, "_id_warned", False):
                 self._id_warned = True
-                self.log(f"ident: {len(pcm) / c.fs:.1f}s does not fit a {usable:.1f}s window; "
+                self.log(f"ident: {air:.1f}s needs {windows} more windows, over {IDX_MAX_WINDOWS}; "
                          "lengthen window_s or rely on the end-of-transmission ID")
-            return False
-        idt.mark_sent("window slot", len(pcm))
+            return None
+        # cleared on the ID, the longer burst, before either keys: the slot must end by the extended window's end
+        ok = self._gate_wait(air + lead, "ID slot", latest + windows * c.window_s - (f_air + OWN_GAP_S + air + lead))
+        self._id_refused = ok is None
+        if ok is not True:
+            return None
+        with _quiet("encode"):
+            frame = self._frame_audio(H, self._pack(seq, ack, self._idx_payload(windows)))
+        with self._lock:
+            self._owe_ack = False                        # the IDX1 frame carries our ACK
+        self.tx_frames += 1
+        self._play(frame, f"IDX windows={windows} ack={ack}")
+        idt.mark_sent(f"window slot, {windows} window{'s' * (windows != 1)} added", len(pcm))
         self._play(pcm, "ID")
-        return True
+        self.log(f"ident: {air:.1f}s ID in an extended slot, {windows} window{'s' * (windows != 1)} added")
+        return windows
 
-    def _tx_window(self, H, k: int) -> None:
+    def _peek_len(self) -> int | None:
+        """Data bytes the next window frame will carry, without taking it: None = nothing to send."""
+        with self._lock:
+            f = self._inflight
+            if f is not None:
+                return len(f["data"]) if f["sends"] <= self.cfg.retries else None
+            if self._pending is not None:
+                return min(len(self._pending[0]), max(1, self.capacity))
+            return 0 if self._owe_ack else None
+
+    def _frame_air(self, H, n: int) -> float:
+        """Air of a window frame carrying ``n`` data bytes, key-up lead included; cached per table."""
+        key = (n, id(self._tx_bat))
+        cache = self.__dict__.setdefault("_air_cache", {})
+        if key not in cache:
+            if len(cache) > 64:
+                cache.clear()
+            with _quiet("encode"):
+                cache[key] = self._burst_s(self._frame_audio(H, self._pack(0, 0, b"\0" * n)))
+        return cache[key]
+
+    def _refused_frame(self) -> None:
+        """The TX rules refuse the window frame outright: the send fails now instead of in a retry loop."""
+        with self._lock:
+            if self._inflight is not None or self._pending is not None:
+                self.fail_count += 1
+                self._inflight = None
+                self._complete_locked(False)
+            self._owe_ack = False
+
+    def _tx_window(self, H, k: int, w_end: float) -> int:
+        """One TX window, which must end by ``w_end``.  Every frame is cleared with the TX gate before anything is
+        taken or counted: a hold that does not end in time skips the window, a refusal fails the send.  Returns the
+        windows an extended ID slot added."""
         if self._resend_go:
-            self._resend_go = False
             sm = self.sm
             audio = H.make_msg_audio(self.cfg.fs, H.MSG_GO, H.crc16(sm.my_tx_bat), b"",
                                      self._band, my_tx_bat=sm.my_tx_bat)
             audio, _ = H.scale_hs_tx(audio, self.cfg.amplitude, self.cfg.fs, is_probe=False,
                                      band=self._band)
+            air = self._burst_s(audio)
+            if self._gate_wait(air, "GO (resent)", w_end - air) is False:
+                return 0
+            self._resend_go = False
             self._play(audio, "GO (resent)")
-            return
-        if self._window_id():
-            return
+            return 0
+        ext = self._window_id(H, w_end)
+        if ext is not None:
+            return ext
         if self._table_due and self._rx_pend:
             # our update for the peer's TX takes this window's frame (it carries our ACK too); our own payload, if
             # any, waits a window
             p = self._rx_pend[0]
-            p["sent"] += 1
-            self._table_due = False
             with self._lock:
                 seq, ack = (self._tx_seq - 1) & 0xFF, self._rx_next
-                self._owe_ack = False
             with _quiet("encode"):
                 audio = self._frame_audio(H, self._pack(seq, ack, self._tbl_payload(p)))
+            air = self._burst_s(audio)
+            ok = self._gate_wait(air, f"TABLE gen={p['gen']}", w_end - air)
+            if ok is False:
+                return 0
+            p["sent"] += 1
+            self._table_due = False
+            if ok is None:
+                return 0
+            with self._lock:
+                self._owe_ack = False
             self.tx_frames += 1
             self._play(audio, f"TABLE gen={p['gen']} ack={ack}")
             self.log(f"window {k} tx TABLE gen={p['gen']} ack={ack} (send {p['sent']})")
-            return
+            return 0
+        n = self._peek_len()
+        if n is not None and self._gated():
+            air = self._frame_air(H, n)
+            ok = self._gate_wait(air, "window frame", w_end - air)
+            if ok is None:
+                self._refused_frame()
+                return 0
+            if ok is False:
+                return 0
         fr = self._next_frame()
         if fr is None:
-            return
+            return 0
         seq, ack, data = fr
         with _quiet("encode"):
             audio = self._frame_audio(H, self._pack(seq, ack, data))
@@ -1252,6 +1500,7 @@ class OfdmLink:
         self._play(audio, f"DATA seq={seq} ack={ack} {len(data)}B" if data
                    else f"ACK ack={ack}")
         self.log(f"window {k} tx seq={seq} ack={ack} {len(data)}B")
+        return 0
 
     def _rx_window(self, H, t_from: float, t_to: float) -> None:
         c = self.cfg
@@ -1505,7 +1754,11 @@ class OfdmLink:
     def _on_frame(self, seq: int, ack: int, data: bytes) -> None:
         deliver = None
         tbl = self._tbl_parse(data) if self.cfg.mode == "half" and data else None
-        if tbl is not None:
+        idx = self._idx_parse(data) if self.cfg.mode == "half" and data and tbl is None else None
+        if idx is not None:
+            self._ext_rx = idx                     # _windows skips the windows the peer's ID slot runs into
+            self.log(f"rx IDX: the peer's station ID slot adds {idx} window{'s' * (idx != 1)}")
+        if tbl is not None or idx is not None:
             data = b""                             # a control frame: its ACK counts, its data is not ours to deliver
         with self._lock:
             f = self._inflight
@@ -1640,7 +1893,7 @@ class OfdmLink:
                 scan = max(scan, n - c.fs)           # a burst may be starting right now
                 continue
             a, b = spans[0]
-            closed = (n - b) >= hang * c.fs
+            closed = (n - b) >= self._rx_hang(hang)
             if stream:
                 scan, st = self._stream_step(H, a, n, closed, scan, st)
             elif closed:
@@ -2108,7 +2361,7 @@ class OfdmLink:
                 scan = max(scan, n - c.fs)
                 continue
             a, b = spans[0]
-            if (n - b) >= c.hang_s * c.fs:
+            if (n - b) >= self._rx_hang(c.hang_s):
                 if not self._is_ident((a, b)):
                     self._full_rx(H, a, b)
                 scan = b

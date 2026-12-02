@@ -74,6 +74,7 @@ from css_fec import (
     generate_chirp,
     get_bytes_from_bits,
     check_crc,
+    crc_mask,
     SEQ_CHUNKS,
     seq_fields,
 )
@@ -601,7 +602,7 @@ def assemble_message(decoded_frames, chunk_size=0, message_len=None):
 
 def _frame_pipeline(fb, fc, *, interleave_rows, conv_code, diff_enc, diff_ref,
                     base_bits, rs_codec, chunk_size, era_thr=0.0,
-                    frame_snr=0.0, verbose=False, crc_bytes=CRC_BYTES):
+                    frame_snr=0.0, verbose=False, crc_bytes=CRC_BYTES, crc_xor=0):
     """deinterleave → Viterbi → diff → RS → CRC on a frame's bits.
 
     The ground-truth frame-alignment oracle shared by BOTH decoders (the
@@ -619,7 +620,7 @@ def _frame_pipeline(fb, fc, *, interleave_rows, conv_code, diff_enc, diff_ref,
                                  diff_ref=diff_ref, base_bits=base_bits,
                                  rs_codec=rs_codec, chunk_size=chunk_size,
                                  era_thr=era_thr, frame_snr=frame_snr,
-                                 verbose=verbose, crc_bytes=crc_bytes)
+                                 verbose=verbose, crc_bytes=crc_bytes, crc_xor=crc_xor)
     if interleave_rows > 1:
         n_coded = len(fb)
         cols    = n_coded // interleave_rows
@@ -657,7 +658,7 @@ def _frame_pipeline(fb, fc, *, interleave_rows, conv_code, diff_enc, diff_ref,
             if verbose:
                 print(f"RS_FAIL snr={frame_snr:.1f}dB err={e}", flush=True)
             raw = b""
-    ok, seq, dat = check_crc(raw, chunk_size, crc_bytes)
+    ok, seq, dat = check_crc(crc_mask(raw, chunk_size, crc_bytes, crc_xor), chunk_size, crc_bytes)
     return ok, seq, dat, rs_err, rs_fail
 
 
@@ -666,7 +667,7 @@ _DEC_C_GEOM: dict = {}
 
 def _frame_pipeline_c(fb, fc, *, interleave_rows, conv_code, diff_enc, diff_ref,
                       base_bits, rs_codec, chunk_size, era_thr, frame_snr, verbose,
-                      crc_bytes=CRC_BYTES):
+                      crc_bytes=CRC_BYTES, crc_xor=0):
     """CSS_ENC_BACKEND=c: _frame_pipeline with deinterleave, Viterbi, diff
     decode, bit packing and CRC in libcssenc (css_dec.c).  RS stays on
     rs_decode_frame (RS_BACKEND).  Same mapping css_dec_regress pins
@@ -712,7 +713,8 @@ def _frame_pipeline_c(fb, fc, *, interleave_rows, conv_code, diff_enc, diff_ref,
             raw = b""
     if len(raw) < 1 + chunk_size + crc_bytes:   # short frame: css_fec.check_crc's (False, 0, b"")
         return False, 0, b"", rs_err, rs_fail
-    ok, seq, dat = css_enc_c.check_crc(raw, chunk_size, crc_bytes=crc_bytes)
+    ok, seq, dat = css_enc_c.check_crc(crc_mask(raw, chunk_size, crc_bytes, crc_xor), chunk_size,
+                                       crc_bytes=crc_bytes)
     if not ok:                             # css_fec.check_crc still reports seq/data on a miss
         seq, dat = raw[0], bytes(raw[1:1 + chunk_size])
     return ok, seq, dat, rs_err, rs_fail
@@ -838,6 +840,7 @@ def decode_longsym_mf(cfg, stop_event=None):
     frame_symbols   = int(conf.get("frame_symbols", conf.get("base_bits", 48)))
     base_bits       = int(conf.get("base_bits", frame_symbols))
     crc_bytes       = int(conf.get("crc_bytes", CRC_BYTES))
+    crc_xor         = int(conf.get("crc_xor", 0))      # the geometry's own CRC mask, css_fec.SHORT_CRC_XOR
     train_n         = int(conf.get("training_symbols", 0))
     expected_frames = conf.get("frames")
     # Payload length before the encoder padded the final chunk (see
@@ -1117,29 +1120,36 @@ def decode_longsym_mf(cfg, stop_event=None):
     # When a frame is lost, search the symbols it collected for a real preamble (see _lost_window_preamble).
     lost_research = bool(cfg.get("mf_lost_window_research", True))
 
+    def _bark(bits, confs):
+        """Fraction of the preamble a window of decisions matches.  A symbol with no decision -- conf exactly 0,
+        as exact digital silence gives -- matches nothing: the hard decision reads it as 1, and Barker-13 opens
+        with five 1s, so silence then a training run-in spelled 11/13 inside the run-in: D2."""
+        return sum(1 for i in range(P) if bits[i] == preamble[i] and confs[i] != 0.0) / P
+
     def _lost_window_preamble(bits, confs, snrs):
         """Index of the last symbol of the earliest preamble inside a lost frame's window, or None.  Held to
         the post-gap bar, since nothing vouches for its cadence: a 12/13 match, the confidence gate, strong
         symbols, and the training run-in in front of it alternating, which a sidelobe in payload chirps does
-        not do (training ~1.0, Barker-13 ~0.58).  A preamble whose run-in is not in the window needs a 13/13
-        match."""
+        not do (training ~1.0, Barker-13 ~0.58).  A preamble whose run-in is not in the window, or does not
+        alternate, needs a 13/13 match: at long symbols the run-in is short, 4 symbols at 1 s, and the relock at
+        the onset of a transmission off the last one's grid can cost two of them."""
         gate = max(pre_cstr_floor, min(0.40, pre_cstr_k * _conf_bg))
         rn = min(train_n, pre_runin_syms)
         for j in range(P - 1, len(bits)):
             lb, lc = bits[j - P + 1:j + 1], confs[j - P + 1:j + 1]
-            m = sum(1 for i in range(P) if lb[i] == preamble[i]) / P
+            m = _bark(lb, lc)
             if m < post_gap_thr or float(np.mean([abs(x) for x in lc])) < gate:
                 continue
             ls = snrs[j - P + 1:j + 1] if len(snrs) == len(bits) else []
             if ls and sum(1 for s in ls if s >= acq_min_snr) / P < pre_strong_frac:
                 continue
             ri = confs[max(0, j - P + 1 - rn):j - P + 1]
+            runin_ok = False
             if rn >= 4 and len(ri) >= 4:
                 sg = [x >= 0 for x in ri]
                 alt = sum(1 for a, b in zip(sg, sg[1:]) if a != b) / float(len(sg) - 1)
-                if alt < 0.9 or float(np.mean([abs(x) for x in ri])) < gate:
-                    continue
-            elif m < 1.0:
+                runin_ok = alt >= 0.9 and float(np.mean([abs(x) for x in ri])) >= gate
+            if not runin_ok and m < 1.0:
                 continue
             return j
         return None
@@ -1211,8 +1221,32 @@ def decode_longsym_mf(cfg, stop_event=None):
         ok, seq, dat, _rs_err, rs_fail = _frame_pipeline(
             fb, fc, interleave_rows=interleave_rows, conv_code=conv_code,
             diff_enc=diff_enc, diff_ref=diff_ref, base_bits=base_bits,
-            rs_codec=rs_codec, chunk_size=chunk_size, crc_bytes=crc_bytes)
+            rs_codec=rs_codec, chunk_size=chunk_size, crc_bytes=crc_bytes, crc_xor=crc_xor)
         return ok, seq, dat, rs_fail
+
+    # mf_alias_info: a shorter geometry this decoder's preamble also locks on, the header-only short frames,
+    # as an info.json path or dict.  Used only when its CRC mask differs from this geometry's: then a frame of it
+    # never passes the CRC here, and a failed frame whose head passes the alias geometry's own check is one of
+    # its frames.  That frame gets no tier 3 rescue, whose many readings of the audio after it could only end
+    # in a false CRC pass.  A real frame of this geometry has a valid alias check at its head at 2^-16 per
+    # failed frame, which then loses only its rescue.
+    _alias = cfg.get("mf_alias_info")
+    if isinstance(_alias, (str, Path)):
+        _alias = json.loads(Path(_alias).read_text())
+    _alias_pipeline = None
+    if _alias and int(_alias.get("crc_xor", 0)) != crc_xor:
+        _a_fs = int(_alias.get("frame_symbols", _alias.get("base_bits", 48)))
+        if _a_fs < frame_symbols:
+            _a_rs_t = int(_alias.get("rs_t", 0))
+            _a_rs = _make_rs_codec(_a_rs_t) if _a_rs_t > 0 else None
+
+            def _alias_pipeline(fb, fc):
+                return _frame_pipeline(
+                    fb[:_a_fs], fc[:_a_fs], interleave_rows=int(_alias.get("interleave_rows", 0)),
+                    conv_code=_alias.get("conv_code"), diff_enc=bool(_alias.get("diff_encode", False)),
+                    diff_ref=diff_ref, base_bits=int(_alias.get("base_bits", _a_fs)), rs_codec=_a_rs,
+                    chunk_size=int(_alias["chunk_size"]), crc_bytes=int(_alias.get("crc_bytes", CRC_BYTES)),
+                    crc_xor=int(_alias.get("crc_xor", 0)))[0]
 
     if _log_audio_interface is not None and hasattr(sd, "query_devices"):
         try:
@@ -1260,6 +1294,7 @@ def decode_longsym_mf(cfg, stop_event=None):
     # period plus margin, independent of buf (which the tracking loop trims to ~2 symbols).
     _do_rescan = bool(cfg.get("mf_rescan", True))
     _rh = deque()
+    _rhr = deque()                 # the same audio before the whitener, for _raw_slice
     # Preamble offsets tier 3 tries (payload start vs where the accepted preamble put it), nearest
     # first.  A false preamble lock is an 11/13 Barker match inside the alternating training run-in
     # (the payload is then read EARLY: up to train_n + P symbols) or inside the payload itself after
@@ -1273,6 +1308,11 @@ def decode_longsym_mf(cfg, stop_event=None):
                 if _do_rescan else 0)
     _chase_max = int(cfg.get("mf_rescan_chase_bits", 3))
     _chase_hot = int(cfg.get("mf_rescan_chase_hot", 5))   # impulse-hit (high-energy) symbols chased first
+    # least-confident symbols the chase keeps whatever the impulse list holds, inside the same flip budget
+    _chase_keep = int(cfg.get("mf_rescan_chase_keep", 1))
+    # the chase runs only on a clean frame, see chase in _rescan
+    _chase_floor = float(cfg.get("mf_rescan_chase_floor", 0.6))
+    _chase_ratio = float(cfg.get("mf_rescan_chase_ratio", 0.5))
     _dedupe = bool(cfg.get("mf_dedupe_seqs", True))
     _lost_syms = int(cfg.get("mf_lost_syms", 3))      # 0 = no PLL-lost re-phase
     # mf_fold_relock_syms: integrated re-phase (2026-11-20).  When the per-slot lost scan finds no strong
@@ -1379,6 +1419,7 @@ def decode_longsym_mf(cfg, stop_event=None):
             eos = True; return 0
         if _capture is not None:
             _capture.append(chunk.copy())
+        raw_chunk = chunk
         if _whiten is not None:
             chunk = _whiten.process(chunk)
         r = float(np.sqrt(np.mean(chunk ** 2)))
@@ -1389,6 +1430,10 @@ def decode_longsym_mf(cfg, stop_event=None):
             _rh.append((total_abs, chunk))
             while len(_rh) > 1 and _rh[1][0] <= total_abs + chunk.size - _rh_keep:
                 _rh.popleft()
+            if _whiten is not None:
+                _rhr.append((total_abs, raw_chunk))
+                while len(_rhr) > 1 and _rhr[1][0] <= total_abs + chunk.size - _rh_keep - _whiten.ntap:
+                    _rhr.popleft()
         total_abs += chunk.size
         if stop_event is not None and stop_event.is_set():
             eos = True
@@ -1396,14 +1441,27 @@ def decode_longsym_mf(cfg, stop_event=None):
             eos = True
         return chunk.size
 
-    def _rh_slice(a, b):
-        """Raw RX audio for absolute samples [a, b) clipped to what _rh still holds: (start, array)."""
-        if not _rh:
+    def _rh_slice(a, b, ring=None):
+        """RX audio as the decoder reads it, whitened, for absolute samples [a, b) clipped to what _rh still
+        holds: start and array."""
+        ring = _rh if ring is None else ring
+        if not ring:
             return a, None
-        a = max(a, _rh[0][0]); b = min(b, total_abs)
-        parts = [ch[max(0, a - s0):min(len(ch), b - s0)] for s0, ch in _rh
+        a = max(a, ring[0][0]); b = min(b, total_abs)
+        parts = [ch[max(0, a - s0):min(len(ch), b - s0)] for s0, ch in ring
                  if s0 < b and s0 + len(ch) > a]
         return a, (np.concatenate(parts) if parts and b > a else None)
+
+    def _raw_slice(a, b):
+        """The audio before the whitener for [a, b) of the whitened stream, its delay taken out.  The whitener's
+        gain is set by its own spectrum estimate, which changes as a burst fills its 8 s history: on one clean
+        frame the whitened symbol energy climbs 4x after white noise and 22x after exact silence.  Energy
+        comparisons across a frame are made here."""
+        if _whiten is None:
+            return _rh_slice(a, b)
+        dl = _whiten.ntap // 2
+        a0, x = _rh_slice(a - dl, b - dl, _rhr)
+        return a0 + dl, x
 
     # Quadrature templates for the tier-3 timing envelope (|analytic MF| has no carrier ripple, so its
     # argmax is the chirp, not a fringe of it).
@@ -1541,13 +1599,17 @@ def decode_longsym_mf(cfg, stop_event=None):
         # same confidence as clean ones -- the up/down contrast of noise is ~random but not small -- so a
         # least-confident chase never reaches them (laptops 2026-11-19: a 1 s click over 4 payload symbols, a
         # frame plain to the eye lost).  Their audio energy gives them away: symbols over 2x the payload's
-        # median energy are chased first, loudest first, up to _chase_hot (2^5 trials behind a CRC-16).
+        # median energy are chased first, loudest first.  The energy is the audio before the whitener, whose
+        # gain drifts across a frame, see _raw_slice, else a clean frame's last symbols all rank hot.  Of the
+        # _chase_hot slots, _chase_keep stay with the least-confident symbols, so a weak symbol is flipped
+        # even when impulses fill the list; at most 2^max(_chase_hot, _chase_max) trials behind a CRC-16, and only
+        # on a clean frame.
         pay0_ = sym_end - frame_symbols + 1
         hot = []
         try:
             ea = int(grid_t0 + (pay0_ - 1) * grid_sps) - sps
             eb = int(grid_t0 + sym_end * grid_sps)
-            ea0, ex = _rh_slice(ea, eb)
+            ea0, ex = _raw_slice(ea, eb)
             if ex is not None and len(ex) >= frame_symbols * sps_eff // 2:
                 E = []
                 for k in range(pay0_, sym_end + 1):
@@ -1557,13 +1619,23 @@ def decode_longsym_mf(cfg, stop_event=None):
                 E = np.asarray(E)
                 med = float(np.median(E)) if E.size else 0.0
                 if med > 0:
-                    hot = [int(i) for i in np.argsort(-E) if E[i] > 2.0 * med][:_chase_hot]
+                    hot = [int(i) for i in np.argsort(-E) if E[i] > 2.0 * med][:max(0, _chase_hot - _chase_keep)]
         except Exception:
             hot = []
 
         def chase(bits, confs, tag):
             rest = [i for i in sorted(range(len(bits)), key=lambda i: abs(confs[i])) if i not in hot]
-            order = [i for i in hot if i < len(bits)] + rest[:max(0, _chase_max - len(hot)) if hot else _chase_max]
+            hot_ = [i for i in hot if i < len(bits)]
+            order = hot_ + rest[:max(_chase_keep, _chase_max - len(hot_)) if hot_ else _chase_max]
+            # Every trial is a 2^-16 chance that garbage passes the CRC, so only a frame that is clean apart
+            # from a few symbols is chased: the symbols left alone must reach _chase_floor median confidence,
+            # and a least-confident symbol is flipped only under _chase_ratio of that median.  A frame read off
+            # a false lock or a misregistered grid is uncertain everywhere and is never chased.
+            left = [abs(confs[i]) for i in range(len(bits)) if i not in order]
+            m = float(np.median(left)) if left else 0.0
+            if m < _chase_floor:
+                return None
+            order = hot_ + [i for i in order[len(hot_):] if abs(confs[i]) < _chase_ratio * m]
             for r in range(1, len(order) + 1):
                 for idx in itertools.combinations(order, r):
                     fb = list(bits)
@@ -1641,7 +1713,7 @@ def decode_longsym_mf(cfg, stop_event=None):
                 if abs(d) >= 2:
                     pre_k = range(pay0 + d - P, pay0 + d)
                     if not all(k in bits for k in pre_k) or (
-                            sum(1 for i, k in enumerate(pre_k) if bits[k] == preamble[i]) / P < bark_thr):
+                            _bark([bits[k] for k in pre_k], [confs[k] for k in pre_k]) < bark_thr):
                         continue
                 fb = [bits[k] for k in rng_]; fc = [confs[k] for k in rng_]
                 if tag == "live" and d == 0 and live_b is not None:
@@ -2219,7 +2291,7 @@ def decode_longsym_mf(cfg, stop_event=None):
                         if (state == "SEARCH" and len(stream_bits) >= P
                                 and not (wake_enabled and _barker_seen)):
                             lb = stream_bits[-P:]; lc = stream_confs[-P:]
-                            m = sum(1 for i in range(P) if lb[i] == preamble[i]) / P
+                            m = _bark(lb, lc)
                             cstr = float(np.mean([abs(x) for x in lc]))
                             # Noise-referenced confidence gate (see the
                             # pre_cstr_floor comment block above): scales with
@@ -2440,7 +2512,12 @@ def decode_longsym_mf(cfg, stop_event=None):
                                     if snr_log else 0.0)
                             _how = "live"
                             _end_d = 0       # a re-scan that found the real preamble d symbols on
-                            if not ok and _do_rescan:
+                            _is_alias = (not ok and _alias_pipeline is not None
+                                         and _alias_pipeline(payload_b, payload_c))
+                            if _is_alias:
+                                diag["alias_frames"] = diag.get("alias_frames", 0) + 1
+                                print(f"MF_FRAME_ALIAS sym={sym}: a short-geometry frame, no rescue", flush=True)
+                            if not ok and _do_rescan and not _is_alias:
                                 # tier 3: the chunk failed on the live grid -- re-scan its audio
                                 _t3 = time.perf_counter()
                                 _rs = _rescan(sym, payload_b, payload_c)
@@ -2566,11 +2643,12 @@ def decode_longsym_mf(cfg, stop_event=None):
                                                     "doubt": _frame_doubt})
                             elif not (ok and seq in _decoded_seqs):
                                 frames_errored += 1
+                                _why = "alias" if _is_alias else ("rs" if rs_fail else "crc")
                                 print(f"MF_FRAME_ERROR "
-                                      f"reason={'rs' if rs_fail else 'crc'} "
+                                      f"reason={_why} "
                                       f"snr={fsnr:.1f}dB", flush=True)
                                 _hook(_on_ev_hook, {"event": "frame_error", "sym": sym,
-                                                    "reason": "rs" if rs_fail else "crc",
+                                                    "reason": _why,
                                                     "snr_db": fsnr, "doubt": _frame_doubt,
                                                     "at": int(round(grid_t0 + sym * grid_sps))})
                             _tx_frames += 1
@@ -2818,6 +2896,7 @@ def decode(cfg, stop_event=None):
     # 0 / False / None matches the old-encoder behaviour for that audio.
     chunk_size      = int(  cfg.get("chunk_size", conf["chunk_size"]))  # operational override OK
     crc_bytes       = int(  conf.get("crc_bytes",       CRC_BYTES))
+    crc_xor         = int(  conf.get("crc_xor",         0))
     rs_t            = int(  conf.get("rs_t",            0))
     rs_parity       = rs_t * 2
     interleave_rows = int(  conf.get("interleave_rows", 0))
@@ -3497,7 +3576,7 @@ def decode(cfg, stop_event=None):
             fb, fc, interleave_rows=interleave_rows, conv_code=conv_code,
             diff_enc=diff_enc, diff_ref=sync_word[-1], base_bits=base_bits,
             rs_codec=rs_codec, chunk_size=chunk_size, era_thr=era_thr,
-            frame_snr=frame_snr, verbose=True, crc_bytes=crc_bytes)
+            frame_snr=frame_snr, verbose=True, crc_bytes=crc_bytes, crc_xor=crc_xor)
 
     # ── Deferred anchor re-decode state ──────────────────────────────────────
     # A cold-start mis-aligned first frame "completes" before its payload tail

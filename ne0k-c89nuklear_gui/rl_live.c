@@ -17,12 +17,20 @@
 #define RLL_RESYNC   24
 #define RLL_CC_DEPTH 8
 #define RLL_MAXPEND  8
+#define RLL_FINE_ROWS 3          /* _RL_FINE_ROWS: rows of a cluster fine-searched and walked */
+#define RLL_TOPROWS  8           /* hit rows kept per cluster: enough for RLL_FINE_ROWS picks */
 #define RLL_MAX_FRAME_S 60.0     /* longest frame the ring holds              */
 #define RLL_MARGIN   64          /* samples kept ahead of a candidate (clock search) */
 
 static const double RLL_Q[RLL_N_PRE] = { 1, 1, 1, -1, -1, 1, -1, 1 };
 
-typedef struct { long best; double coh; long try_at; int fined; } rll_cand;
+/* one cluster of hit rows: its strongest hits, coherence descending and earliest first on ties; after fine(), its
+   locks in the order they are walked, li the one being walked, best and coh that lock */
+typedef struct {
+    long row[RLL_TOPROWS]; double rcoh[RLL_TOPROWS]; int nrow;
+    long lk[RLL_FINE_ROWS]; double lc[RLL_FINE_ROWS]; int nl, li;
+    long best; double coh; long try_at; int fined;
+} rll_cand;
 
 struct rll {
     rll_cfg c;
@@ -41,7 +49,7 @@ struct rll {
     /* RX */
     double *ring, *lin, *metric;
     long cap, fed, next_cand, hop, mcap, busy_until;
-    int open; long op_peak, op_last; double op_coh;
+    int open; long op_last; rll_cand op;
     rll_cand pend[RLL_MAXPEND];
     int npend;
     rll_stats st;
@@ -254,9 +262,21 @@ static int copy_out(rll *r, long a, long b)
     return 1;
 }
 
-static void add_cand(rll *r, long best, double coh)
+/* insert a hit row into a cluster's top rows: coherence descending, a tie after the earlier rows */
+static void top_row(rll_cand *c, long at, double m)
+{
+    int k = c->nrow < RLL_TOPROWS ? c->nrow : RLL_TOPROWS - 1, j;
+    if (c->nrow == RLL_TOPROWS && m <= c->rcoh[k]) return;
+    for (j = k; j > 0 && c->rcoh[j - 1] < m; j--) { c->row[j] = c->row[j - 1]; c->rcoh[j] = c->rcoh[j - 1]; }
+    c->row[j] = at; c->rcoh[j] = m;
+    if (c->nrow < RLL_TOPROWS) c->nrow++;
+}
+
+static void add_cand(rll *r, const rll_cand *op)
 {
     int i, w = -1;
+    long best = op->row[0];
+    double coh = op->rcoh[0];
     if (best < r->busy_until) return;
     if (r->npend < RLL_MAXPEND) w = r->npend++;
     else {                                                      /* full: replace the weakest if weaker */
@@ -264,7 +284,8 @@ static void add_cand(rll *r, long best, double coh)
         if (r->pend[w].coh >= coh) { r->st.dropped++; return; }
         r->st.dropped++;
     }
-    r->pend[w].best = best; r->pend[w].coh = coh; r->pend[w].fined = 0;
+    r->pend[w] = *op;
+    r->pend[w].best = best; r->pend[w].coh = coh; r->pend[w].fined = 0; r->pend[w].nl = r->pend[w].li = 0;
     r->pend[w].try_at = best + header_len(r) + RLL_MARGIN;
 }
 
@@ -284,31 +305,50 @@ static void scan(rll *r)
         long at = a + i * info.start_step;
         double m = r->metric[i];
         if (m > pk) pk = m;
-        if (r->open && at - r->op_last >= 2L * r->SYM) { add_cand(r, r->op_peak, r->op_coh); r->open = 0; }
+        if (r->open && at - r->op_last >= 2L * r->SYM) { add_cand(r, &r->op); r->open = 0; }
         if (m < r->c.gate) continue;
         r->st.hits++;
-        if (!r->open) { r->open = 1; r->op_peak = r->op_last = at; r->op_coh = m; }
-        else { r->op_last = at; if (m > r->op_coh) { r->op_coh = m; r->op_peak = at; } }
+        if (!r->open) { r->open = 1; r->op.nrow = 0; }
+        r->op_last = at;
+        top_row(&r->op, at, m);
     }
     r->next_cand = a + info.n_cand * (long)info.start_step;
-    if (r->open && r->next_cand - r->op_last >= 2L * r->SYM) { add_cand(r, r->op_peak, r->op_coh); r->open = 0; }
+    if (r->open && r->next_cand - r->op_last >= 2L * r->SYM) { add_cand(r, &r->op); r->open = 0; }
     r->st.peak_coh = pk;
 }
 
-static void fine(rll *r, rll_cand *c)
+/* RobustLink._fine_locks: the RLL_FINE_ROWS strongest hit rows more than one step apart, each fine-searched over
+   [max(0, row-step), row+step) at stride 4, first maximum; a lock equal to an earlier one is dropped.  Returns 0
+   while the audio the searches need has not all arrived, with try_at moved to when it will have. */
+static int fine(rll *r, rll_cand *c)
 {
-    long a = c->best - r->step, b, s, best = c->best;
+    long rows[RLL_FINE_ROWS], a, b, s, best, need = 0;
     long span = (long)(RLL_N_PRE - 1) * r->SYM + r->CP + r->N;
-    double m, bm = -1.0;
-    if (a < 0) a = 0;
-    b = c->best + r->step + span;
-    if (b > r->fed || !copy_out(r, a, b)) return;
-    for (s = c->best - r->step; s < c->best + r->step; s += 4) {
-        if (s < a) continue;
-        m = ofdm_rl_q_coherence(r->rl, r->lin, (int)(b - a), (int)(s - a), r->n_occ);
-        if (m > bm) { bm = m; best = s; }
+    double m, bm;
+    int nr = 0, i, k, j;
+    for (i = 0; i < c->nrow && nr < RLL_FINE_ROWS; i++) {
+        for (k = 0; k < nr; k++) { long d = c->row[i] - rows[k]; if (d < 0) d = -d; if (d <= r->step) break; }
+        if (k == nr) rows[nr++] = c->row[i];
     }
-    c->best = best; c->coh = bm; c->fined = 1;
+    for (k = 0; k < nr; k++) if (rows[k] + r->step + span > need) need = rows[k] + r->step + span;
+    if (need > r->fed) { c->try_at = need; return 0; }
+    c->nl = 0;
+    for (k = 0; k < nr; k++) {
+        a = rows[k] - r->step;
+        if (a < 0) a = 0;
+        b = rows[k] + r->step + span;
+        if (!copy_out(r, a, b)) continue;
+        best = rows[k]; bm = -1.0;
+        for (s = a; s < rows[k] + r->step; s += 4) {
+            m = ofdm_rl_q_coherence(r->rl, r->lin, (int)(b - a), (int)(s - a), r->n_occ);
+            if (m > bm) { bm = m; best = s; }
+        }
+        for (j = 0; j < c->nl; j++) if (c->lk[j] == best) break;
+        if (j == c->nl) { c->lk[c->nl] = best; c->lc[c->nl] = bm; c->nl++; }
+    }
+    c->fined = 1; c->li = 0;
+    if (c->nl > 0) { c->best = c->lk[0]; c->coh = c->lc[0]; }
+    return 1;
 }
 
 int rll_poll(rll *r, rll_pkt *pk, void (*log)(void *, const char *), void *u)
@@ -326,7 +366,7 @@ int rll_poll(rll *r, rll_pkt *pk, void (*log)(void *, const char *), void *u)
         long a, plen;
         if (r->fed < c->try_at) continue;
         if (c->best < r->busy_until) { drop_cand(r, i); i--; continue; }
-        if (!c->fined) fine(r, c);
+        if (!c->fined && !fine(r, c)) continue;
         a = c->best - RLL_MARGIN;
         if (a < 0) a = 0;
         if (!copy_out(r, a, r->fed)) { r->st.dropped++; drop_cand(r, i); i--; continue; }
@@ -357,6 +397,11 @@ int rll_poll(rll *r, rll_pkt *pk, void (*log)(void *, const char *), void *u)
                     rc == OFDM_RL_ERS ? "RS rejected" : rc == OFDM_RL_EBIG ? "too long" : "no valid header",
                     plen, st.evm_pct, st.n_sym);
             log(u, s);
+        }
+        if (c->li + 1 < c->nl) {                                /* the next lock of the cluster */
+            c->li++; c->best = c->lk[c->li]; c->coh = c->lc[c->li];
+            c->try_at = c->best + header_len(r) + RLL_MARGIN;
+            continue;
         }
         drop_cand(r, i); i--;
     }

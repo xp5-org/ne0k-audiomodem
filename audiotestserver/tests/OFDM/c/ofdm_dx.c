@@ -33,7 +33,7 @@ struct ofdm_dx {
 
 typedef struct {
     int    t_bps, r_bps, r_ds, r_n_pilots;
-    int    widths[5], n_w, n_pts, n_bits;
+    int    widths[7], n_w, n_pts, n_bits;
     size_t sz_mod_t, sz_mod_r, sz_rs, sz_sync, sz_dem;
     int    rx_max_chunks, tx_max_chunks;
     int    r_depth, r_k, r_wire;
@@ -62,7 +62,7 @@ static int dx_plan_make(dx_plan *pl, const ofdm_dx_params *p)
     if (pl->r_ds < 1) return -1;
     pl->r_n_pilots = p->rx_cfg.n_pilots;
 
-    pl->n_w = ofdm_bat_widths(p->rx_bat, p->rx_cfg.n_data_carriers, pl->widths, 5);
+    pl->n_w = ofdm_bat_widths(p->rx_bat, p->rx_cfg.n_data_carriers, pl->widths, 7);
     if (pl->n_w < 0) return -1;
     /* the dem wants nonzero widths only, ascending */
     t = 0;
@@ -147,22 +147,32 @@ size_t ofdm_dx_workspace(const ofdm_dx_params *p)
     return dx_layout(&pl, p, 0, 0);
 }
 
+/* Constellation points and their bits for every width a table may use, on ofdm_dx_init's stack: 1374 points and 12770
+ * bits for widths 1..10, about 35 kB.  A small target that never goes past 64-QAM can build with
+ * -DOFDM_DX_MAX_PTS=128 -DOFDM_DX_MAX_PTBITS=512; a wider table is then refused, -4. */
+#ifndef OFDM_DX_MAX_PTS
+#define OFDM_DX_MAX_PTS    1400
+#endif
+#ifndef OFDM_DX_MAX_PTBITS
+#define OFDM_DX_MAX_PTBITS 12800
+#endif
+
 int ofdm_dx_init(ofdm_dx **out, void *mem, size_t memlen, const ofdm_dx_params *p)
 {
     dx_plan pl;
     struct ofdm_dx *d;
     unsigned char *b = (unsigned char *)mem;
     size_t off, need;
-    int i, rc, tab_b[5], tab_n[5], n_pts, n_bits;
-    double pts_re[128], pts_im[128];
-    unsigned char tab_bits[512];
+    int i, rc, tab_b[7], tab_n[7], n_pts, n_bits;
+    double pts_re[OFDM_DX_MAX_PTS], pts_im[OFDM_DX_MAX_PTS];
+    unsigned char tab_bits[OFDM_DX_MAX_PTBITS];
     const ofdm_cfg *r;
     unsigned char *m_t, *m_r, *m_rs, *m_sy, *m_de;
     double amp;
 
     if (!out || !mem || !p) return -1;
     if (dx_plan_make(&pl, p) != 0) return -1;
-    if (pl.n_pts > 128 || pl.n_bits > 512) return -4;
+    if (pl.n_pts > OFDM_DX_MAX_PTS || pl.n_bits > OFDM_DX_MAX_PTBITS) return -4;
     need = dx_layout(&pl, p, 0, 0);
     if (memlen < need) return -2;
 
@@ -193,7 +203,7 @@ int ofdm_dx_init(ofdm_dx **out, void *mem, size_t memlen, const ofdm_dx_params *
         for (i = 0; i < r->n_data_carriers; i++) d->rx_bat[i] = p->rx_bat[i];
 
         rc = ofdm_mod_tables_flat(pl.widths, pl.n_w, tab_b, tab_n, pts_re, pts_im,
-                                  tab_bits, 128, 512, &n_pts, &n_bits);
+                                  tab_bits, OFDM_DX_MAX_PTS, OFDM_DX_MAX_PTBITS, &n_pts, &n_bits);
         if (rc != 0) return -3;
         if (ofdm_dem_init(&d->dem, m_de, pl.sz_dem, r->n_fft, r->cp_len, r->bin_lo,
                           r->n_occupied, d->ce_re, d->ce_im, d->ce_re, d->ce_im,

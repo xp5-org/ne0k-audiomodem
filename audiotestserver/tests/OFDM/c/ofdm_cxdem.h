@@ -147,6 +147,45 @@ int ofdm_cxdem_set_window(ofdm_cxdem *d, int w0);
  * What a receiver-side table update (iq_link ARQ) is graded from. */
 int ofdm_cxdem_carrier_quality(const ofdm_cxdem *d, double *score, double *hrel);
 
+/* Receive diversity, 1x2: a second RX chain that shares the first's sample clock and LO, the two RX chains of
+ * one radio or two radios on one reference clock.  Off by default.  mem: ofdm_cxdem_div_workspace bytes, kept
+ * by the caller while the mode is on.  Per frame each chain gets its own channel estimate from the CE and the
+ * first SYNC, its noise from their difference, and the chains are folded into one per carrier before the
+ * equaliser: MRC weights each by conj(H) / noise, so the SNRs add; SELECT keeps the chain whose mean SNR over
+ * the band is the higher.  Everything after the fold, the pilots, tracking, LLRs, erasures, the re-estimation
+ * and ofdm_cxdem_carrier_quality, sees the combined channel.  Returns 0, -1 bad args, -2 mem too small. */
+#define OFDM_CXDEM_DIV_OFF    0
+#define OFDM_CXDEM_DIV_MRC    1
+#define OFDM_CXDEM_DIV_SELECT 2
+size_t ofdm_cxdem_div_workspace(const ofdm_cxcfg *x);
+int ofdm_cxdem_set_diversity(ofdm_cxdem *d, int mode, void *mem, size_t memlen);
+
+/* ofdm_cxdem_frame with chain 2 beside it: rx1_iq holds n1 complex samples and the frame starts at its start1;
+ * one CFO serves both.  A chain 2 that does not hold the whole frame, or diversity off, decodes chain 1 alone,
+ * as ofdm_cxdem_frame, which is this call with rx1_iq 0. */
+int ofdm_cxdem_frame_div(ofdm_cxdem *d, const double *rx_iq, int n, int frame_start,
+                         const double *rx1_iq, long n1, long start1, double cfo,
+                         unsigned char *chunk_out, int out_cap, ofdm_cxdem_out *info);
+
+/* The last combined frame: each chain's in-band SNR in dB, -99 without a SYNC to measure it, the chain SELECT
+ * took, 0 or 1, and the frames combined since init.  Returns 1 when the last frame was combined, 0 when not,
+ * -1 bad args. */
+int ofdm_cxdem_div_info(const ofdm_cxdem *d, double *snr0_db, double *snr1_db, int *pick, long *frames);
+
+/* Transmit diversity, the receive half of ofdm_cxmod_init_tx with the same ntx: with ntx 2 every frame is Alamouti
+ * decoded, by ofdm_cxdem_frame on one RX chain, 2x1, or by ofdm_cxdem_frame_div with diversity on and chain 2
+ * beside it, 2x2.  The decoder-aided re-estimation is not used with ntx 2; TRACK_H tracks both TX chains' channels
+ * from the decided pairs, and the pilot fallback is kept.
+ * Errors as ofdm_cxdem_init_fec; -1 also for ntx 2 without SYNCs. */
+size_t ofdm_cxdem_workspace_tx(const ofdm_cxcfg *x, const int *bits_per_bin, int fec, int ntx);
+int ofdm_cxdem_init_tx(ofdm_cxdem **d, void *mem, size_t memlen,
+                       const ofdm_cxcfg *x, const int *bits_per_bin, int fec, int ntx);
+int ofdm_cxdem_ntx(const ofdm_cxdem *d);
+/* The last frame's mean channel power of TX chain 1 and of TX chain 2 in dB over the band, the RX chains summed,
+ * -99 for none: a TX chain far under the other has no antenna or no path.  Returns 1 when the last frame was
+ * Alamouti decoded, 0 when not, -1 bad args. */
+int ofdm_cxdem_stbc_info(const ofdm_cxdem *d, double *p1_db, double *p2_db);
+
 /* The last frame's descrambled hard-decision bytes before RS,
  * ofdm_cxdem_payload_bytes long.  NULL if d is NULL. */
 const unsigned char *ofdm_cxdem_wire(const ofdm_cxdem *d);

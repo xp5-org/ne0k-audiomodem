@@ -115,7 +115,7 @@ int ofdm_n_syncs(const ofdm_cfg *c, int data_syms);
  * every second frame is discarded at large n_fft. */
 int ofdm_frame_min_gap(const ofdm_cfg *c, int n_body_syms);
 
-/* Gray-coded constellation for `bits` in {1,2,3,4,6} (3 = 8-PSK).  Points are unit average
+/* Gray-coded constellation for `bits` in {1,2,3,4,6,8,10}: 3 = 8-PSK, 6 / 8 / 10 = square 64 / 256 / 1024-QAM.  Points are unit average
  * power.  `bits_tab` holds n_pts*bits entries, MSB-first per point, in the same
  * order as the points.  Returns 0 ok, -1 no such table.
  *
@@ -139,6 +139,10 @@ int ofdm_mod_tables_flat(const int *want, int n_want,
  * driving ofdm_mod_tables_flat from a bits_per_bin array.  Returns the count,
  * or -1 on bad args. */
 int ofdm_bat_widths(const int *bits_per_bin, int n, int *out, int cap);
+
+/* 1 when `bits` is a square Gray QAM laid out as ofdm_mod_table's outer product, 6, 8 and 10: its nearest point is
+ * found per axis, see ofdm_qam_slice. */
+int ofdm_square_qam(int bits);
 
 #ifdef __cplusplus
 }

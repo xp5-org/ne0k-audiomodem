@@ -24,7 +24,8 @@ What it adds on top of a bare connector:
   * **TX gate.**  ``tx_gate``, when set, is asked before the first sample of every queued buffer goes out:
     go, wait -- silence, the buffer stays queued and is asked for again next pull -- or refuse -- the buffer is
     dropped.  Buffers that follow each other with no gap form one burst, which the gate may end at a buffer
-    boundary.  The gate's clock times the decisions.  engine/txrules.py TxGate is the one in use; the pipe only
+    boundary.  A GO that names a channel, frequency hopping or agility, retunes a sink with ``tune(hz)`` before the
+    burst's first sample.  The gate's clock times the decisions.  engine/txrules.py TxGate is the one in use; the pipe only
     needs request / extend / begin / on_air / end_burst / clock.  A sink may carry ``tx_gate_hint`` (RF facts
     for building one) and ``tx_guard_s``; the pipe takes the guard at open().
   * **RX hooks.**  ``rx_block_hooks``: f(Block) for every RX block, on the source thread, before the taps.
@@ -129,6 +130,7 @@ class AudioPipe:
         self.rx_block_hooks: list = []   # f(Block): every RX block, source thread, keep it cheap
         self._tx_held = False            # the gate is holding the queue head: nothing is on air
         self._burst_s = 0.0              # length of the open burst handed to the sink so far
+        self.tx_channel_hz = None        # the channel the gate last sent a burst on; the sink's tune() follows it
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -136,6 +138,7 @@ class AudioPipe:
         """Open both ends (either may be None) but do not start streaming."""
         if self._src or self._snk:
             raise AudioError("pipe already open")
+        self.rx_addr, self.tx_addr = rx, tx              # the addresses as given: linkcal looks up each device's rate
         self._src = self.registry.open_source(rx, self.spec) if rx else None
         try:
             self._snk = self.registry.open_sink(tx, self.spec) if tx else None
@@ -267,8 +270,21 @@ class AudioPipe:
             self._tx_idle.clear()
 
     def wait_tx(self, timeout: float | None = None) -> bool:
-        """Block until everything queued has been handed to the sink."""
-        return self._tx_idle.wait(timeout)
+        """Block until everything queued has been handed to the sink.  ``timeout`` is air time: while the TX gate
+        holds the queue nothing is on air, so held time does not count against it.  Returns at once, False, when
+        the pipe closes with the queue still held."""
+        if timeout is None or self.tx_gate is None:
+            return self._tx_idle.wait(timeout)
+        left = float(timeout)
+        while left > 0:
+            t0 = time.monotonic()
+            if self._tx_idle.wait(min(left, 0.1)):
+                return True
+            if self._snk is None:
+                return False
+            if not self._tx_held:
+                left -= time.monotonic() - t0
+        return self._tx_idle.is_set()
 
     @property
     def tx_pending(self) -> int:
@@ -296,6 +312,12 @@ class AudioPipe:
             head = self._tx[0]
             d = gate.request(len(head) / rate, t)
             if d.action == "go":
+                hz = getattr(d, "channel_hz", None)
+                if hz is not None and hz != self.tx_channel_hz:      # hop or agile move: retune before the burst
+                    tune = getattr(self._snk, "tune", None)
+                    if tune is not None:
+                        tune(hz)
+                    self.tx_channel_hz = hz
                 gate.begin(t)
                 self._burst_s = 0.0
                 self._tx_held = False

@@ -320,6 +320,7 @@ def test_identifier_ofdm_mode_keys_up_and_the_peer_logs_de_call():
     front, ascii_gap_s before the frame; hear_ofdm logs 'DE <CALL>' once: a second listener's copy is a duplicate."""
     from modemgui.engine.ident import after_keyup
     s = Session(Registry(), FS, 1024)
+    s.keyup_tone = True                                        # off by default; this test is about the lead
     idt = Identifier(s, HamConfig(enabled=True, callsign="VK2ABC/P1234", id_mode="ofdm", id_interval_s=600))
     idt.ofdm_band = HAM_BAND
     lead = idt.ofdm()

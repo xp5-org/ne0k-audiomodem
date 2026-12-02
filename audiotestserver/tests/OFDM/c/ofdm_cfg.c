@@ -251,6 +251,34 @@ static void q64_build(void)
     q64_ready = 1;
 }
 
+/* 256-QAM and 1024-QAM: the same outer product as 64-QAM, a reflected Gray code of m = bits/2 bits per axis on the
+ * levels -(2^m - 1) .. 2^m - 1 step 2, I slowest, Q fastest, I's bits then Q's, scaled to unit average power by
+ * sqrt(2 * (4^m - 1) / 3): 170 for 16x16, 682 for 32x32.  c89 only so far, the Python modem has no such tables.  Gray
+ * code g of axis index i is i ^ (i >> 1), MSB first; that is the 3-bit table above at m = 3. */
+static double sq_re[2][1024], sq_im[2][1024];
+static unsigned char sq_bits[2][10240];
+static int sq_ready[2];
+
+static void sq_build(int w)                 /* w 0: 8 bits, 1: 10 bits */
+{
+    int m = w ? 5 : 4, side = 1 << m, i, q, n = 0, b = 0, t;
+    double norm = sqrt(2.0 * (double)(side * side - 1) / 3.0);
+    for (i = 0; i < side; i++) {
+        int gi = i ^ (i >> 1);
+        for (q = 0; q < side; q++) {
+            int gq = q ^ (q >> 1);
+            sq_re[w][n] = (double)(2 * i - side + 1) / norm;
+            sq_im[w][n] = (double)(2 * q - side + 1) / norm;
+            n++;
+            for (t = m - 1; t >= 0; t--) sq_bits[w][b++] = (unsigned char)((gi >> t) & 1);
+            for (t = m - 1; t >= 0; t--) sq_bits[w][b++] = (unsigned char)((gq >> t) & 1);
+        }
+    }
+    sq_ready[w] = 1;
+}
+
+int ofdm_square_qam(int bits) { return bits == 6 || bits == 8 || bits == 10; }
+
 int ofdm_mod_table(int bits, const double **pts_re, const double **pts_im,
                    const unsigned char **bits_tab, int *n_pts)
 {
@@ -267,6 +295,12 @@ int ofdm_mod_table(int bits, const double **pts_re, const double **pts_im,
         if (!q64_ready) q64_build();
         re = q64_re; im = q64_im; bt = q64_bits; n = 64;
         break;
+    case 8: case 10: {
+        int w = bits == 10;
+        if (!sq_ready[w]) sq_build(w);
+        re = sq_re[w]; im = sq_im[w]; bt = sq_bits[w]; n = w ? 1024 : 256;
+        break;
+    }
     default: return -1;
     }
     if (pts_re)   *pts_re   = re;
@@ -323,11 +357,11 @@ int ofdm_mod_tables_flat(const int *want, int n_want,
 
 int ofdm_bat_widths(const int *bits_per_bin, int n, int *out, int cap)
 {
-    static const int order[5] = { 1, 2, 3, 4, 6 };
+    static const int order[7] = { 1, 2, 3, 4, 6, 8, 10 };
     int i, j, cnt = 0;
 
     if (!bits_per_bin || n < 0 || !out) return -1;
-    for (j = 0; j < 5; j++) {
+    for (j = 0; j < 7; j++) {
         for (i = 0; i < n; i++) {
             if (bits_per_bin[i] == order[j]) {
                 if (cnt >= cap) return -1;

@@ -368,6 +368,7 @@ _QAM64_TABLE: dict[tuple, complex] = {
 QAM64_POINTS = np.array(list(_QAM64_TABLE.values()))
 QAM64_BITS   = np.array(list(_QAM64_TABLE.keys()), dtype=np.uint8)
 
+
 # Fast lookup: bits-per-symbol -> (points_array, bits_array)
 _MOD_TABLES: dict[int, tuple] = {
     1: (BPSK_POINTS,  BPSK_BITS),
@@ -1059,6 +1060,19 @@ def _probe_snr_lin(H_arr: np.ndarray, estimator: str = "mean",
     return np.maximum(2.0 * np.abs(H_arr.mean(axis=0)) ** 2 / nv, 1e-10)
 
 
+def _acq_grid_step(sym: int, limit: int) -> int:
+    """Coarse acquisition grid step: the largest divisor of sym not above max(8, limit), so consecutive symbol windows
+    land on grid rows.  The limits come from regression/acq_grid_sweep.py at 1024/0.25 with reverb up to RT60 0.5 s:
+    5*CP/8 for the RobustLink strong gate and CP for the probe each cost at most 0.83 dB against the finest grid.
+    The wide RobustLink gate sits near the noise maxima and keeps gcd(SYM, CP // 4): on the laptop corpus a 4096
+    one-way grid of 704 lost a capture that 128 and 512 decode."""
+    lim = max(8, int(limit))
+    for d in range(min(lim, sym), 0, -1):
+        if sym % d == 0:
+            return d
+    return 1
+
+
 class ChannelProbe:
     """
     Builds and analyzes the MEDLEY-equivalent channel probe.
@@ -1071,6 +1085,10 @@ class ChannelProbe:
     averaged to obtain a low-noise H estimate; variance across the N estimates
     gives per-subcarrier noise power -> SNR.
     """
+
+    # Coarse acquisition grid step in samples; None = _acq_grid_step(SYM, CP).  It must divide symbol_samples.  Only
+    # the grid sweep, regression/acq_grid_sweep.py, sets it.
+    acq_step: int | None = None
 
     def __init__(self, cfg: dict) -> None:
         self.n_fft          = cfg['n_fft']
@@ -1300,7 +1318,7 @@ class ChannelProbe:
             return {'valid': False, 'error': 'too_short'}
 
         # -- 1. coarse scan: where is the probe? (vectorised H-grid) --
-        step  = math.gcd(SYM, max(8, CP // 2))
+        step  = self.acq_step or _acq_grid_step(SYM, CP)
         cands, coh = _grid_coherence_scan(
             rx, N, CP, self.bin_lo, self.n_occupied, self.probe_known,
             _COH_SCAN_SYMS, step, q=None, top_k=_COH_CARRIERS)
@@ -2042,24 +2060,27 @@ class AdaptiveDemodulator:
         i = int(np.argmax(ncc))
         return int(lo + i), float(ncc[i])
 
-    def decode_samples(
-        self,
-        samples:        np.ndarray,
-        threshold:      float = 0.25,
-        stats_callback  = None,
-    ) -> tuple[list[dict], dict[int, bytes]]:
-        M      = _sc_metric(samples, self.n_fft)
+    def _n_body(self) -> int:
+        """Body symbols per frame in the OLA: CE + data + SYNCs."""
         n_syncs_est = (math.ceil(self.data_syms_per_pkt / self.sync_period)
                        if self.sync_period > 0 and self.data_syms_per_pkt > 0 else 0)
-        # Body syms in OLA = CE + data + SYNCs
-        n_body = 1 + self.data_syms_per_pkt + n_syncs_est
+        return 1 + self.data_syms_per_pkt + n_syncs_est
+
+    def frame_samples(self) -> int:
+        """One frame on the air, SC preamble + body, no inter-frame gap."""
+        return self.symbol_samples * (1 + self._n_body()) + 2 * self.taper_samples
+
+    def find_frames(self, samples: np.ndarray, threshold: float = 0.25) -> list[int]:
+        """The receive tier below decode_samples: its frame search alone, the same SC metric, NCC guard and start
+        refinement, no demodulation.  Refined frame starts, oldest first."""
+        M = _sc_metric(samples, self.n_fft)
         data_min_gap = _frame_min_gap(
-            self.symbol_samples, n_body, self.taper_samples, self.cp_len
+            self.symbol_samples, self._n_body(), self.taper_samples, self.cp_len
         )
         # Reject candidates that are not preamble-shaped BEFORE they can
         # suppress a real frame via min_gap (see _find_sc_peaks).  The match is
         # cached because the accepted peaks need exactly the same correlation
-        # for start refinement a few lines below -- so the guard costs nothing.
+        # for start refinement -- so the guard costs nothing.
         match: dict[int, tuple[int, float]] = {}
 
         def _validate(pos: int) -> bool:
@@ -2068,18 +2089,26 @@ class AdaptiveDemodulator:
                 m = match[pos] = self._sc_match(samples, pos)
             return m[1] >= SC_NCC_MIN
 
-        peaks  = _find_sc_peaks(M, self.symbol_samples, data_min_gap, threshold,
-                                validate=_validate,
-                                score=lambda pos: match[pos][1])
+        peaks = _find_sc_peaks(M, self.symbol_samples, data_min_gap, threshold,
+                               validate=_validate,
+                               score=lambda pos: match[pos][1])
+        # Snap onto the true frame start before demodulating: the SC metric's
+        # plateau leaves a systematic LATE bias that costs whole frames.  See
+        # _refine_frame_start.
+        return [match[d][0] if d in match else self._refine_frame_start(samples, d) for d in peaks]
+
+    def decode_samples(
+        self,
+        samples:        np.ndarray,
+        threshold:      float = 0.25,
+        stats_callback  = None,
+    ) -> tuple[list[dict], dict[int, bytes]]:
+        starts = self.find_frames(samples, threshold)
         stats:  list[dict]      = []
         chunks: dict[int, bytes] = {}
         self.frame_quality = []
 
-        for d in peaks:
-            # Snap onto the true frame start before demodulating: the SC
-            # metric's plateau leaves a systematic LATE bias that costs whole
-            # frames.  See _refine_frame_start.
-            d = match[d][0] if d in match else self._refine_frame_start(samples, d)
+        for d in starts:
             self._cq = None
             st = self._decode_frame(samples, d)
             if self._cq is not None:
@@ -2386,6 +2415,7 @@ _RL_CLUSTERS  = 3         # distinct hit clusters to attempt (earliest first)
 # MRC payload could still carry (17 ft laptop test 2026-11-21).
 _RL_GATE_WIDE = 0.18
 _RL_CLUSTERS_WIDE = 6     # clusters tried, strongest first (see _decode_wide)
+_RL_FINE_ROWS = 3         # coarse rows of a cluster fine-searched and walked, see _fine_locks
 # track="dd": decision-directed H update after every payload symbol.  EMA
 # weight of the per-symbol estimate; sim 4096/cp0.375, -12 ppm: 0.1-0.25 all
 # held 0 BER to -10 dB in-band at G=4 where resync-only was at 11%.  An explicit
@@ -2658,6 +2688,11 @@ class RobustLink:
       only at the true grid alignment AND resolves the absolute sign of H.
     """
 
+    # Coarse acquisition grid step in samples; None = _acq_grid_step(SYM, 5 * CP // 8) for acq "strong" and
+    # gcd(SYM, CP // 4) for acq "wide".  It must divide symbol_samples; the fine search covers +-step.  Only the grid
+    # sweep, regression/acq_grid_sweep.py, sets it.
+    acq_step: int | None = None
+
     def __init__(self, cfg: dict, ecc_bytes: int = 10,
                  n_groups: int = 1, *, n_lead: int = _RL_N_LEAD,
                  acq: str = "strong", track: str = "resync",
@@ -2848,7 +2883,8 @@ class RobustLink:
         span = (_RL_N_PRE - 1) * SYM + CP + N
         if len(rx) < span + SYM:
             return None
-        step = math.gcd(SYM, max(8, CP // 4))
+        step = self.acq_step or (math.gcd(SYM, max(8, CP // 4)) if self.acq == "wide"
+                                 else _acq_grid_step(SYM, 5 * CP // 8))
         cands, coh = _grid_coherence_scan(
             rx, N, CP, self.bin_lo, self.n_occupied, self.known,
             _RL_N_PRE, step, q=self.q, top_k=self._top_k)
@@ -2863,29 +2899,24 @@ class RobustLink:
         while tried < _RL_CLUSTERS and pos_i < len(hit_idx):
             h0 = int(hit_idx[pos_i])
             h1 = min(len(cands), h0 + max(1, (2 * SYM) // step))
-            best = int(cands[h0 + int(np.argmax(coh[h0:h1]))])
-            fine = np.arange(max(0, best - step), best + step, 4, dtype=int)
-            fcoh = np.array([self._q_coherence(rx, int(s)) for s in fine])
-            best = int(fine[int(np.argmax(fcoh))])
-
             # Acquisition is independent of the payload grouping, so try every
-            # candidate spreading at THIS lock rather than re-scanning per mode
+            # candidate spreading at each lock rather than re-scanning per mode
             # -- the coherence scan dominates decode cost, and re-running it
             # per group doubled per-poll CPU for nothing.
-            for g in (groups or (self.n_groups,)):
-                self.n_groups = g
-                self._grp = _rl_groups(self.n_occupied, g)
-                out = self._walk_bits(rx, best)
-                if out is not None:
-                    if self.last_stats is not None:
-                        # Separates the two ways a BAT exchange fails: a low
-                        # coherence means acquisition never locked, a high
-                        # coherence with bad EVM means it locked and the
-                        # channel was too weak to carry the payload.
-                        self.last_stats["coherence"] = round(
-                            float(fcoh[int(np.argmax(fcoh))]), 3)
-                        self.last_stats["frame_start"] = int(best)
-                    return out
+            for best, fbest in self._fine_locks(rx, cands, coh, np.arange(h0, h1), step):
+                for g in (groups or (self.n_groups,)):
+                    self.n_groups = g
+                    self._grp = _rl_groups(self.n_occupied, g)
+                    out = self._walk_bits(rx, best)
+                    if out is not None:
+                        if self.last_stats is not None:
+                            # Separates the two ways a BAT exchange fails: a low
+                            # coherence means acquisition never locked, a high
+                            # coherence with bad EVM means it locked and the
+                            # channel was too weak to carry the payload.
+                            self.last_stats["coherence"] = round(fbest, 3)
+                            self.last_stats["frame_start"] = int(best)
+                        return out
             tried += 1
             # advance past this cluster to the next distinct hit
             nxt = cands[h0] + 2 * SYM
@@ -2905,30 +2936,56 @@ class RobustLink:
         still rejects a collision that outscores it.
         """
         SYM = self.symbol_samples
-        clusters = []                                     # [peak_idx, last_start]
+        clusters = []                                     # [peak_idx, [hit_idx, ...]]
         for h in hit_idx:
             h = int(h)
-            if clusters and cands[h] - cands[clusters[-1][1]] < 2 * SYM:
+            if clusters and cands[h] - cands[clusters[-1][1][-1]] < 2 * SYM:
                 if coh[h] > coh[clusters[-1][0]]:
                     clusters[-1][0] = h
-                clusters[-1][1] = h
+                clusters[-1][1].append(h)
             else:
-                clusters.append([h, h])
+                clusters.append([h, [h]])
         clusters.sort(key=lambda cl: -coh[cl[0]])
-        for peak, _ in clusters[:_RL_CLUSTERS_WIDE]:
-            best = int(cands[peak])
-            fine = np.arange(max(0, best - step), best + step, 4, dtype=int)
-            fcoh = np.array([self._q_coherence(rx, int(s)) for s in fine])
-            best = int(fine[int(np.argmax(fcoh))])
-            for g in (groups or (self.n_groups,)):
-                self.n_groups = g
-                self._grp = _rl_groups(self.n_occupied, g)
-                out = self._walk_bits(rx, best)
-                if out is not None:
-                    self.last_stats["coherence"] = round(float(fcoh.max()), 3)
-                    self.last_stats["frame_start"] = int(best)
-                    return out
+        for _, hits in clusters[:_RL_CLUSTERS_WIDE]:
+            for best, fbest in self._fine_locks(rx, cands, coh, np.array(hits), step):
+                for g in (groups or (self.n_groups,)):
+                    self.n_groups = g
+                    self._grp = _rl_groups(self.n_occupied, g)
+                    out = self._walk_bits(rx, best)
+                    if out is not None:
+                        self.last_stats["coherence"] = round(fbest, 3)
+                        self.last_stats["frame_start"] = int(best)
+                        return out
         return None
+
+    def _fine_locks(self, rx, cands, coh, idx, step):
+        """Fine timing candidates for a cluster, given as its grid row indices idx, ascending, in the order to walk them.
+        The strong path passes every row of its window, the wide path the cluster's hit rows.
+
+        Near the gate the coherence across a cluster is a broad hump whose rows differ by noise, so the strongest row
+        can sit hundreds of samples off the true start, and the highest fine coherence is no better a judge.  So the
+        _RL_FINE_ROWS strongest rows, more than one step apart, each get a fine search over +-step at stride 4, and
+        the walk tries each lock in row order: the RS check picks.  The strongest row comes first, so a frame its lock
+        decodes still decodes there.  Ties keep the earlier row and the earlier offset; a lock equal to an earlier
+        one is dropped.  hs_msg.c and rl_live.c port it.  Returns [(start, coherence), ...]."""
+        order = idx[np.argsort(-np.asarray(coh)[idx], kind="stable")]
+        rows = []
+        for i in order:
+            c = int(cands[i])
+            if all(abs(c - r) > step for r in rows):
+                rows.append(c)
+                if len(rows) == _RL_FINE_ROWS:
+                    break
+        locks = []
+        for c in rows:
+            best, fbest = c, -1.0
+            for s in range(max(0, c - step), c + step, 4):
+                f = float(self._q_coherence(rx, s))
+                if f > fbest:
+                    best, fbest = s, f
+            if all(best != b for b, _ in locks):
+                locks.append((best, fbest))
+        return locks
 
     def _theta(self) -> np.ndarray:
         """Phase per sample of timing shift, per occupied carrier."""

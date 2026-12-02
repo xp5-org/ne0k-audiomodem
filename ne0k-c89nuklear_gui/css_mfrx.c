@@ -28,7 +28,7 @@
 typedef struct { int n; void *mem; css_fft f; } fplan;
 
 typedef struct {
-    int nf; long use;
+    int nf, nr; long use;          /* nr: templates made so far, of 4 */
     fplan p;
     css_cpx *R[4];                 /* up, quad(up), down, quad(down): reversed templates, nf/2+1 bins */
     unsigned char *band;
@@ -46,6 +46,10 @@ typedef struct {
     long   updates;
 } whit;
 
+/* one per-symbol matched filter result, by the absolute start of its window on the whitened stream */
+#define MEMO_N 1024
+typedef struct { long abs, pk; double c, snr, wpk; } mfmemo;
+
 typedef struct {
     int    ok, seq, grid_on, pts, dd;
     double g0, gs;
@@ -58,6 +62,7 @@ struct cmf {
     size_t  bytes;
     int     sps, gap, sps_eff, P, fsy, train, fperiod, track, decide, seg_M, seg_trim, hist_len, refit_every;
     int     acq_guard, confirm_slots, confirm_min, lv_syms, cad_tol, cad_max_miss, cad_reset_weak, runin;
+    double  chase_floor, chase_ratio;
     int     chase_max, chase_hot, lost_syms, fold_syms, off_pos, off_neg, noffs, maxwin, chunk, crcb;
     int    *offs;
     long    rh_keep, retro_cap;
@@ -84,12 +89,21 @@ struct cmf {
     size_t  decw_len;
     unsigned char *rawb, *rsout;
     float  *bconf;
-    /* audio, whitened: abs [rlo, rlo + rn) */
-    float  *ring;
+    /* audio, whitened: abs [rlo, rlo + rn); rring the same span before the whitener, or 0 with it off */
+    float  *ring, *rring;
     long    rlo, rn, rcap;
     float  *inb, *blk;
-    long    ninb, fed, total;
+    long    ninb, fed, total, blk_n;   /* total: the audio the decoder may read, one block at a time up to ing */
+    long    ing;                       /* audio in the ring: blocks pushed while it was stopped wait past total */
+    int     yld;                       /* run stopped at the deadline: cmf_resume carries on */
     int     eos, done;
+    /* twin: lead gets the same pushes just before this one; its whitened block and stage-A scan are taken */
+    const cmf *lead;
+    mfmemo *memo;                  /* MEMO_N slots, abs -1 = empty; a twin reads its lead's too */
+    size_t  wbytes;                /* the whitener's share of bytes: a twin has none */
+    int     wdelay, acq_on;
+    long    acq_bs, acq_tot, acq_pk;
+    double  acq_mx, acq_nref;
     /* acquisition */
     int     st, cand_on;
     long    buf_start, retro_len, cand_abs;
@@ -114,12 +128,28 @@ struct cmf {
     int     cur_bit, cur_strong, l_done, l_on, f_done;
     double  l_res;
     /* frame end in progress */
-    int     fe_pipe, fe_ok, fe_seq, fe_rsfail, fe_rs, fe_end_d, fe_prev, chase_skip;
+    int     fe_pipe, fe_ok, fe_seq, fe_rsfail, fe_rs, fe_end_d, fe_prev, chase_skip, fe_alias;
     long    fe_chase_sym;
     double  fe_snr;
     char    fe_how[48];
     unsigned char *fe_dat, *tmpdat;
+    /* the time budget: past dl_end by dl_now, a tier-3 rescan yields and is re-entered at a later push */
+    double  dl_end;
+    double (*dl_now)(void);
+    float  *ev_buf;                /* the envelope of the rescan in progress, kept between its re-entries */
+    long    ev_a, ev_n, ev_cap;
+    int     ev_on;
+    int     es;                    /* the envelope in progress: its next transform, 0 = none; its spectra and outputs */
+    css_cpx *eX;
+    float  *et;
+    int     rs_on, rs_live, rs_gi; /* a rescan that yielded: which, the grids it has tried, and the history start */
+    long    rs_sym, rs_pin;        /* it read, held while it is re-entered so it reads the same audio */
+    long    rs_k, rs_cap;          /* the next symbol of grid rs_gi; its bits, have flags and confs so far */
+    unsigned char *rs_buf;
 };
+
+/* past the deadline cmf_deadline set */
+static int over(const cmf *d) { return d->dl_now && d->dl_end > 0.0 && d->dl_now() >= d->dl_end; }
 
 /* ------------------------------------------------------------------ small helpers */
 static void *xal(cmf *d, size_t n)
@@ -492,7 +522,8 @@ static int wh_fir(cmf *d, whit *w, const float *x, long n, float *y)
 static long rh_lo(const cmf *d)
 {
     long t = d->total - d->rh_keep;
-    return t > 0 ? (t / d->sps_eff) * d->sps_eff : 0;
+    t = t > 0 ? (t / d->sps_eff) * d->sps_eff : 0;
+    return d->rs_on && d->rs_pin < t ? d->rs_pin : t;
 }
 
 /* _rh_slice: [a, b) clipped to what the history holds; returns the length (0 = None), *a0 its start */
@@ -511,7 +542,22 @@ static long rh_slice(const cmf *d, long a, long b, long *a0, const float **x)
 
 static const float *at(const cmf *d, long abs_) { return d->ring + (abs_ - d->rlo); }
 
-static int ring_append(cmf *d, const float *x, long n)
+/* _raw_slice: the audio before the whitener for [a, b) of the whitened stream, its delay taken out.  The
+ * whitener's gain follows its own spectrum estimate, which changes as a burst fills its 8 s history (one clean
+ * frame's whitened symbol energy climbs 4x after white noise, 22x after exact silence), so energy comparisons
+ * across a frame are made here. */
+static long raw_slice(const cmf *d, long a, long b, long *a0, const float **x)
+{
+    long dl, n;
+    if (!d->rring) return rh_slice(d, a, b, a0, x);
+    dl = d->wdelay;
+    n = rh_slice(d, a - dl, b - dl, a0, x);
+    if (n) *x = d->rring + (*a0 - d->rlo);
+    *a0 += dl;
+    return n;
+}
+
+static int ring_append(cmf *d, const float *x, const float *raw, long n)
 {
     long keep = rh_lo(d), lo2 = d->buf_start - (d->st == ST_ACQ ? d->retro_len : 0);
     if (lo2 < keep) keep = lo2;
@@ -520,6 +566,7 @@ static int ring_append(cmf *d, const float *x, long n)
         long drop = keep - d->rlo;
         if (drop > d->rn) drop = d->rn;
         memmove(d->ring, d->ring + drop, sizeof(float) * (size_t)(d->rn - drop));
+        if (d->rring) memmove(d->rring, d->rring + drop, sizeof(float) * (size_t)(d->rn - drop));
         d->rn -= drop; d->rlo += drop;
     }
     if (d->rn + n > d->rcap) {
@@ -527,11 +574,19 @@ static int ring_append(cmf *d, const float *x, long n)
         float *r = (float *)realloc(d->ring, sizeof(float) * (size_t)nc);
         if (!r) return -1;
         d->bytes += (size_t)(nc - d->rcap) * sizeof(float);
-        d->ring = r; d->rcap = nc;
+        d->ring = r;
+        if (d->rring) {
+            r = (float *)realloc(d->rring, sizeof(float) * (size_t)nc);
+            if (!r) return -1;
+            d->bytes += (size_t)(nc - d->rcap) * sizeof(float);
+            d->rring = r;
+        }
+        d->rcap = nc;
     }
     memcpy(d->ring + d->rn, x, sizeof(float) * (size_t)n);
+    if (d->rring) memcpy(d->rring + d->rn, raw, sizeof(float) * (size_t)n);
     d->rn += n;
-    d->total += n;
+    d->ing += n;
     return 0;
 }
 
@@ -543,6 +598,23 @@ static void mfsym(cmf *d, const float *win, double *c, long *pk, double *snr, do
         *c = 0.0; *pk = d->sps + d->track; *snr = -60.0; *wpk = 0.0; return;
     }
     *c = o.conf; *pk = o.peak; *snr = o.snr_db; *wpk = o.winner_pk;
+}
+
+/* mfsym on the window starting at abs: the stream there never changes, so a result once made is kept, here or in
+   the lead's memo, whose ring holds the same audio */
+/* 1 = computed, 0 = read from a memo */
+static int mfsym_at(cmf *d, long abs_, double *c, long *pk, double *snr, double *wpk)
+{
+    unsigned long h = ((unsigned long)abs_ * 2654435761UL) >> 7;
+    const mfmemo *e = d->memo ? &d->memo[h % MEMO_N] : 0;
+    if (!(e && e->abs == abs_) && d->lead && d->lead->memo) e = &d->lead->memo[h % MEMO_N];
+    if (e && e->abs == abs_) { *c = e->c; *pk = e->pk; *snr = e->snr; *wpk = e->wpk; return 0; }
+    mfsym(d, at(d, abs_), c, pk, snr, wpk);
+    if (d->memo) {
+        mfmemo *w = &d->memo[h % MEMO_N];
+        w->abs = abs_; w->pk = *pk; w->c = *c; w->snr = *snr; w->wpk = *wpk;
+    }
+    return 1;
 }
 
 /* _correlate(x): max(|up MF|, |down MF|), spectrally clipped; returns the output length */
@@ -582,83 +654,108 @@ static double cfar_ref(const float *comb, long n, long pk, int guard)
     return r;
 }
 
-static envc *env_get(cmf *d, int nf)
+/* the template cache entry for nf, made or reused; its templates are made by env_tmpl */
+static envc *env_slot(cmf *d, int nf)
 {
-    int i, j, nb = nf / 2 + 1, best = 0;
+    int i, j, best = 0;
     envc *e;
-    float *tmp;
     for (i = 0; i < 3; i++) if (d->ec[i].nf == nf) { d->ec[i].use = ++d->euse; return &d->ec[i]; }
     for (i = 1; i < 3; i++) if (d->ec[i].use < d->ec[best].use) best = i;
     e = &d->ec[best];
     for (j = 0; j < 4; j++) { free(e->R[j]); e->R[j] = 0; }
-    free(e->band); e->band = 0; e->nf = 0;
+    free(e->band); e->band = 0; e->nf = 0; e->nr = 0;
     if (fplan_get(d, &e->p, nf) != 0) return 0;
-    tmp = (float *)malloc(sizeof(float) * (size_t)nf);
-    e->band = (unsigned char *)malloc((size_t)nb);
-    if (!tmp || !e->band) { free(tmp); return 0; }
-    for (j = 0; j < 4; j++) {
-        e->R[j] = (css_cpx *)malloc(sizeof(css_cpx) * (size_t)nb);
-        if (!e->R[j]) { free(tmp); return 0; }
-        for (i = 0; i < nf; i++) {
-            float v = 0.0f;
-            if (i < d->sps) {
-                int q = d->sps - 1 - i;
-                v = j == 0 ? d->up[q] : j == 1 ? (float)d->qup[q] : j == 2 ? d->dn[q] : (float)d->qdn[q];
-            }
-            tmp[i] = v;
-        }
-        css_rfft(&e->p.f, tmp, e->R[j]);
-    }
-    band_bins(e->R[0], nb, e->band);
-    free(tmp);
+    e->band = (unsigned char *)malloc((size_t)(nf / 2 + 1));
+    if (!e->band) return 0;
     e->nf = nf; e->use = ++d->euse;
     return e;
 }
 
-/* _envelope(x) folded to max(|analytic up MF|, |analytic down MF|); env[n].  0 ok */
-static int envelope(cmf *d, const float *x, long n, float *env)
+/* the next of e's 4 templates; the band comes from the first.  0 ok */
+static int env_tmpl(cmf *d, envc *e)
 {
-    int nf = 1 << bitlen(n + d->sps - 1), nb = nf / 2 + 1, j;
+    int i, j = e->nr, nf = e->nf, nb = nf / 2 + 1;
+    float *tmp = (float *)malloc(sizeof(float) * (size_t)nf);
+    e->R[j] = (css_cpx *)malloc(sizeof(css_cpx) * (size_t)nb);
+    if (!tmp || !e->R[j]) { free(tmp); return -1; }
+    for (i = 0; i < nf; i++) {
+        float v = 0.0f;
+        if (i < d->sps) {
+            int q = d->sps - 1 - i;
+            v = j == 0 ? d->up[q] : j == 1 ? (float)d->qup[q] : j == 2 ? d->dn[q] : (float)d->qdn[q];
+        }
+        tmp[i] = v;
+    }
+    css_rfft(&e->p.f, tmp, e->R[j]);
+    if (j == 0) band_bins(e->R[0], nb, e->band);
+    free(tmp);
+    e->nr++;
+    return 0;
+}
+
+static void env_drop(cmf *d) { free(d->eX); free(d->et); d->eX = 0; d->et = 0; d->es = 0; }
+
+/* _envelope one transform a call: a template, the forward spectrum, or one of the 4 matched filters.  1 = env[n]
+   done, 0 = call again with the same audio, -1 = out of memory.  Same arithmetic in the same order as one pass */
+static int env_step(cmf *d, const float *x, long n, float *env)
+{
+    int nf = 1 << bitlen(n + d->sps - 1), nb = nf / 2 + 1, j, q;
     long i;
-    envc *e = env_get(d, nf);
+    envc *e = env_slot(d, nf);
     css_cpx *X, *Y;
     float *t0, *t1;
-    if (!e) return -1;
-    X = (css_cpx *)malloc(sizeof(css_cpx) * (size_t)nb * 2);
-    t0 = (float *)malloc(sizeof(float) * (size_t)nf * 2);
-    if (!X || !t0) { free(X); free(t0); return -1; }
-    Y = X + nb; t1 = t0 + nf;
-    for (i = 0; i < nf; i++) t0[i] = i < n ? x[i] : 0.0f;
-    css_rfft(&e->p.f, t0, X);
-    spec_clip(X, nb, e->band, 2.0);
-    for (j = 0; j < 4; j += 2) {
-        int q;
-        for (q = 0; q < 2; q++) {
-            const css_cpx *R = e->R[j + q];
-            float *t = q ? t1 : t0;
-            for (i = 0; i < nb; i++) {
-                float a = X[i].re, b = X[i].im;
-                Y[i].re = a * R[i].re - b * R[i].im; Y[i].im = a * R[i].im + b * R[i].re;
-            }
-            css_irfft(&e->p.f, Y, t);
+    if (!e) { env_drop(d); return -1; }
+    if (e->nr < 4) { if (env_tmpl(d, e) != 0) { env_drop(d); return -1; } return 0; }
+    if (d->es == 0) {
+        env_drop(d);
+        d->eX = (css_cpx *)malloc(sizeof(css_cpx) * (size_t)nb * 2);
+        d->et = (float *)malloc(sizeof(float) * (size_t)nf * 2);
+        if (!d->eX || !d->et) { env_drop(d); return -1; }
+        for (i = 0; i < nf; i++) d->et[i] = i < n ? x[i] : 0.0f;
+        css_rfft(&e->p.f, d->et, d->eX);
+        spec_clip(d->eX, nb, e->band, 2.0);
+        d->es = 1;
+        return 0;
+    }
+    X = d->eX; Y = X + nb; t0 = d->et; t1 = t0 + nf;
+    q = (d->es - 1) % 2; j = (d->es - 1) / 2 * 2;   /* es 1..4: up, quad(up), down, quad(down) */
+    {
+        const css_cpx *R = e->R[j + q];
+        float *t = q ? t1 : t0;
+        for (i = 0; i < nb; i++) {
+            float a = X[i].re, b = X[i].im;
+            Y[i].re = a * R[i].re - b * R[i].im; Y[i].im = a * R[i].im + b * R[i].re;
         }
+        css_irfft(&e->p.f, Y, t);
+    }
+    if (q)
         for (i = 0; i < n; i++) {
             float v = (float)sqrt((double)t0[i] * t0[i] + (double)t1[i] * t1[i]);
             if (j == 0 || v > env[i]) env[i] = v;
         }
-    }
-    free(X); free(t0);
-    return 0;
+    if (++d->es < 5) return 0;
+    env_drop(d);
+    return 1;
+}
+
+/* _envelope(x) folded to max(|analytic up MF|, |analytic down MF|); env[n], in one go.  0 ok */
+static int envelope(cmf *d, const float *x, long n, float *env)
+{
+    int r;
+    while ((r = env_step(d, x, n, env)) == 0) ;
+    return r < 0 ? -1 : 0;
 }
 
 /* ------------------------------------------------------------------ frame pipeline */
-static int pipeline(cmf *d, const unsigned char *bits, const float *conf, int *seq, unsigned char *dat, int *rs_fail)
+/* the frame pipeline for geometry g, whose CRC goes out XORed with xr, as css_fec.crc_mask */
+static int pipe_geom(cmf *d, const css_enc_cfg *g, unsigned long xr, const unsigned char *bits, const float *conf,
+                     int *seq, unsigned char *dat, int *rs_fail)
 {
-    int nraw, s = 0, ok, need = 1 + d->chunk + d->crcb;
-    const unsigned char *raw;
+    int nraw, s = 0, ok, q, chunk = g->chunk_size, crcb = g->crc_bytes ? g->crc_bytes : 4, need = 1 + chunk + crcb;
+    unsigned char *raw;
     *seq = 0; *rs_fail = 0;
-    memset(dat, 0, (size_t)d->chunk);
-    nraw = css_dec_raw(&d->g, bits, conf, d->fsy, d->c.pre[d->P - 1], d->decw, d->decw_len,
+    memset(dat, 0, (size_t)chunk);
+    nraw = css_dec_raw(g, bits, conf, g->frame_symbols, d->c.pre[d->P - 1], d->decw, d->decw_len,
                        d->rawb, d->g.base_bits / 8 + 8, d->bconf);
     if (nraw < 0) return 0;
     raw = d->rawb;
@@ -668,10 +765,27 @@ static int pipeline(cmf *d, const unsigned char *bits, const float *conf, int *s
         raw = d->rsout; nraw = got;
     }
     if (nraw < need) return 0;
-    ok = css_check_crc_n(raw, nraw, d->chunk, d->crcb, &s) == 1;
+    for (q = 0; q < crcb; q++) raw[1 + chunk + q] ^= (unsigned char)((xr >> (8 * (crcb - 1 - q))) & 0xFF);
+    ok = css_check_crc_n(raw, nraw, chunk, crcb, &s) == 1;
     *seq = ok ? s : raw[0];
-    memcpy(dat, raw + 1, (size_t)d->chunk);
+    memcpy(dat, raw + 1, (size_t)chunk);
     return ok;
+}
+
+static int pipeline(cmf *d, const unsigned char *bits, const float *conf, int *seq, unsigned char *dat, int *rs_fail)
+{
+    return pipe_geom(d, &d->g, d->c.crc_xor, bits, conf, seq, dat, rs_fail);
+}
+
+/* a failed frame whose head is a valid frame of the alias geometry, the short one: see cmf_cfg.alias_on */
+static int alias_frame(cmf *d, const unsigned char *bits, const float *conf)
+{
+    int seq, rsf;
+    unsigned char tmp[256];
+    if (!d->c.alias_on || d->c.alias_xor == d->c.crc_xor || d->c.alias.frame_symbols >= d->fsy
+        || d->c.alias.chunk_size > (int)sizeof tmp)
+        return 0;
+    return pipe_geom(d, &d->c.alias, d->c.alias_xor, bits, conf, &seq, tmp, &rsf);
 }
 
 /* ------------------------------------------------------------------ grid fits */
@@ -870,6 +984,7 @@ static int fold_scan(cmf *d, double *delta, double *rate)
 }
 
 /* ------------------------------------------------------------------ tier 3 */
+#define CHASE_KEEP 1                /* least-confident symbols the chase keeps beside the impulse list */
 static int chase(cmf *d, const unsigned char *bits, const float *confs, const int *hot, int nhot, rsres *out,
                  const char *tag)
 {
@@ -895,8 +1010,27 @@ static int chase(cmf *d, const unsigned char *bits, const float *confs, const in
         rest[j + 1] = v;
     }
     for (i = 0; i < nhot && no < 16; i++) if (hot[i] < d->fsy) order[no++] = hot[i];
-    lim = nhot ? (d->chase_max - nhot > 0 ? d->chase_max - nhot : 0) : d->chase_max;
+    lim = nhot ? (d->chase_max - nhot > CHASE_KEEP ? d->chase_max - nhot : CHASE_KEEP) : d->chase_max;
     for (i = 0; i < lim && i < rest_n && no < 16; i++) order[no++] = rest[i];
+    /* the chase spends the CRC: only a frame clean apart from the chased symbols is chased, and a
+       least-confident symbol only under chase_ratio of the median confidence of the symbols left alone,
+       as mf_rescan_chase_floor and mf_rescan_chase_ratio */
+    {
+        double *lc = (double *)malloc(sizeof(double) * (size_t)d->fsy), m;
+        int nl = 0, k, nh0 = 0;
+        if (!lc) { free(rest); free(fb); return 0; }
+        for (i = 0; i < d->fsy; i++) {
+            int in = 0;
+            for (k = 0; k < no; k++) if (order[k] == i) in = 1;
+            if (!in) lc[nl++] = fabs(confs[i]);
+        }
+        m = nl ? med_d(lc, nl) : 0.0;
+        free(lc);
+        if (m < d->chase_floor) { free(rest); free(fb); return 0; }
+        for (i = 0; i < nhot && nh0 < no; i++) if (hot[i] < d->fsy) nh0++;
+        for (i = k = nh0; i < no; i++) if (fabs(confs[order[i]]) < d->chase_ratio * m) order[k++] = order[i];
+        no = k;
+    }
     free(rest);
     for (r = 1; r <= no; r++) {
         /* itertools.combinations(order, r), lexicographic */
@@ -931,7 +1065,7 @@ static int hot_syms(cmf *d, long sym_end, int *hot)
     int *ord;
     ea = (long)(d->grid_t0 + (pay0 - 1) * d->grid_sps) - d->sps;
     eb = (long)(d->grid_t0 + sym_end * d->grid_sps);
-    n = rh_slice(d, ea, eb, &ea0, &ex);
+    n = raw_slice(d, ea, eb, &ea0, &ex);
     if (!n || n < (long)d->fsy * d->sps_eff / 2) return 0;
     E = (double *)malloc(sizeof(double) * (size_t)d->fsy * 2);
     ord = (int *)malloc(sizeof(int) * (size_t)d->fsy);
@@ -955,7 +1089,8 @@ static int hot_syms(cmf *d, long sym_end, int *hot)
             while (j >= 0 && E[ord[j]] < E[v]) { ord[j + 1] = ord[j]; j--; }
             ord[j + 1] = v;
         }
-        for (i = 0; i < m && nh < d->chase_hot; i++) if (E[ord[i]] > 2.0 * med) hot[nh++] = ord[i];
+        /* CHASE_KEEP of the chase_hot slots stay with the least-confident symbols, as mf_rescan_chase_keep */
+        for (i = 0; i < m && nh < d->chase_hot - CHASE_KEEP; i++) if (E[ord[i]] > 2.0 * med) hot[nh++] = ord[i];
     }
     free(E); free(ord);
     return nh;
@@ -967,18 +1102,21 @@ static long rescan_need(const cmf *d, long sym_end)
     return (long)(d->grid_t0 + k_hi * d->grid_sps) + d->sps_eff + d->track;
 }
 
-/* _rescan.  -1: needs later audio (nothing changed); 0: None (the audio is gone); 1: *o filled.
- * live_b / live_c NULL for the previous-frame look.  offs/noffs: the preamble offsets to try. */
+/* _rescan.  -1: needs later audio, or past the deadline (nothing changed); 0: None (the audio is gone); 1: *o filled.
+ * live_b / live_c NULL for the previous-frame look.  offs/noffs: the preamble offsets to try.
+ * Past the deadline it yields after the envelope or after a symbol's matched filter, each made at least once per
+ * call so every call gets further; a re-entry reads the kept envelope and the memo, so it repeats no transform. */
 static int rescan(cmf *d, long sym_end, const unsigned char *live_b, const float *live_c, const int *offs, int noffs,
                   rsres *o)
 {
-    int hot[16], nh, ng = 0, gi, i, nks = 0;
+    int hot[16], nh, ng = 0, gi, i, nks = 0, fresh = 0;
     long k_lo, k_hi, a, b, a0, n, k, half = d->sps_eff / 2, nk;
     const float *x;
     float *env = 0, *amps = 0, *cf = 0;
     double *ks = 0, *ps = 0, *kk = 0, *pp = 0, *sl = 0, *tt = 0;
     unsigned char *bits = 0, *have = 0, *fb = 0;
     float *fc = 0;
+    unsigned char *fbm = 0;
     double gt0[2], gsp[2];
     int gpts[2], ret = 1, pay_ok;
     double *ptk = 0, *ptp = 0;
@@ -1000,14 +1138,39 @@ static int rescan(cmf *d, long sym_end, const unsigned char *live_b, const float
     n = rh_slice(d, a, b, &a0, &x);
     if (!n || n < (long)(d->fsy + 2) * d->sps_eff) return 0;
     nk = k_hi - k_lo + 1;
-    env = (float *)malloc(sizeof(float) * (size_t)n);
+    if (!(d->rs_on && d->rs_sym == sym_end && d->rs_live == (live_b != 0))) {
+        d->rs_on = 1; d->rs_sym = sym_end; d->rs_live = live_b != 0; d->rs_gi = 0; d->rs_pin = a0; d->rs_k = k_lo;
+    }
+    if (d->rs_cap < nk) {
+        free(d->rs_buf);
+        d->rs_buf = (unsigned char *)malloc((size_t)nk * (2 + sizeof(float)));
+        d->rs_cap = d->rs_buf ? nk : 0;
+        if (!d->rs_buf) { ret = 0; goto out; }
+    }
+    if (!(d->ev_on && d->ev_a == a0 && d->ev_n == n)) {
+        d->ev_on = 0;
+        if (n > d->ev_cap) {
+            free(d->ev_buf);
+            d->ev_buf = (float *)malloc(sizeof(float) * (size_t)n);
+            d->ev_cap = d->ev_buf ? n : 0;
+        }
+        if (!d->ev_buf) { ret = 0; goto out; }
+        for (;;) {                            /* one transform at a time: past the deadline, the rest at re-entry */
+            int er = env_step(d, x, n, d->ev_buf);
+            if (er < 0) { ret = 0; goto out; }
+            if (er) break;
+            if (over(d)) { d->yld = 1; ret = -1; goto out; }
+        }
+        d->ev_on = 1; d->ev_a = a0; d->ev_n = n;
+    }
+    env = d->ev_buf;
     ks = (double *)malloc(sizeof(double) * (size_t)nk * 6);
     amps = (float *)malloc(sizeof(float) * (size_t)nk * 2);
-    bits = (unsigned char *)malloc((size_t)nk * 2 + (size_t)d->fsy);
+    fbm = (unsigned char *)malloc((size_t)d->fsy);
     fc = (float *)malloc(sizeof(float) * (size_t)d->fsy);
-    if (!env || !ks || !amps || !bits || !fc || envelope(d, x, n, env) != 0) { ret = 0; goto out; }
+    if (!ks || !amps || !fbm || !fc) { ret = 0; goto out; }
     ps = ks + nk; kk = ps + nk; pp = kk + nk; ptk = pp + nk; ptp = ptk + nk;
-    cf = amps + nk; have = bits + nk; fb = have + nk;
+    cf = (float *)d->rs_buf; have = d->rs_buf + sizeof(float) * (size_t)nk; bits = have + nk; fb = fbm;
     for (k = k_lo; k <= k_hi; k++) {
         long cpos = pyround(d->grid_t0 + k * d->grid_sps) - 1 - a0, lo, hi, j;
         lo = cpos - half > 0 ? cpos - half : 0;
@@ -1048,18 +1211,20 @@ static int rescan(cmf *d, long sym_end, const unsigned char *live_b, const float
         }
     }
     gt0[ng] = d->grid_t0; gsp[ng] = d->grid_sps; gpts[ng] = 0; ng++;
-    for (gi = 0; gi < ng; gi++) {
+    for (gi = d->rs_gi; gi < ng; gi++) {
         int refit_g = gi == 0 && ng == 2;
         const char *tag = refit_g ? "refit" : "live";
         long pay0 = sym_end - d->fsy + 1;
         int oi;
-        for (k = k_lo; k <= k_hi; k++) {
+        for (k = d->rs_k; k <= k_hi; k++) {    /* symbols done before a yield are kept in rs_buf */
             long pred = pyround(gt0[gi] + k * gsp[gi]), lo = pred - d->sps - d->track - a0, hi = pred + d->track - a0, pk;
             double c, snr, wpk;
             have[k - k_lo] = 0;
+            d->rs_k = k + 1;
             if (lo < 0 || hi > n) continue;
-            mfsym(d, x + lo, &c, &pk, &snr, &wpk);
+            fresh += mfsym_at(d, a0 + lo, &c, &pk, &snr, &wpk);
             bits[k - k_lo] = (unsigned char)(c >= 0.0); cf[k - k_lo] = (float)c; have[k - k_lo] = 1;
+            if (fresh && k < k_hi && over(d)) { d->yld = 1; ret = -1; goto out; }
         }
         for (oi = 0; oi < noffs; oi++) {
             int dd = offs[oi], ok, seq = 0, rsf;
@@ -1071,7 +1236,8 @@ static int rescan(cmf *d, long sym_end, const unsigned char *live_b, const float
                 int match = 0;
                 for (k = s0 - d->P; k < s0 && pay_ok; k++) if (k < k_lo || k > k_hi || !have[k - k_lo]) pay_ok = 0;
                 if (!pay_ok) continue;
-                for (i = 0; i < d->P; i++) if (bits[s0 - d->P + i - k_lo] == d->c.pre[i]) match++;
+                for (i = 0; i < d->P; i++)
+                    if (bits[s0 - d->P + i - k_lo] == d->c.pre[i] && cf[s0 - d->P + i - k_lo] != 0.0f) match++;
                 if ((double)match / d->P < d->bark_thr) continue;
             }
             for (i = 0; i < d->fsy; i++) { fb[i] = bits[s0 + i - k_lo]; fc[i] = cf[s0 + i - k_lo]; }
@@ -1095,10 +1261,16 @@ static int rescan(cmf *d, long sym_end, const unsigned char *live_b, const float
                 goto out;
             }
         }
+        d->rs_gi = gi + 1; d->rs_k = k_lo;    /* every offset of this grid tried: a re-entry starts at the next */
     }
     if (ng == 2) { o->grid_on = 1; o->g0 = gt0[0]; o->gs = gsp[0]; o->pts = gpts[0]; }
 out:
-    free(env); free(ks); free(amps); free(bits); free(fc); free(sl); free(tt);
+    free(ks); free(amps); free(fbm); free(fc); free(sl); free(tt);
+    if (ret != -1) {                          /* kept only while it yields */
+        free(d->ev_buf); d->ev_buf = 0; d->ev_cap = 0; d->ev_on = 0;
+        free(d->rs_buf); d->rs_buf = 0; d->rs_cap = 0; d->rs_on = 0;
+        env_drop(d);
+    }
     return ret;
 }
 
@@ -1137,13 +1309,19 @@ static int acq_step(cmf *d)
         if (d->total - d->buf_start < 3L * d->sps_eff && !d->eos) return R_NEED;
         blen = d->total - d->buf_start;
         if (blen < 2L * d->sps) return d->eos ? R_STOP : R_NEED;
-        comb = (float *)malloc(sizeof(float) * (size_t)blen);
-        if (!comb) return R_NEED;
-        blen = correlate(d, at(d, d->buf_start), blen, comb);
-        pk = blen > 0 ? argmax_f(comb, 0, blen) : 0;
-        mx = blen > 0 ? comb[pk] : 0.0;
-        nref = blen > 0 ? cfar_ref(comb, blen, pk, d->acq_guard) : 1.0;
-        free(comb);
+        if (d->lead && d->lead->acq_on && d->lead->acq_bs == d->buf_start && d->lead->acq_tot == d->total) {
+            pk = d->lead->acq_pk; mx = d->lead->acq_mx; nref = d->lead->acq_nref;
+        } else {
+            comb = (float *)malloc(sizeof(float) * (size_t)blen);
+            if (!comb) return R_NEED;
+            blen = correlate(d, at(d, d->buf_start), blen, comb);
+            pk = blen > 0 ? argmax_f(comb, 0, blen) : 0;
+            mx = blen > 0 ? comb[pk] : 0.0;
+            nref = blen > 0 ? cfar_ref(comb, blen, pk, d->acq_guard) : 1.0;
+            free(comb);
+        }
+        d->acq_on = 1; d->acq_bs = d->buf_start; d->acq_tot = d->total;
+        d->acq_pk = pk; d->acq_mx = mx; d->acq_nref = nref;
         accept = mx > 1e-9 && mx / nref >= d->acq_ratio;
         if (accept && d->confirm_min > 0) {
             d->cand_on = 1; d->cand_abs = d->buf_start + pk; d->cand_ratio = mx / nref;
@@ -1167,8 +1345,8 @@ static int acq_step(cmf *d)
         off_lo = on_lo + half;
         if (on_lo < ext0 || on_lo + d->sps + 2 * d->track > d->total) continue;
         if (off_lo < ext0 || off_lo + d->sps + 2 * d->track > d->total) continue;
-        mfsym(d, at(d, on_lo), &c, &pkk, &snr_on, &wpk_on);
-        mfsym(d, at(d, off_lo), &c, &pkk, &snr_off, &wpk_off);
+        mfsym_at(d, on_lo, &c, &pkk, &snr_on, &wpk_on);
+        mfsym_at(d, off_lo, &c, &pkk, &snr_off, &wpk_off);
         ntest++; son += wpk_on; soff += wpk_off;
         if (snr_on >= d->acq_min_snr) nconf++;
     }
@@ -1256,7 +1434,7 @@ static int trk_step(cmf *d)
         if (drop > 0 && drop < d->total - d->buf_start) d->buf_start += drop;
     }
     if (left < d->buf_start || left < d->rlo) { d->sym++; return R_CONT; }
-    mfsym(d, at(d, left), &c, &pk, &snr, &wpk);
+    mfsym_at(d, left, &c, &pk, &snr, &wpk);
     bit = c >= 0.0;
     found = left + pk;
     strong = snr >= d->acq_min_snr;
@@ -1369,7 +1547,12 @@ ph2:
             double m, cstr = 0.0, gate, frac;
             char why[64];
             why[0] = 0;
-            for (i = 0; i < d->P; i++) { if (d->sbits[o + i] == d->c.pre[i]) match++; cstr += fabs(d->sconf[o + i]); }
+            /* a symbol with no decision, conf exactly 0 as digital silence gives, matches nothing.  D2: silence
+             * reads as 1s and Barker-13 opens with five, so silence then a run-in spelled 11/13 inside the run-in */
+            for (i = 0; i < d->P; i++) {
+                if (d->sbits[o + i] == d->c.pre[i] && d->sconf[o + i] != 0.0) match++;
+                cstr += fabs(d->sconf[o + i]);
+            }
             m = (double)match / d->P;
             cstr /= d->P;
             gate = d->cstr_k * d->conf_bg; if (gate > 0.40) gate = 0.40; if (gate < d->cstr_floor) gate = d->cstr_floor;
@@ -1441,7 +1624,8 @@ ph3:
 /* Index of the last symbol of the earliest preamble inside a lost frame's window pb/pc, or -1.  Held to the
  * post-gap bar, since nothing vouches for its cadence: a post_gap_thr match, the confidence gate, strong symbols,
  * and the training run-in in front of it alternating, which a sidelobe in payload chirps does not do.  A preamble
- * whose run-in is not in the window needs a full match. */
+ * whose run-in is not in the window, or does not alternate, needs a full match: at long symbols the run-in is short,
+ * 4 symbols at 1 s, and the relock at the onset of a transmission off the last one's grid can cost two of them. */
 static int lost_window_preamble(const cmf *d)
 {
     int j, i, n = d->pn, rn = d->runin, P = d->P, have_snr = d->snr_n >= d->pn;
@@ -1449,9 +1633,9 @@ static int lost_window_preamble(const cmf *d)
     if (gate > 0.40) gate = 0.40;
     if (gate < d->cstr_floor) gate = d->cstr_floor;
     for (j = P - 1; j < n; j++) {
-        int o = j - P + 1, match = 0, nstrong = 0, r0, nri;
+        int o = j - P + 1, match = 0, nstrong = 0, r0, nri, runin_ok = 0;
         double m, cstr = 0.0;
-        for (i = 0; i < P; i++) { if (d->pb[o + i] == d->c.pre[i]) match++; cstr += fabs(d->pc[o + i]); }
+        for (i = 0; i < P; i++) { if (d->pb[o + i] == d->c.pre[i] && d->pc[o + i] != 0.0f) match++; cstr += fabs(d->pc[o + i]); }
         m = (double)match / P;
         if (m < d->post_gap_thr || cstr / P < gate) continue;
         if (have_snr) {
@@ -1467,8 +1651,9 @@ static int lost_window_preamble(const cmf *d)
                 rcs += fabs(d->pc[i]);
                 if (i > r0 && (d->pc[i] >= 0) != (d->pc[i - 1] >= 0)) nalt++;
             }
-            if ((double)nalt / (nri - 1) < 0.9 || rcs / nri < gate) continue;
-        } else if (match < P) continue;
+            runin_ok = (double)nalt / (nri - 1) >= 0.9 && rcs / nri >= gate;
+        }
+        if (!runin_ok && match < P) continue;
         return j;
     }
     return -1;
@@ -1486,7 +1671,9 @@ static int frame_end(cmf *d)
         strcpy(d->fe_how, "live");
         d->fe_end_d = 0;
         d->fe_pipe = 1;
-        d->fe_rs = !d->fe_ok && d->c.rescan;
+        d->fe_alias = !d->fe_ok && alias_frame(d, d->pb, d->pc);
+        if (d->fe_alias) dlog(d, 1, "MF_FRAME_ALIAS sym=%ld: a short-geometry frame, no rescue", d->sym);
+        d->fe_rs = !d->fe_ok && d->c.rescan && !d->fe_alias;
         d->fe_prev = 0;
         d->fe_chase_sym = -1;
     }
@@ -1549,9 +1736,10 @@ static int frame_end(cmf *d)
              d->grid_t0, d->grid_sps);
         ev_emit(d, CMF_EV_FRAME, d->sym, d->sym + d->fe_end_d, at_, d->fe_seq, 1, d->fe_snr, d->fe_how, 0, 0);
     } else {
-        dlog(d, 0, "MF_FRAME_ERROR reason=%s snr=%.1fdB", d->fe_rsfail ? "rs" : "crc", d->fe_snr);
+        const char *why = d->fe_alias ? "alias" : d->fe_rsfail ? "rs" : "crc";
+        dlog(d, 0, "MF_FRAME_ERROR reason=%s snr=%.1fdB", why, d->fe_snr);
         ev_emit(d, CMF_EV_FRAME_ERROR, d->sym, d->sym, pyround(d->grid_t0 + d->sym * d->grid_sps), d->fe_seq, 0, d->fe_snr,
-                d->fe_rsfail ? "rs" : "crc", 0, d->fe_rsfail);
+                why, 0, d->fe_rsfail);
     }
     d->tx_frames++;
     d->last_fr_on = 1; d->last_fr_end = d->sym + d->fe_end_d;
@@ -1576,24 +1764,47 @@ static int frame_end(cmf *d)
 }
 
 /* ------------------------------------------------------------------ driver */
+/* the decoder's steps until one needs later audio; past the deadline it stops after a step and sets d->yld, at least one a
+   call, and cmf_resume carries on from there with the same audio, so the decisions do not move */
 static void run(cmf *d)
 {
-    int r;
+    int r, steps = 0;
     while (!d->done) {
+        if (steps++ && over(d)) { d->yld = 1; return; }
         r = d->st == ST_ACQ ? acq_step(d) : trk_step(d);
+        if (d->yld) return;                   /* a rescan stopped at the deadline */
         if (r == R_NEED) return;
         if (r == R_STOP) { d->done = 1; return; }
     }
 }
 
+/* the blocks stored while the decoder was stopped, one at a time, as cmf_push would have given them */
+static void catch_up(cmf *d)
+{
+    while (!d->yld && !d->done && d->total < d->ing) {
+        long k = d->ing - d->total;
+        d->total += k < d->sps_eff ? k : d->sps_eff;
+        run(d);
+    }
+}
+
 static void read_block(cmf *d, const float *x, long n)
 {
-    if (d->w.on) {
+    if (d->lead && (d->lead->ing != d->ing + n || d->lead->blk_n != n)) {
+        d->lead = 0;
+        dlog(d, 1, "MF_TWIN lead pushed other audio at %ld: own whitener from here", d->total);
+        if (d->c.whiten) {
+            if (wh_init(d, &d->w, d->c.fs, d->c.f_min, d->c.f_max, 8.0) != 0) { d->done = 1; return; }
+        }
+    }
+    if (d->lead) memcpy(d->blk, d->lead->blk, sizeof(float) * (size_t)n);
+    else if (d->w.on) {
         wh_psd(&d->w, x, n);
         if (wh_fir(d, &d->w, x, n, d->blk) != 0) memcpy(d->blk, x, sizeof(float) * (size_t)n);
     } else memcpy(d->blk, x, sizeof(float) * (size_t)n);
-    if (ring_append(d, d->blk, n) != 0) { d->done = 1; return; }
-    run(d);
+    d->blk_n = n;
+    if (ring_append(d, d->blk, x, n) != 0) { d->done = 1; return; }
+    if (!d->yld) catch_up(d);
 }
 
 void cmf_push(cmf *d, const float *x, long n)
@@ -1613,14 +1824,43 @@ void cmf_push(cmf *d, const float *x, long n)
     }
 }
 
+void cmf_deadline(cmf *d, double t_end, double (*now)(void))
+{
+    if (d) { d->dl_end = t_end; d->dl_now = now; }
+}
+
+int cmf_yielded(const cmf *d) { return d && d->yld && !d->done; }
+
+void cmf_resume(cmf *d)
+{
+    if (!d || d->done || !d->yld) return;
+    d->yld = 0;
+    run(d);
+    catch_up(d);
+}
+
 void cmf_flush(cmf *d)
 {
+    double dl;
     if (!d || d->eos) return;
+    dl = d->dl_end; d->dl_end = 0.0;                 /* the end of the audio runs out whatever the budget */
+    cmf_resume(d);
     if (d->ninb > 0 && !d->done) read_block(d, d->inb, d->ninb);
     d->ninb = 0;
     d->eos = 1;
     if (!d->done) run(d);
     d->done = 1;
+    d->dl_end = dl;
+}
+
+int cmf_twin(cmf *d, const cmf *lead)
+{
+    if (!d || !lead || d == lead || d->total || lead->total || lead->lead) return -1;
+    if (d->c.fs != lead->c.fs || d->sps != lead->sps || d->sps_eff != lead->sps_eff || d->c.f_min != lead->c.f_min
+        || d->c.f_max != lead->c.f_max || d->w.on != lead->w.on) return -1;
+    d->lead = lead;
+    if (d->w.on) { wh_free(&d->w); memset(&d->w, 0, sizeof d->w); d->bytes -= d->wbytes; }
+    return 0;
 }
 
 long cmf_fed(const cmf *d) { return d ? d->fed : 0; }
@@ -1675,6 +1915,63 @@ static double noise_floor_db(cmf *d)
     return v[(int)lo] + (idx - lo) * (v[(int)lo + 1] - v[(int)lo]);
 }
 
+/* noise_floor_db reads only the chirp, the MF window and the segment trim, so its value is kept per key: the
+ * compiled-in table css_nf_tab.h, then the ones measured in this process, then the cache file, else measured and
+ * kept in both.  A table value measured on another FPU differs from this one's in the last bits only. */
+typedef struct { int fs, seg_trim; double dur, f_min, f_max, db; } cmf_nf;
+#include "css_nf_tab.h"
+#define CMF_NF_RAM 16
+static cmf_nf nf_ram[CMF_NF_RAM];
+static int nf_n;
+static char nf_path[512];
+
+void cmf_nf_cache_file(const char *path)
+{
+    if (!path) path = "";
+    sprintf(nf_path, "%.*s", (int)sizeof nf_path - 1, path);
+}
+
+static int nf_same(const cmf_nf *a, const cmf_nf *b)
+{
+    return a->fs == b->fs && a->seg_trim == b->seg_trim && fabs(a->dur - b->dur) < 1e-9 &&
+           fabs(a->f_min - b->f_min) < 1e-6 && fabs(a->f_max - b->f_max) < 1e-6;
+}
+
+static int nf_find(cmf_nf *k)
+{
+    int i;
+    FILE *f;
+    cmf_nf e;
+    for (i = 0; i < (int)(sizeof CMF_NF_TAB / sizeof CMF_NF_TAB[0]); i++)
+        if (CMF_NF_TAB[i].fs > 0 && nf_same(&CMF_NF_TAB[i], k)) { k->db = CMF_NF_TAB[i].db; return 1; }
+    for (i = 0; i < nf_n; i++) if (nf_same(&nf_ram[i], k)) { k->db = nf_ram[i].db; return 1; }
+    if (!nf_path[0] || !(f = fopen(nf_path, "r"))) return 0;
+    while (fscanf(f, "%d %lf %lf %lf %d %lf", &e.fs, &e.dur, &e.f_min, &e.f_max, &e.seg_trim, &e.db) == 6)
+        if (nf_same(&e, k)) { k->db = e.db; fclose(f); return 1; }
+    fclose(f);
+    return 0;
+}
+
+static void nf_keep(const cmf_nf *k, int to_file)
+{
+    FILE *f;
+    nf_ram[nf_n < CMF_NF_RAM ? nf_n++ : CMF_NF_RAM - 1] = *k;
+    if (to_file && nf_path[0] && (f = fopen(nf_path, "a")) != 0) {
+        fprintf(f, "%d %.17g %.17g %.17g %d %.17g\n", k->fs, k->dur, k->f_min, k->f_max, k->seg_trim, k->db);
+        fclose(f);
+    }
+}
+
+static double noise_floor_kept(cmf *d)
+{
+    cmf_nf k;
+    k.fs = d->c.fs; k.dur = d->c.dur; k.f_min = d->c.f_min; k.f_max = d->c.f_max; k.seg_trim = d->seg_trim;
+    if (nf_find(&k)) { nf_keep(&k, 0); return k.db; }
+    k.db = noise_floor_db(d);
+    nf_keep(&k, 1);
+    return k.db;
+}
+
 static void bad(char *err, int errlen, const char *m) { if (err && errlen > 0) sprintf(err, "%.*s", errlen - 1, m); }
 
 cmf *cmf_new(const cmf_cfg *c, const cmf_cb *cb, char *err, int errlen)
@@ -1716,7 +2013,8 @@ cmf *cmf_new(const cmf_cfg *c, const cmf_cb *cb, char *err, int errlen)
     d->pre_strong_frac = 0.6; d->post_gap_thr = 0.92; d->cstr_floor = 0.12; d->cstr_k = 1.30;
     d->retro_cap = (long)(d->train + d->P + d->fsy + 4) * d->sps_eff;
     d->off_pos = d->train + d->P; d->off_neg = d->fsy - 1;
-    d->chase_max = 3; d->chase_hot = 5; d->lost_syms = 3; d->fold_syms = 16; d->fold_z = 8.0; d->fold_weak = d->relock_min;
+    d->chase_floor = 0.6; d->chase_ratio = 0.5;
+    d->chase_max = 3; d->chase_hot = c->chase_hot > 0 ? c->chase_hot : c->chase_hot < 0 ? 0 : 5; d->lost_syms = 3; d->fold_syms = 16; d->fold_z = 8.0; d->fold_weak = d->relock_min;
     d->fit_floor = 0.004 * d->sps > 8.0 ? 0.004 * d->sps : 8.0;
     if (c->max_ppm > 0.0) { d->r_lo = d->sps_eff * (1.0 - c->max_ppm * 1e-6); d->r_hi = d->sps_eff * (1.0 + c->max_ppm * 1e-6); }
     else { d->r_lo = d->sps_eff * 0.98; d->r_hi = d->sps_eff * 1.02; }
@@ -1791,11 +2089,20 @@ cmf *cmf_new(const cmf_cfg *c, const cmf_cb *cb, char *err, int errlen)
     d->blk = d->inb + d->sps_eff;
     d->rcap = d->rh_keep + 8L * d->sps_eff + d->retro_cap;
     d->ring = (float *)xal(d, sizeof(float) * (size_t)d->rcap);
-    if (!d->ring) goto oom;
+    d->memo = (mfmemo *)xal(d, sizeof(mfmemo) * MEMO_N);
+    if (!d->ring || !d->memo) goto oom;
+    for (i = 0; i < MEMO_N; i++) d->memo[i].abs = -1;
+    if (c->whiten && c->rescan) {
+        d->rring = (float *)xal(d, sizeof(float) * (size_t)d->rcap);
+        if (!d->rring) goto oom;
+    }
+    d->wbytes = d->bytes;
     if (c->whiten && wh_init(d, &d->w, c->fs, c->f_min, c->f_max, 8.0) != 0) goto oom;
+    d->wbytes = d->bytes - d->wbytes;
+    d->wdelay = d->w.ntap / 2;
     d->fold_ok = -1000000000L;
     d->fe_chase_sym = -1;
-    d->noise_db = c->min_snr_db > 0.0 ? c->min_snr_db : noise_floor_db(d);
+    d->noise_db = c->min_snr_db > 0.0 ? c->min_snr_db : noise_floor_kept(d);
     d->acq_min_snr = d->noise_db;
     dlog(d, 1, "LISTENING_MF fs=%d sps=%d sps_eff=%d dur=%gs gap=%dsmp f=%.0f-%.0fHz pre=%d frame_symbols=%d train=%d "
          "seg=%d/%d strong>=%.1fdB", c->fs, d->sps, d->sps_eff, c->dur, d->gap, c->f_min, c->f_max, d->P, d->fsy, d->train,
@@ -1807,6 +2114,25 @@ oom:
     return 0;
 }
 
+double cmf_noise_floor_for(int fs, double dur, double f_min, double f_max, int seg_trim)
+{
+    cmf_cfg c;
+    cmf *d;
+    double db;
+    int i;
+    cmf_defaults(&c);
+    c.fs = fs; c.dur = dur; c.f_min = f_min; c.f_max = f_max; c.seg_trim = seg_trim;
+    c.whiten = 0; c.rescan = 0; c.min_snr_db = 99.0;
+    if (css_enc_geometry_crc(&c.g, 8, 0, 0, 1, 0, 2) != 0) return -1.0;
+    c.train = 8; c.npre = 13;
+    for (i = 0; i < 13; i++) c.pre[i] = (unsigned char)(i < 5 || i == 7 || i == 8 || i == 10 || i == 12);
+    d = cmf_new(&c, 0, 0, 0);
+    if (!d) return -1.0;
+    db = noise_floor_db(d);
+    cmf_free(d);
+    return db;
+}
+
 void cmf_free(cmf *d)
 {
     int i, j;
@@ -1816,6 +2142,7 @@ void cmf_free(cmf *d)
     for (i = 0; i < 3; i++) { free(d->ec[i].p.mem); free(d->ec[i].band); for (j = 0; j < 4; j++) free(d->ec[i].R[j]); }
     wh_free(&d->w);
     free(d->decw); free(d->rawb); free(d->rsout); free(d->bconf); free(d->fe_dat); free(d->tmpdat); free(d->rsmem);
-    free(d->sbits); free(d->sconf); free(d->snr); free(d->pb); free(d->pc); free(d->inb); free(d->ring);
+    free(d->sbits); free(d->sconf); free(d->snr); free(d->pb); free(d->pc); free(d->inb); free(d->ring); free(d->rring);
+    free(d->memo); free(d->ev_buf); free(d->rs_buf); env_drop(d);
     free(d);
 }

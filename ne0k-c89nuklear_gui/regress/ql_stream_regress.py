@@ -21,7 +21,8 @@ class QCfg(C.Structure):
     _fields_ = [("fs", C.c_int), ("n_fft", C.c_int), ("pilot_spacing", C.c_int), ("chunk_bytes", C.c_int),
                 ("cp_ratio", C.c_double), ("f_lo", C.c_double), ("f_hi", C.c_double)]
 class Frm(C.Structure):
-    _fields_ = [("start", C.c_long), ("seq", C.c_int), ("evm_pct", C.c_double), ("chunk", C.c_ubyte * 256)]
+    _fields_ = [("start", C.c_long), ("seq", C.c_int), ("evm_pct", C.c_double), ("chunk", C.c_ubyte * 256),
+                ("big", C.c_void_p)]
 IP, DP = C.POINTER(C.c_int), C.POINTER(C.c_double)
 L.qlf_new_bat.restype = C.c_void_p
 L.qlf_new_bat.argtypes = [C.POINTER(QCfg), IP, C.POINTER(QCfg), IP, C.c_char_p, C.c_int]

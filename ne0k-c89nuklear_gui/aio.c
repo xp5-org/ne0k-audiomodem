@@ -25,6 +25,7 @@
 #include <signal.h>
 #include <time.h>
 #include <pthread.h>
+#include <poll.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -37,18 +38,27 @@
 #ifndef __APPLE__
 #include <dlfcn.h>
 #endif
+#ifdef AIO_PORT_N
+#include "aio_rename.h"                  /* port AIO_PORT_N: every public name aio<N>_..., aio_ops.h */
+#endif
 #include "aio.h"
+#include "aio_ops.h"
 #include "drift.h"
+#include "txgate.h"
+#include "sdrsvc.h"
 
 #define PI 3.14159265358979323846
 #define BLK_DIV 50                       /* device blocks of 20 ms */
 #define TX_LEAD_S 0.5                    /* I/Q medium: zeros primed once (iq_backend.TX_LEAD_S) */
 #define HN 63                            /* Hilbert FIR taps (odd); delay (HN-1)/2 */
 
-enum { K_NONE, K_PULSE, K_ALSA, K_CA, K_IQ, K_GR, K_RTL, K_CMD, K_FILE, K_LOOP, K_NULL };
+enum { K_NONE, K_PULSE, K_ALSA, K_CA, K_IQ, K_GR, K_RTL, K_CMD, K_FILE, K_LOOP, K_NULL, K_SDR };
 
 typedef struct {
     int    kind, out, ch, swap;          /* ch 2 = stereo I/Q; swap = /qi */
+    int    spread;                       /* a mono sink opened stereo, output.tx_channels: 1 left, 2 right only     */
+    int    sfmt;                         /* pulse:, alsa: samples, #b24 / #b32f: 0 s16, 1 s32, 2 float32           */
+    int    pick;                         /* a mono source from one side of a stereo device, #left 1 / #right 2      */
     char   dev[256];                     /* address after the scheme, suffix removed */
     void  *h;                            /* pa_simple*, snd_pcm_t*, aio_ca* */
     int    fd;                           /* child pipe / socket / -1 */
@@ -59,7 +69,9 @@ typedef struct {
     double noise;                        /* loop: AWGN rms */
     double ppm;                          /* loop: the TX clock against RX (,ppm=) */
     int    fmt;                          /* iq/gr: 0 cf32, 1 sc16 */
-    int    shared;                       /* TX rides on RX's socket */
+    long   rate;                         /* iq: @RATE, the medium's sample rate; 0 = 48000 */
+    int    shared;                       /* TX rides on RX's socket or SDR */
+    sdrsvc_ch *svc;                      /* sdr: this direction's channel of a shared radio */
     pthread_t th;
     int    have_th;
     char   log[300];                     /* child stderr file */
@@ -67,10 +79,29 @@ typedef struct {
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_open, g_rate = 48000;
+static int g_txch;                               /* output.tx_channels for the next open: 0 both, 1 left, 2 right */
 static char rx_addr[256], tx_addr[256];
 static dirctx RX, TX;
+
+static void f_to_s16i(const float *i, const float *q, short *s, long n, int ch, int swap);
+static void f_to_s16_spread(const float *i, short *s, long n, int spread);
+static int dev_ch(const dirctx *d) { return d->spread || d->pick ? 2 : d->ch; }   /* channels the device is opened with */
+static int dev_bps(const dirctx *d) { return d->sfmt ? 4 : 2; }                    /* bytes a sample on the device */
+static void tx_conv(const dirctx *d, const float *fi, const float *fq, short *s, long n)
+{
+    if (d->spread) f_to_s16_spread(fi, s, n, d->spread);
+    else f_to_s16i(fi, fq, s, n, d->ch, d->swap);
+}
+
+void aio_set_tx_channels(int mode) { g_txch = mode == 1 || mode == 2 ? mode : 0; }
+int  aio_tx_spread(void) { return TX.spread; }
 static float *ri, *rq, *ti, *tq;
 static long rcap, rw, rr, tcap, tw, tr, tx_out_total, n_over, n_under, tx_lat;
+/* a second TX chain, sdr: ,txch2=N: its ring written beside ti / tq at the same index, and the block tx_get read last,
+   which its own channel on the same radio sends in the same radio step */
+static float *t2i, *t2q, *o2i, *o2q;
+static long o2cap, o2n, o2got;
+static sdrsvc_ch *svc2;
 static char errbuf[300];
 static int wake[2] = { -1, -1 }, wake_pending;
 static volatile int stopping;
@@ -80,6 +111,25 @@ static int hb_pos;
 static drift_rs lr;                              /* loop: the far end's clock (,ppm=) */
 static int lr_on;
 static float lr_out[8192];
+
+/* TX frames for the gate: declarations in push order, and segments of the ring by absolute sample index.  A frame
+   segment is fresh until the gate admits it at its first sample, then sent, or refused and skipped; a silence
+   segment holds the samples pushed outside a frame. */
+#define NDECL 64
+#define NSEG 512
+static long dq_total[NDECL], dq_left[NDECL];
+static int dq_seg[NDECL], dq_h, dq_n;
+/* start + inring: its samples in the ring; pushed counts the dropped rest of a refused frame too */
+typedef struct { long start, inring, pushed, total; int frame, state, decl; } txseg;    /* state 0 fresh, 1 sent, 2 refused */
+static txseg seg[NSEG];
+static int sg_h, sg_n;
+static txseg *seg_at(int k) { return &seg[(sg_h + k) % NSEG]; }
+static double burst_s;
+static long n_refused;
+static char tx_rf[1024];
+#define NEV 16
+static char evq[NEV][600];
+static int ev_h, ev_n;
 
 
 /* ---------------------------------------------------------------- small helpers */
@@ -153,32 +203,216 @@ static void f_to_s16i(const float *i, const float *q, short *s, long n, int ch, 
     }
 }
 
+/* audio/base.py spread: the mono TX on one channel of a stereo sink, silence on the other */
+static void f_to_s16_spread(const float *i, short *s, long n, int spread)
+{
+    long k;
+    for (k = 0; k < n; k++) {
+        short v = f_to_s16(i[k]);
+        s[2 * k] = spread == 1 ? v : 0; s[2 * k + 1] = spread == 2 ? v : 0;
+    }
+}
+
+/* a pulse: or alsa: device's frames, in its format, to I and Q: pick takes one side of a stereo source */
+static void raw_to_f(const dirctx *d, const unsigned char *raw, float *i, float *q, long n)
+{
+    int c = dev_ch(d), bps = dev_bps(d), j;
+    long k;
+    for (k = 0; k < n; k++) {
+        float v[2] = { 0.0f, 0.0f };
+        for (j = 0; j < c && j < 2; j++) {
+            const unsigned char *p = raw + ((size_t)k * (size_t)c + (size_t)j) * (size_t)bps;
+            if (d->sfmt == 2) memcpy(&v[j], p, 4);
+            else if (d->sfmt == 1) { unsigned long u = (unsigned long)p[0] | ((unsigned long)p[1] << 8) | ((unsigned long)p[2] << 16) | ((unsigned long)p[3] << 24);
+                                     double x = (double)(u & 0xFFFFFFFFUL);
+                                     if (x >= 2147483648.0) x -= 4294967296.0;
+                                     v[j] = (float)(x / 2147483648.0); }
+            else { int x = p[0] | (p[1] << 8); if (x >= 32768) x -= 65536; v[j] = x / 32768.0f; }
+        }
+        if (d->pick) { i[k] = v[d->pick - 1]; if (q) q[k] = 0.0f; }
+        else if (d->ch == 2) { i[k] = d->swap ? v[1] : v[0]; if (q) q[k] = d->swap ? v[0] : v[1]; }
+        else { i[k] = v[0]; if (q) q[k] = 0.0f; }
+    }
+}
+
+/* I and Q to a pulse: or alsa: sink's frames in its format, with tx_conv's channel layout */
+static void f_to_raw(const dirctx *d, const float *fi, const float *fq, unsigned char *raw, long n)
+{
+    int c = dev_ch(d), bps = dev_bps(d), j;
+    long k;
+    for (k = 0; k < n; k++)
+        for (j = 0; j < c; j++) {
+            float v = d->spread ? (j == d->spread - 1 ? fi[k] : 0.0f) : c == 2 ? ((j == 0) != (d->swap != 0) ? fi[k] : fq[k]) : fi[k];
+            unsigned char *p = raw + ((size_t)k * (size_t)c + (size_t)j) * (size_t)bps;
+            if (v > 1.0f) v = 1.0f;
+            if (v < -1.0f) v = -1.0f;
+            if (d->sfmt == 2) memcpy(p, &v, 4);
+            else if (d->sfmt == 1) { double x = floor(v * 2147483647.0 + 0.5); unsigned long u = x < 0.0 ? (unsigned long)(x + 4294967296.0) : (unsigned long)x;
+                                     p[0] = (unsigned char)u; p[1] = (unsigned char)(u >> 8); p[2] = (unsigned char)(u >> 16); p[3] = (unsigned char)(u >> 24); }
+            else { int x = (int)floor(v * 32767.0 + 0.5); p[0] = (unsigned char)(x & 0xFF); p[1] = (unsigned char)((x >> 8) & 0xFF); }
+        }
+}
+
 /* ---------------------------------------------------------------- rings */
+static double now_s(void);
+static txg_gate *gate;
+static int gate_wall;                            /* a hopping gate runs on wall time, so two hosts share its slots */
+static double gnow(void)
+{
+    struct timespec t;
+    if (!gate_wall) return now_s();
+    clock_gettime(CLOCK_REALTIME, &t);
+    return (double)t.tv_sec + t.tv_nsec * 1e-9;
+}
 static void rx_put(const float *i, const float *q, long n)
 {
     long k;
     pthread_mutex_lock(&mu);
-    for (k = 0; k < n; k++) { ri[rw % rcap] = i[k]; rq[rw % rcap] = q ? q[k] : 0.0f; rw++; }
+    if (gate && gate->sense && n > 0) {          /* listen-before-talk: block power, own TX never reads clear */
+        double p = 0.0;
+        for (k = 0; k < n; k++) p += (double)i[k] * i[k] + (q ? (double)q[k] * q[k] : 0.0);
+        p /= (double)n;
+        txg_sense_feed(gate->sense, n / (double)g_rate, p > 1e-20 ? 10.0 * log10(p) : -200.0, gate->burst, gnow());
+    }
+    for (k = 0; k < n; k++) { ri[rw % rcap] = i[k]; if (rq) rq[rw % rcap] = q ? q[k] : 0.0f; rw++; }
     if (rw - rr > rcap) { rr = rw - rcap; n_over++; }
     pthread_mutex_unlock(&mu);
     poke();
 }
 
-/* n samples for the device: queued TX, then zeros.  Returns how many were real. */
+/* A fresh frame at the head, through the gate as AudioPipe._admit does: 1 send, 0 hold, -1 refused. */
+static int admit(txseg *s, double t)
+{
+    double dur = s->total / (double)g_rate;
+    txg_decision d;
+    if (gate->burst && txg_extend(gate, burst_s + dur, t)) return 1;
+    if (gate->burst) txg_end_burst(gate);
+    d = txg_request(gate, dur, t);
+    if (d.action == TXG_GO) { txg_begin(gate, t); burst_s = 0.0; return 1; }
+    if (d.action == TXG_WAIT) return 0;
+    s->state = 2; n_refused++;
+    return -1;
+}
+
+/* n samples for the device: queued TX, then zeros.  Returns how many were queued samples.  With a gate, a frame
+   goes out only once admitted; frame samples sent back to back are one burst, and silence or an empty ring ends it. */
 static long tx_get(float *i, float *q, long n)
 {
-    long k, m;
-    int drained = 0;
+    long k, got = 0, run0 = 0, runn = 0;
+    int drained = 0, midframe = 0;
+    double now, rate = (double)g_rate;
     pthread_mutex_lock(&mu);
-    m = tw - tr;
-    if (m > n) m = n;
-    for (k = 0; k < m; k++) { i[k] = ti[tr % tcap]; q[k] = tq[tr % tcap]; tr++; }
-    if (m > 0 && tr == tw) drained = 1;
+    now = gnow();
+    if (t2i && n > o2cap) {                      /* chain 2's block: as long as chain 1's */
+        float *a = (float *)realloc(o2i, sizeof(float) * (size_t)n), *b = a ? (float *)realloc(o2q, sizeof(float) * (size_t)n) : 0;
+        if (a) o2i = a;
+        if (b) { o2q = b; o2cap = n; }
+    }
+    o2n = t2i && n <= o2cap ? n : 0;
+    while (got < n && sg_n) {
+        txseg *s = seg_at(0);
+        long end = s->start + s->inring, take;
+        if (tr >= end) {
+            if (s->decl) { midframe = s->frame && s->state == 1; break; }   /* more of this frame is still to come */
+            sg_h = (sg_h + 1) % NSEG; sg_n--;
+            continue;
+        }
+        if (s->frame) {
+            if (s->state == 0) {
+                if (gate) {
+                    int r;
+                    if (runn) { txg_on_air(gate, now + run0 / rate, runn / rate); burst_s += runn / rate; runn = 0; }
+                    r = admit(s, now + got / rate);
+                    if (r == 0) break;
+                    if (r < 0) continue;
+                }
+                s->state = 1;
+            }
+            if (s->state == 2) { tr = end; continue; }
+            if (!runn) run0 = got;
+        } else if (gate) {
+            if (runn) { txg_on_air(gate, now + run0 / rate, runn / rate); burst_s += runn / rate; runn = 0; }
+            if (gate->burst) txg_end_burst(gate);
+        }
+        take = end - tr < n - got ? end - tr : n - got;
+        for (k = 0; k < take; k++) {
+            if (o2n) { o2i[got + k] = t2i[tr % tcap]; o2q[got + k] = t2q[tr % tcap]; }
+            i[got + k] = ti[tr % tcap]; q[got + k] = tq ? tq[tr % tcap] : 0.0f; tr++;
+        }
+        got += take;
+        if (s->frame) runn += take;
+    }
+    if (gate) {
+        if (runn) { txg_on_air(gate, now + run0 / rate, runn / rate); burst_s += runn / rate; }
+        if (got < n && gate->burst && !midframe) txg_end_burst(gate);
+    }
+    if (got > 0 && tr == tw) drained = 1;
     tx_out_total += n;
+    if (o2n) { for (k = got; k < n; k++) { o2i[k] = 0.0f; o2q[k] = 0.0f; } o2got = got; }
     pthread_mutex_unlock(&mu);
-    for (k = m; k < n; k++) { i[k] = 0.0f; q[k] = 0.0f; }
+    for (k = got; k < n; k++) { i[k] = 0.0f; q[k] = 0.0f; }
     if (drained) poke();
-    return m;
+    return got;
+}
+
+static double aio_clock(void *u) { (void)u; return gnow(); }
+
+static void aio_ev(void *u, const char *kind, const char *msg)     /* under mu: the gate runs there */
+{
+    (void)u; (void)kind;
+    if (ev_n == NEV) { ev_h = (ev_h + 1) % NEV; ev_n--; }
+    sprintf(evq[(ev_h + ev_n) % NEV], "%.590s", msg); ev_n++;
+    poke();
+}
+
+void aio_set_gate(void *g)
+{
+    pthread_mutex_lock(&mu);
+    gate = (txg_gate *)g;
+    gate_wall = gate && gate->hop;
+    if (gate) { gate->clock = aio_clock; gate->on_event = aio_ev; gate->user = 0; }
+    burst_s = 0.0;
+    pthread_mutex_unlock(&mu);
+}
+
+int aio_gate_event(char *out, int cap)
+{
+    int r = 0;
+    pthread_mutex_lock(&mu);
+    if (ev_n) { sprintf(out, "%.*s", cap - 1, evq[ev_h]); ev_h = (ev_h + 1) % NEV; ev_n--; r = 1; }
+    pthread_mutex_unlock(&mu);
+    return r;
+}
+
+void aio_gate_status(char *out, int cap)
+{
+    pthread_mutex_lock(&mu);
+    if (gate) txg_status(gate, gnow(), out, cap); else out[0] = 0;
+    pthread_mutex_unlock(&mu);
+}
+
+long aio_tx_refused(void) { long n; pthread_mutex_lock(&mu); n = n_refused; pthread_mutex_unlock(&mu); return n; }
+
+int aio_tx_clearance(double dur, double *wait, char *why, int cap)
+{
+    char w[200];
+    int r = 1;
+    *wait = 0.0; w[0] = 0;
+    pthread_mutex_lock(&mu);
+    if (gate) r = txg_hold(gate, dur, gnow(), wait, w);
+    if (gate && !r && txg_request(gate, dur, gnow()).action == TXG_REFUSE) n_refused++;   /* the refusal event and count */
+    pthread_mutex_unlock(&mu);
+    if (why && cap > 0) sprintf(why, "%.*s", cap - 1, w);
+    return r;
+}
+const char *aio_tx_rf(void) { return tx_rf; }
+int aio_gate_max_burst(double *s)
+{
+    int r = 0;
+    pthread_mutex_lock(&mu);
+    if (gate && gate->has_max_burst && gate->max_burst > 0.0) { *s = gate->max_burst; r = 1; }   /* margin already in */
+    pthread_mutex_unlock(&mu);
+    return r;
 }
 
 long aio_rx_read(float *i, float *q, long max)
@@ -187,7 +421,7 @@ long aio_rx_read(float *i, float *q, long max)
     pthread_mutex_lock(&mu);
     n = rw - rr;
     if (n > max) n = max;
-    for (k = 0; k < n; k++) { i[k] = ri[rr % rcap]; if (q) q[k] = rq[rr % rcap]; rr++; }
+    for (k = 0; k < n; k++) { i[k] = ri[rr % rcap]; if (q) q[k] = rq ? rq[rr % rcap] : 0.0f; rr++; }
     pthread_mutex_unlock(&mu);
     return n;
 }
@@ -229,27 +463,91 @@ static void hilbert_init(void)
     hb_pos = 0;
 }
 
-long aio_tx_push(const float *i, const float *q, long n)
+/* the segment the next pushed sample belongs to, made when it changes; 0 when the segment table is full */
+static txseg *seg_for_push(void)
 {
-    long k, room;
+    txseg *s = sg_n ? seg_at(sg_n - 1) : 0;
+    if (dq_n) {
+        int d = dq_h;
+        if (dq_seg[d] >= 0) return &seg[dq_seg[d]];
+        if (sg_n == NSEG) return 0;
+        s = &seg[(sg_h + sg_n) % NSEG]; dq_seg[d] = (sg_h + sg_n) % NSEG; sg_n++;
+        s->start = tw; s->inring = s->pushed = 0; s->total = dq_total[d]; s->frame = 1; s->state = 0; s->decl = 1;
+        return s;
+    }
+    if (s && !s->frame && s->start + s->inring == tw) return s;
+    if (sg_n == NSEG) return 0;
+    s = &seg[(sg_h + sg_n) % NSEG]; sg_n++;
+    s->start = tw; s->inring = s->pushed = 0; s->total = 0; s->frame = 0; s->state = 1; s->decl = 0;
+    return s;
+}
+
+static void decl_done(void)                     /* the head declaration is fully pushed */
+{
+    if (dq_seg[dq_h] >= 0) seg[dq_seg[dq_h]].decl = 0;
+    dq_h = (dq_h + 1) % NDECL; dq_n--;
+}
+
+void aio_tx_frame(long n, int append)
+{
     pthread_mutex_lock(&mu);
-    room = tcap - (tw - tr);
-    if (n > room) n = room;
-    for (k = 0; k < n; k++) {
-        float vi = i[k], vq = q ? q[k] : 0.0f;
-        if ((TX.ch == 2 || TX.kind == K_IQ) && !q) {          /* analytic signal: I delayed, Q = Hilbert(I) */
-            int j, p;
-            float acc = 0.0f;
-            hb_hist[hb_pos] = vi;
-            for (j = 0, p = hb_pos; j < HN; j++) { acc += hb_taps[j] * hb_hist[p]; p = p ? p - 1 : HN - 1; }
-            vi = hb_hist[(hb_pos + HN - (HN - 1) / 2) % HN];
-            vq = acc;
-            hb_pos = (hb_pos + 1) % HN;
+    if (!append)
+        while (dq_n) {                           /* the rest of a replaced queue never comes: its frame ends here */
+            if (dq_seg[dq_h] >= 0) seg[dq_seg[dq_h]].total = seg[dq_seg[dq_h]].pushed;
+            decl_done();
         }
-        ti[tw % tcap] = vi; tq[tw % tcap] = vq; tw++;
+    if (n > 0 && dq_n < NDECL) {
+        int d = (dq_h + dq_n) % NDECL;
+        dq_total[d] = dq_left[d] = n; dq_seg[d] = -1; dq_n++;
     }
     pthread_mutex_unlock(&mu);
-    return n;
+}
+
+static long tx_push_core(const float *i, const float *q, const float *i2, const float *q2, long n);
+long aio_tx_push(const float *i, const float *q, long n) { return tx_push_core(i, q, 0, 0, n); }
+long aio_tx_push2(const float *i, const float *q, const float *i2, const float *q2, long n)
+{
+    return tx_push_core(i, q, i2, q2, n);
+}
+int aio_tx2(void) { return svc2 != 0; }
+
+static long tx_push_core(const float *i, const float *q, const float *i2, const float *q2, long n)
+{
+    long k, room, done = 0;
+    pthread_mutex_lock(&mu);
+    room = tcap - (tw - tr);
+    while (done < n) {                            /* declared frames and silence: one segment at a time */
+        txseg *s = seg_for_push();
+        long m = n - done;
+        if (!s) break;
+        if (dq_n && m > dq_left[dq_h]) m = dq_left[dq_h];
+        if (s->state == 2) {                     /* a refused frame: the rest of it is dropped as it comes */
+            s->pushed += m; done += m;
+            dq_left[dq_h] -= m; if (!dq_left[dq_h]) decl_done();
+            continue;
+        }
+        if (m > room) m = room;
+        if (m <= 0) break;
+        for (k = done; k < done + m; k++) {
+            float vi = i[k], vq = q ? q[k] : 0.0f;
+            if ((TX.ch == 2 || TX.kind == K_IQ || TX.kind == K_SDR) && !q) {   /* analytic signal: I delayed, Q = Hilbert(I) */
+                int j, p;
+                float acc = 0.0f;
+                hb_hist[hb_pos] = vi;
+                for (j = 0, p = hb_pos; j < HN; j++) { acc += hb_taps[j] * hb_hist[p]; p = p ? p - 1 : HN - 1; }
+                vi = hb_hist[(hb_pos + HN - (HN - 1) / 2) % HN];
+                vq = acc;
+                hb_pos = (hb_pos + 1) % HN;
+            }
+            ti[tw % tcap] = vi; if (tq) tq[tw % tcap] = vq;
+            if (t2i) { t2i[tw % tcap] = i2 ? i2[k] : 0.0f; t2q[tw % tcap] = q2 ? q2[k] : 0.0f; }
+            tw++;
+        }
+        s->pushed += m; s->inring += m; done += m; room -= m;
+        if (dq_n) { dq_left[dq_h] -= m; if (!dq_left[dq_h]) decl_done(); }
+    }
+    pthread_mutex_unlock(&mu);
+    return done;
 }
 
 long aio_tx_pending(void) { long n; pthread_mutex_lock(&mu); n = tw - tr; pthread_mutex_unlock(&mu); return n; }
@@ -257,11 +555,32 @@ long aio_tx_total(void) { long n; pthread_mutex_lock(&mu); n = tx_out_total; pth
 long aio_rx_total(void) { long n; pthread_mutex_lock(&mu); n = rw; pthread_mutex_unlock(&mu); return n; }
 long aio_tx_latency(void) { return tx_lat; }
 long aio_overflows(void) { return n_over; }
+/* physical memory: NE0K_RAM_MB when set, else what the system reports; 0 when it says nothing */
+long aio_ram_bytes(void)
+{
+    const char *e = getenv("NE0K_RAM_MB");
+    long pg, np;
+    if (e && atol(e) > 0) return atol(e) * 1048576L;
+    pg = sysconf(_SC_PAGESIZE); np = sysconf(_SC_PHYS_PAGES);
+    return pg > 0 && np > 0 && np < 0x7fffffffL / pg ? pg * np : (pg > 0 && np > 0 ? 0x7fffffffL : 0);
+}
+
+/* seconds of RX history: AIO_HISTORY_S, or what an eighth of memory holds, AIO_HISTORY_MIN_S at the least */
+int aio_history_plan(int rate, int with_q)
+{
+    long ram = aio_ram_bytes(), per_s = (long)rate * (long)sizeof(float) * (with_q ? 2 : 1), s;
+    if (ram <= 0 || per_s <= 0) return AIO_HISTORY_S;
+    s = ram / 8 / per_s;
+    return s > AIO_HISTORY_S ? AIO_HISTORY_S : s < AIO_HISTORY_MIN_S ? AIO_HISTORY_MIN_S : (int)s;
+}
+
+double aio_history_s(void) { return g_rate > 0 ? (double)rcap / g_rate : 0.0; }
+long aio_rx_unread(void) { long n; pthread_mutex_lock(&mu); n = rw - rr; pthread_mutex_unlock(&mu); return n; }
 long aio_underruns(void) { return n_under; }
 int  aio_is_open(void) { return g_open; }
 int  aio_rate(void) { return g_rate; }
-int  aio_rx_iq(void) { return RX.kind == K_IQ || RX.ch == 2; }
-int  aio_tx_iq(void) { return TX.kind == K_IQ || TX.ch == 2; }
+int  aio_rx_iq(void) { return RX.kind == K_IQ || RX.kind == K_SDR || RX.ch == 2; }
+int  aio_tx_iq(void) { return TX.kind == K_IQ || TX.kind == K_SDR || TX.ch == 2; }
 const char *aio_rx_addr(void) { return rx_addr[0] ? rx_addr : "none"; }
 const char *aio_tx_addr(void) { return tx_addr[0] ? tx_addr : "none"; }
 int  aio_wake_fd(void) { return wake[0]; }
@@ -345,13 +664,28 @@ static int al_load(void)
 #endif
 
 /* ---------------------------------------------------------------- address parsing */
-static int parse(const char *a, int out, dirctx *d, char *err, int errlen)
+static int parse(const char *a0, int out, dirctx *d, char *err, int errlen)
 {
-    const char *c;
+    const char *c, *a = a0;
+    char ab[300], *h;
     size_t l;
+    int sfmt = 0, side = 0;
     memset(d, 0, sizeof *d);
     d->fd = -1; d->out = out; d->ch = 1;
     if (!a || !*a || !strcmp(a, "-") || !strcmp(a, "none")) { d->kind = K_NONE; return 0; }
+    if ((h = strchr(a, '#')) != 0 && strncmp(a, "cmd:", 4) && strlen(a) < sizeof ab) {
+        char *t;                                 /* #b24 #b32f #left #right: the sound card's format and side */
+        strcpy(ab, a); h = ab + (h - a); *h++ = 0;
+        for (t = strtok(h, "#"); t; t = strtok(0, "#")) {
+            if (!strcmp(t, "b16")) sfmt = 0;
+            else if (!strcmp(t, "b24")) sfmt = 1;
+            else if (!strcmp(t, "b32f")) sfmt = 2;
+            else if (!strcmp(t, "left")) side = 1;
+            else if (!strcmp(t, "right")) side = 2;
+            else { fmt_err(err, errlen, "unknown # option, want b16 b24 b32f left right: ", t); return -1; }
+        }
+        a = ab;
+    }
     if (!strcmp(a, "default")) a =
 #ifdef __APPLE__
         "ca:";
@@ -369,6 +703,7 @@ static int parse(const char *a, int out, dirctx *d, char *err, int errlen)
     else if (!strncmp(a, "iq", l) && l == 2) d->kind = K_IQ;
     else if (!strncmp(a, "gr", l) && l == 2) d->kind = K_GR;
     else if (!strncmp(a, "rtlsdr", l) && l == 6) d->kind = K_RTL;
+    else if (!strncmp(a, "sdr", l) && l == 3) d->kind = K_SDR;
     else if (!strncmp(a, "cmd", l) && l == 3) d->kind = K_CMD;
     else if (!strncmp(a, "file", l) && l == 4) d->kind = K_FILE;
     else if (!strncmp(a, "loop", l) && l == 4) d->kind = K_LOOP;
@@ -387,9 +722,28 @@ static int parse(const char *a, int out, dirctx *d, char *err, int errlen)
         if (l >= 3 && (!strcmp(d->dev + l - 3, "/iq") || !strcmp(d->dev + l - 3, "/qi"))) {
             d->ch = 2; d->swap = d->dev[l - 2] == 'q'; d->dev[l - 3] = 0;
         }
+        if (out && d->ch == 1 && g_txch) d->spread = g_txch;   /* Session.tx_channels: a stereo sink, one side */
+        if (side && d->ch == 1) { if (out) d->spread = side; else d->pick = side; }
     }
-    if (d->kind == K_IQ || d->kind == K_GR) {
-        char *s = strchr(d->dev, '/');
+    if (sfmt || side) {
+        if (d->kind != K_PULSE && d->kind != K_ALSA && !(d->kind == K_CA && !sfmt && out)) {
+            fmt_err(err, errlen, "# options are for pulse: and alsa: sound cards, and #left / #right on a ca: sink: ", a0); return -1;
+        }
+        if (side && d->ch == 2) { fmt_err(err, errlen, "#left / #right with /iq: ", a0); return -1; }
+        d->sfmt = sfmt;
+    }
+    if (d->kind == K_IQ || d->kind == K_GR || d->kind == K_SDR) {
+        char *s = strrchr(d->dev, '@');
+        if (s) {                                 /* @RATE: the session's sample rate, iq: and sdr: only */
+            char *e;
+            d->rate = strtol(s + 1, &e, 10);
+            if (d->kind == K_GR || *e || d->rate < 8000 || d->rate > AIO_MAX_IQ_RATE) {
+                fmt_err(err, errlen, "@RATE is for iq: and sdr: only, 8000..2000000 samples a second: ", a); return -1;
+            }
+            *s = 0;
+        }
+        if (d->kind == K_SDR) return 0;          /* sdr_start reads the rest */
+        s = strchr(d->dev, '/');
         if (s) {
             if (!strcmp(s, "/sc16")) d->fmt = 1;
             else if (strcmp(s, "/cf32")) { fmt_err(err, errlen, "I/Q format must be /cf32 or /sc16: ", a); return -1; }
@@ -539,7 +893,7 @@ static int file_start(dirctx *d, char *err, int errlen)
     if (d->out) {
         d->wav = fopen(d->dev, "wb");
         if (!d->wav) { fmt_err(err, errlen, "file: cannot write ", d->dev); return -1; }
-        wav_header(h, d->ch, g_rate, 0); fwrite(h, 1, 44, d->wav);
+        wav_header(h, dev_ch(d), g_rate, 0); fwrite(h, 1, 44, d->wav);
         return 0;
     }
     d->wav = fopen(d->dev, "rb");
@@ -576,7 +930,7 @@ static void file_close(dirctx *d)
 {
     unsigned char h[64];
     if (!d->wav) return;
-    if (d->out) { wav_header(h, d->ch, g_rate, (unsigned long)d->wav_frames); fseek(d->wav, 0, SEEK_SET); fwrite(h, 1, 44, d->wav); }
+    if (d->out) { wav_header(h, dev_ch(d), g_rate, (unsigned long)d->wav_frames); fseek(d->wav, 0, SEEK_SET); fwrite(h, 1, 44, d->wav); }
     fclose(d->wav); d->wav = 0;
 }
 
@@ -697,13 +1051,19 @@ static void *rx_thread(void *arg)
 #ifndef __APPLE__
         case K_PULSE: {
             int er = 0;
-            if (pa_read(d->h, s, (size_t)(2 * d->ch * blk), &er) < 0) { sprintf(e, "pulse RX: %.200s", pa_why(er)); set_err(e); poke(); goto done; }
-            s16_to_f(s, fi, fq, blk, d->ch, d->swap);
+            if (d->sfmt || d->pick) {
+                if (pa_read(d->h, raw, (size_t)(dev_bps(d) * dev_ch(d) * blk), &er) < 0) { sprintf(e, "pulse RX: %.200s", pa_why(er)); set_err(e); poke(); goto done; }
+                raw_to_f(d, raw, fi, fq, blk);
+            } else {
+                if (pa_read(d->h, s, (size_t)(2 * d->ch * blk), &er) < 0) { sprintf(e, "pulse RX: %.200s", pa_why(er)); set_err(e); poke(); goto done; }
+                s16_to_f(s, fi, fq, blk, d->ch, d->swap);
+            }
         } break;
         case K_ALSA: {
-            long got = al_readi(d->h, s, (unsigned long)blk);
+            long got = al_readi(d->h, d->sfmt || d->pick ? (void *)raw : (void *)s, (unsigned long)blk);
             if (got < 0) { n_over++; if (al_recover(d->h, (int)got, 1) < 0) { sprintf(e, "alsa RX: %.200s", al_strerr((int)got)); set_err(e); poke(); goto done; } continue; }
-            n = got; s16_to_f(s, fi, fq, n, d->ch, d->swap);
+            n = got;
+            if (d->sfmt || d->pick) raw_to_f(d, raw, fi, fq, n); else s16_to_f(s, fi, fq, n, d->ch, d->swap);
         } break;
 #endif
         case K_RTL: case K_CMD: {
@@ -769,34 +1129,53 @@ static void *tx_thread(void *arg)
     long blk = g_rate / BLK_DIV, k = 0, j;
     short *s = (short *)malloc(sizeof(short) * 2 * (size_t)blk);
     float *fi = (float *)malloc(sizeof(float) * (size_t)(blk + 64)), *fq = (float *)malloc(sizeof(float) * (size_t)(blk + 64));
+    unsigned char *raw = (unsigned char *)malloc(8 * (size_t)blk);
     double t0 = now_s();
     unsigned long seed = 987654321UL;
     char e[300];
     (void)e;
-    if (!s || !fi || !fq) { set_err("tx: out of memory"); goto done; }
+    if (!s || !fi || !fq || !raw) { set_err("tx: out of memory"); goto done; }
     while (!stopping) {
         tx_get(fi, fq, blk);
         switch (d->kind) {
 #ifndef __APPLE__
         case K_PULSE: {
             int er = 0;
-            f_to_s16i(fi, fq, s, blk, d->ch, d->swap);
-            if (pa_write(d->h, s, (size_t)(2 * d->ch * blk), &er) < 0) { sprintf(e, "pulse TX: %.200s", pa_why(er)); set_err(e); poke(); goto done; }
+            if (d->sfmt) { f_to_raw(d, fi, fq, raw, blk); if (pa_write(d->h, raw, (size_t)(4 * dev_ch(d) * blk), &er) < 0) { sprintf(e, "pulse TX: %.200s", pa_why(er)); set_err(e); poke(); goto done; } }
+            else {
+                tx_conv(d, fi, fq, s, blk);
+                if (pa_write(d->h, s, (size_t)(2 * dev_ch(d) * blk), &er) < 0) { sprintf(e, "pulse TX: %.200s", pa_why(er)); set_err(e); poke(); goto done; }
+            }
         } break;
         case K_ALSA: {
             long w;
-            f_to_s16i(fi, fq, s, blk, d->ch, d->swap);
-            w = al_writei(d->h, s, (unsigned long)blk);
+            if (d->sfmt) f_to_raw(d, fi, fq, raw, blk); else tx_conv(d, fi, fq, s, blk);
+            w = al_writei(d->h, d->sfmt ? (void *)raw : (void *)s, (unsigned long)blk);
             if (w < 0) { n_under++; if (al_recover(d->h, (int)w, 1) < 0) { sprintf(e, "alsa TX: %.200s", al_strerr((int)w)); set_err(e); poke(); goto done; } }
         } break;
 #endif
-        case K_CMD:
+        case K_CMD: {                            /* a command that stops reading must not hold AUDIO CLOSE: poll, 200 ms */
+            size_t want = (size_t)(2 * blk), put = 0;
             f_to_s16i(fi, fq, s, blk, 1, 0);
-            if (write(d->fd, s, (size_t)(2 * blk)) < 0) { set_err("cmd TX: the command stopped reading"); poke(); goto done; }
-            break;
+            while (put < want && !stopping) {
+                struct pollfd pf;
+                ssize_t w;
+                int pr;
+                pf.fd = d->fd; pf.events = POLLOUT; pf.revents = 0;
+                pr = poll(&pf, 1, 200);
+                if (pr <= 0) continue;
+                if (pf.revents & (POLLERR | POLLHUP)) { set_err("cmd TX: the command stopped reading"); poke(); goto done; }
+                w = write(d->fd, (char *)s + put, want - put);
+                if (w < 0) {
+                    if (errno == EINTR || errno == EAGAIN) continue;
+                    set_err("cmd TX: the command stopped reading"); poke(); goto done;
+                }
+                put += (size_t)w;
+            }
+        } break;
         case K_FILE:
-            f_to_s16i(fi, fq, s, blk, d->ch, d->swap);
-            fwrite(s, (size_t)(2 * d->ch), (size_t)blk, d->wav); d->wav_frames += blk;
+            tx_conv(d, fi, fq, s, blk);
+            fwrite(s, (size_t)(2 * dev_ch(d)), (size_t)blk, d->wav); d->wav_frames += blk;
             pace(t0, ++k);
             break;
         case K_LOOP:
@@ -818,7 +1197,7 @@ static void *tx_thread(void *arg)
         }
     }
 done:
-    free(s); free(fi); free(fq);
+    free(s); free(fi); free(fq); free(raw);
     return 0;
 }
 
@@ -842,7 +1221,7 @@ static long ca_out(short *s, long frames, int ch)
     while (done < frames) {
         long n = frames - done > 4096 ? 4096 : frames - done;
         tx_get(fi, fq, n);
-        f_to_s16i(fi, fq, s + done * ch, n, ch, TX.swap);
+        tx_conv(&TX, fi, fq, s + done * ch, n);
         done += n;
     }
     return frames;
@@ -850,6 +1229,99 @@ static long ca_out(short *s, long frames, int ch)
 #endif
 
 /* ---------------------------------------------------------------- open / close one direction */
+/* ---------------------------------------------------------------- sdr: a channel of a radio in sdrsvc.h
+   sdr:DEVICE,f=FREQ[,txf=F][,off=HZ][,rate=S][,atten=DB][,gain=DB|agc][,bw=HZ][,rxch=N][,txch=N][,txch2=N][,hold=S][,pout0=DBM]
+   txch2 a second TX chain of the same radio for transmit diversity: aio_tx_push2's second stream goes out on it,
+   sample for sample beside the first, a channel of its own in the same radio step.
+   DEVICE is an sdr.h address, pluto:ip:HOST.  f is the channel centre, txf the TX one when it differs; off the channel
+   above the LO, the session rate by default, so the LO's leakage and DC stay out of the band; rate the device rate,
+   the lowest multiple of the session rate chan.h takes from the radio's floor, its FIR's when it has one; atten the
+   TX attenuation, 40 dB by default; gain the RX gain, 40 dB or agc; rxch / txch the RF chain.  The TX LO is powered
+   only while frames go out and hold s after, 1 s by default.  pout0 is the output at full scale and 0 dB
+   attenuation, 7 dBm for a Pluto, which the TX rules hint reads.  Ports on one DEVICE share the radio: sdrsvc.h. */
+static void sv_rx(void *u, const float *i, const float *q, long n) { (void)u; rx_put(i, q, n); }
+static long sv_tx(void *u, float *i, float *q, long n) { (void)u; return tx_get(i, q, n); }
+static int sv_hop(void *u, double *hz)              /* a hopping or agile plan: the gate's channel */
+{
+    int r;
+    (void)u;
+    pthread_mutex_lock(&mu);
+    r = gate && txg_rx_channel(gate, gnow(), hz);
+    pthread_mutex_unlock(&mu);
+    return r;
+}
+static void sv_err(void *u, const char *msg) { (void)u; set_err(msg); poke(); }
+/* TX chain 2: the block chain 1's channel took this radio step, once */
+static long sv_tx2(void *u, float *i, float *q, long n)
+{
+    long k, m, got;
+    (void)u;
+    pthread_mutex_lock(&mu);
+    m = o2n < n ? o2n : n;
+    for (k = 0; k < m; k++) { i[k] = o2i[k]; q[k] = o2q[k]; }
+    got = o2got < m ? o2got : m;
+    o2n = 0; o2got = 0;
+    pthread_mutex_unlock(&mu);
+    for (k = m; k < n; k++) { i[k] = 0.0f; q[k] = 0.0f; }
+    return got;
+}
+static void sv_warn(void *u, const char *msg) { (void)u; pthread_mutex_lock(&mu); aio_ev(0, "sdr", msg); pthread_mutex_unlock(&mu); }
+
+static void sdr_stop(dirctx *d);
+static int sdr_start(dirctx *d, char *err, int errlen)
+{
+    sdrsvc_io io;
+    int both = !d->out && TX.kind == K_SDR && !strcmp(TX.dev, d->dev);
+    io.rx = d->out ? 0 : sv_rx;
+    io.tx = d->out || both ? sv_tx : 0;
+    io.hop = io.tx ? sv_hop : 0;
+    io.err = sv_err; io.warn = sv_warn; io.u = d;
+    d->svc = sdrsvc_attach(d->dev, g_rate, &io, err, errlen);
+    if (!d->svc) return -1;
+    if (io.tx && !svc2) {                        /* ,txch2=N: a second TX chain of the same radio, transmit diversity */
+        const char *p = strstr(d->dev, ",txch2=");
+        char a2[300], *t;
+        int ch2;
+        if (!p) return 0;
+        ch2 = atoi(p + 7);
+        if ((int)strlen(d->dev) + 8 >= (int)sizeof a2 || !(t = strstr(strcpy(a2, d->dev), ",txch="))) {
+            fmt_err(err, errlen, "sdr: txch2= needs txch= in the address: ", d->dev); sdr_stop(d); return -1;
+        }
+        {   /* chain 2's address: txch=N in place of chain 1's */
+            char tail[300];
+            const char *q2 = t + 6;
+            while (*q2 >= '0' && *q2 <= '9') q2++;
+            strcpy(tail, q2);
+            sprintf(t, ",txch=%d%.200s", ch2, tail);
+        }
+        t2i = (float *)calloc((size_t)tcap, sizeof(float)); t2q = (float *)calloc((size_t)tcap, sizeof(float));
+        if (!t2i || !t2q) { fmt_err(err, errlen, "out of memory for TX chain 2", 0); sdr_stop(d); return -1; }
+        io.rx = 0; io.tx = sv_tx2; io.hop = 0;
+        svc2 = sdrsvc_attach(a2, g_rate, &io, err, errlen);
+        if (!svc2) { sdr_stop(d); return -1; }
+    }
+    return 0;
+}
+
+static void sdr_stop(dirctx *d)
+{
+    if (svc2) {
+        sdrsvc_detach(svc2); svc2 = 0;
+        pthread_mutex_lock(&mu);
+        free(t2i); free(t2q); free(o2i); free(o2q); t2i = t2q = o2i = o2q = 0; o2cap = o2n = o2got = 0;
+        pthread_mutex_unlock(&mu);
+    }
+    sdrsvc_detach(d->svc); d->svc = 0;
+}
+
+int aio_tx_rf_auto(char *out, int cap)
+{
+    const dirctx *d = TX.kind == K_SDR ? (TX.shared ? &RX : &TX) : 0;
+    if (!out || cap < 2) return 0;
+    out[0] = 0;
+    return d && d->svc ? sdrsvc_hint(d->svc, out, cap) : 0;
+}
+
 static int start_dir(dirctx *d, char *err, int errlen)
 {
     char e[300];
@@ -862,10 +1334,11 @@ static int start_dir(dirctx *d, char *err, int errlen)
         aio_pa_attr at;
         int er = 0;
         if (!pa_load()) { fmt_err(err, errlen, "libpulse-simple.so.0 not found (apt install libpulse0, or use alsa:default)", 0); return -1; }
-        ss.format = 3; ss.rate = (unsigned)g_rate; ss.channels = (unsigned char)d->ch;       /* PA_SAMPLE_S16LE */
+        ss.format = d->sfmt == 1 ? 7 : d->sfmt == 2 ? 5 : 3;   /* PA_SAMPLE_S32LE, FLOAT32LE, S16LE */
+        ss.rate = (unsigned)g_rate; ss.channels = (unsigned char)dev_ch(d);
         at.maxlength = 0xFFFFFFFFu; at.prebuf = 0xFFFFFFFFu; at.minreq = 0xFFFFFFFFu;
-        at.tlength = (unsigned)(2 * d->ch * g_rate / 10);                                   /* 100 ms playback buffer */
-        at.fragsize = (unsigned)(2 * d->ch * g_rate / BLK_DIV);                             /* 20 ms capture fragments */
+        at.tlength = (unsigned)(dev_bps(d) * dev_ch(d) * g_rate / 10);                      /* 100 ms playback buffer */
+        at.fragsize = (unsigned)(dev_bps(d) * dev_ch(d) * g_rate / BLK_DIV);                /* 20 ms capture fragments */
         d->h = pa_new(0, "ne0k-nuklear", d->out ? 1 : 2, d->dev[0] ? d->dev : 0, d->out ? "modem TX" : "modem RX", &ss, 0, &at, &er);
         if (!d->h) { sprintf(e, "pulse %s '%.100s': %.120s", d->out ? "sink" : "source", d->dev[0] ? d->dev : "default", pa_why(er)); fmt_err(err, errlen, e, 0); return -1; }
         if (d->out) tx_lat = g_rate / 10 + g_rate / BLK_DIV;
@@ -875,13 +1348,14 @@ static int start_dir(dirctx *d, char *err, int errlen)
         if (!al_load()) { fmt_err(err, errlen, "libasound.so.2 not found (apt install libasound2)", 0); return -1; }
         rc = al_open(&d->h, d->dev[0] ? d->dev : "default", d->out ? 0 : 1, 0);
         if (rc < 0) { sprintf(e, "alsa '%.100s': %.120s", d->dev[0] ? d->dev : "default", al_strerr(rc)); fmt_err(err, errlen, e, 0); d->h = 0; return -1; }
-        rc = al_setp(d->h, 2, 3, (unsigned)d->ch, (unsigned)g_rate, 1, 100000);              /* S16_LE, RW_INTERLEAVED, 100 ms */
+        rc = al_setp(d->h, d->sfmt == 1 ? 10 : d->sfmt == 2 ? 14 : 2, 3, (unsigned)dev_ch(d), (unsigned)g_rate, 1, 100000);
+                                                 /* S32_LE, FLOAT_LE or S16_LE; RW_INTERLEAVED, 100 ms */
         if (rc < 0) { sprintf(e, "alsa '%.100s' params: %.120s", d->dev, al_strerr(rc)); fmt_err(err, errlen, e, 0); al_close(d->h); d->h = 0; return -1; }
         if (d->out) tx_lat = g_rate / 10;
     } break;
 #else
     case K_CA:
-        d->h = aio_ca_open(d->dev, d->out, g_rate, d->ch, ca_in, ca_out, err, errlen);
+        d->h = aio_ca_open(d->dev, d->out, g_rate, dev_ch(d), ca_in, ca_out, err, errlen);
         if (!d->h) return -1;
         if (d->out) tx_lat = 3 * g_rate / BLK_DIV;
         return 0;                                   /* the AudioQueue thread moves the samples */
@@ -897,6 +1371,14 @@ static int start_dir(dirctx *d, char *err, int errlen)
         if (pthread_create(&d->th, 0, iq_thread, d) != 0) { fmt_err(err, errlen, "cannot start the I/Q thread", 0); return -1; }
         d->have_th = 1;
         return 0;
+    case K_SDR:
+        if (d->out && RX.kind == K_SDR && RX.svc && !strcmp(RX.dev, d->dev)) {
+            d->shared = 1; tx_lat = sdrsvc_tx_latency(RX.svc);
+            return 0;                               /* RX's channel carries the TX too */
+        }
+        if (sdr_start(d, err, errlen) != 0) return -1;
+        if (d->out || (TX.kind == K_SDR && !strcmp(TX.dev, d->dev))) tx_lat = sdrsvc_tx_latency(d->svc);
+        return 0;                                   /* the radio's thread moves the samples */
     case K_RTL: if (rtl_start(d, err, errlen) != 0) return -1; break;
     case K_CMD: if (cmd_start(d, err, errlen) != 0) return -1; if (d->out) tx_lat = g_rate / 5; break;
     case K_FILE: if (file_start(d, err, errlen) != 0) return -1; break;
@@ -921,6 +1403,7 @@ static void stop_dir(dirctx *d)
     case K_CA: if (d->h) aio_ca_close((aio_ca *)d->h); break;
 #endif
     case K_FILE: file_close(d); break;
+    case K_SDR: sdr_stop(d); break;
     default: break;
     }
     d->h = 0;
@@ -935,37 +1418,56 @@ void aio_close(void)
     stopping = 1;
     stop_dir(&TX);
     stop_dir(&RX);
+    aio_set_gate(0);
     g_open = 0; rx_addr[0] = 0; tx_addr[0] = 0;
     TX.ch = RX.ch = 1;
 }
 
+int aio_addr_rate(const char *addr)
+{
+    const char *at, *p;
+    if (!addr || (strncmp(addr, "iq:", 3) && strncmp(addr, "sdr:", 4))) return 0;
+    p = addr + 3 + strcspn(addr + 3, ";");
+    for (at = p; at > addr && at[-1] != '@'; at--) ;
+    if (at == addr) return 0;
+    return atoi(at);
+}
+
 int aio_open(const char *rx, const char *tx, int rate, char *err, int errlen)
 {
-    long need;
     aio_close();
-    if (rate < 8000 || rate > 192000) rate = 48000;
+    if (rate < 8000 || rate > AIO_MAX_IQ_RATE || (rate > 192000 && !aio_addr_rate(rx) && !aio_addr_rate(tx))) rate = 48000;
     if (wake[0] < 0) {
         if (pipe(wake) != 0) { fmt_err(err, errlen, "cannot create the wake pipe", 0); return -1; }
         fcntl(wake[0], F_SETFL, O_NONBLOCK); fcntl(wake[1], F_SETFL, O_NONBLOCK);
     }
-    need = (long)rate * AIO_HISTORY_S;
-    if (need != rcap) {
-        free(ri); free(rq); ri = (float *)malloc(sizeof(float) * (size_t)need); rq = (float *)malloc(sizeof(float) * (size_t)need);
-        rcap = need;
-    }
-    need = (long)rate * AIO_TXQ_S;
-    if (need != tcap) {
-        free(ti); free(tq); ti = (float *)malloc(sizeof(float) * (size_t)need); tq = (float *)malloc(sizeof(float) * (size_t)need);
-        tcap = need;
-    }
-    if (!ri || !rq || !ti || !tq) { fmt_err(err, errlen, "out of memory for the audio rings", 0); rcap = tcap = 0; return -1; }
     g_rate = rate; rw = rr = tw = tr = tx_out_total = n_over = n_under = 0; tx_lat = 0;
+    dq_h = dq_n = sg_h = sg_n = ev_h = ev_n = 0; n_refused = 0; burst_s = 0.0; gate = 0;
+    {   /* the ;rf: suffix describes the transmitter, txgate.h: kept apart, the device sees the plain address */
+        static char rb[256], tb[256];
+        if (rx) { txg_split(rx, rb, sizeof rb, tx_rf, sizeof tx_rf); rx = rb; }
+        if (tx) { txg_split(tx, tb, sizeof tb, tx_rf, sizeof tx_rf); tx = tb; } else tx_rf[0] = 0;
+    }
     lr_on = 0;
     errbuf[0] = 0; stopping = 0;
     hilbert_init();
     if (parse(rx, 0, &RX, err, errlen) != 0) return -1;
     if (parse(tx, 1, &TX, err, errlen) != 0) return -1;
     if (RX.kind == K_NONE && TX.kind == K_NONE) { fmt_err(err, errlen, "no device given (AUDIO OPEN <rx> <tx>)", 0); return -1; }
+    {   /* the rings: a Q ring only for a side that carries Q, and the RX history sized to the machine's memory */
+        int rx_q = RX.kind == K_IQ || RX.kind == K_SDR || RX.ch == 2 || RX.kind == K_FILE;
+        int tx_q = TX.kind == K_IQ || TX.kind == K_SDR || TX.ch == 2 || TX.kind == K_FILE;
+        free(ri); free(rq); free(ti); free(tq); ri = rq = ti = tq = 0;
+        rcap = (long)(rate * aio_history_plan(rate, rx_q));
+        tcap = (long)rate * AIO_TXQ_S;
+        ri = (float *)malloc(sizeof(float) * (size_t)rcap);
+        if (rx_q) rq = (float *)malloc(sizeof(float) * (size_t)rcap);
+        ti = (float *)malloc(sizeof(float) * (size_t)tcap);
+        if (tx_q) tq = (float *)malloc(sizeof(float) * (size_t)tcap);
+        if (!ri || (rx_q && !rq) || !ti || (tx_q && !tq)) {
+            fmt_err(err, errlen, "out of memory for the audio rings", 0); rcap = tcap = 0; return -1;
+        }
+    }
     if (start_dir(&RX, err, errlen) != 0) { stopping = 1; stop_dir(&RX); RX.kind = K_NONE; return -1; }
     if (start_dir(&TX, err, errlen) != 0) { stopping = 1; stop_dir(&TX); stop_dir(&RX); return -1; }
     if (TX.kind == K_LOOP && RX.kind != K_LOOP && RX.kind != K_NONE) { /* loop TX only discards */ }
@@ -1034,6 +1536,7 @@ int aio_devices(char *out, int cap)
     }
 #endif
     if (aio_have_rtl_fm() && add_line(out, cap, &len, "source rtlsdr:100M,g=8.7  RTL-SDR FM receiver (rtl_fm), 100 MHz")) n++;
+    if (add_line(out, cap, &len, "duplex sdr:pluto:ip:HOST,f=FREQ[,txf=F][,off=HZ][,rate=S][,atten=DB][,gain=DB|agc][,hold=S]  complex I/Q on an SDR, sdr.h")) n++;
     {
         const char *g = getenv("MODEMGUI_GR_DEVICES");
         if (g && *g) {
@@ -1052,6 +1555,84 @@ int aio_devices(char *out, int cap)
     return n;
 }
 
+/* the "48000Hz" token of a pactl sample spec, 0 none */
+static int hz_token(const char *s)
+{
+    const char *p = s;
+    while ((p = strstr(p, "Hz")) != 0) {
+        const char *q = p;
+        while (q > s && q[-1] >= '0' && q[-1] <= '9') q--;
+        if (q < p) return atoi(q);
+        p += 2;
+    }
+    return 0;
+}
+
+int aio_native_rate(const char *addr, int out)
+{
+    char dev[300];
+    size_t n;
+    if (!addr) return 0;
+    if (aio_addr_rate(addr) > 0) return aio_addr_rate(addr);
+    if (!strncmp(addr, "gr:", 3) || !strncmp(addr, "iq:", 3) || !strncmp(addr, "rtlsdr:", 7)) return 48000;
+    n = strcspn(addr, ";/");
+    if (n >= sizeof dev) return 0;
+    memcpy(dev, addr, n); dev[n] = 0;
+#ifdef __APPLE__
+    if (!strncmp(dev, "ca:", 3) || !strncmp(dev, "sd:", 3)) return aio_ca_rate(dev + 3, out);
+    if (!strcmp(dev, "default")) return aio_ca_rate("", out);
+#else
+    if (!strncmp(dev, "pulse:", 6) || !strcmp(dev, "default")) {
+        char name[300], cmd[80], row[600];
+        FILE *p;
+        int rate = 0;
+        strcpy(name, dev[0] == 'p' ? dev + 6 : "");
+        if (!name[0]) {
+            sprintf(cmd, "pactl get-default-%s 2>/dev/null", out ? "sink" : "source");
+            p = popen(cmd, "r");
+            if (!p) return 0;
+            if (!fgets(name, sizeof name, p)) name[0] = 0;
+            pclose(p);
+            name[strcspn(name, "\r\n")] = 0;
+            if (!name[0]) return 0;
+        }
+        sprintf(cmd, "pactl list short %s 2>/dev/null", out ? "sinks" : "sources");
+        p = popen(cmd, "r");
+        if (!p) return 0;
+        while (fgets(row, sizeof row, p)) {                       /* index, name, driver, spec, state */
+            char *a = strchr(row, '\t'), *b;
+            if (!a) continue;
+            b = strchr(a + 1, '\t');
+            if (!b) continue;
+            *b = 0;
+            if (strcmp(a + 1, name)) continue;
+            b = strchr(b + 1, '\t');
+            if (b) rate = hz_token(b + 1);
+            break;
+        }
+        pclose(p);
+        return rate;
+    }
+    if (!strncmp(dev, "alsa:", 5)) {
+        const char *q = dev + 5;
+        int card = -1, sub = 0, rate = 0;
+        char path[120], row[200];
+        FILE *f;
+        if (!strncmp(q, "plughw:", 7)) q += 7;
+        else if (!strncmp(q, "hw:", 3)) q += 3;
+        else return 0;
+        if (sscanf(q, "%d,%d", &card, &sub) < 1 || card < 0) return 0;
+        sprintf(path, "/proc/asound/card%d/pcm%d%c/sub0/hw_params", card, sub, out ? 'p' : 'c');
+        f = fopen(path, "r");
+        if (!f) return 0;
+        while (fgets(row, sizeof row, f)) if (!strncmp(row, "rate:", 5)) { rate = atoi(row + 5); break; }
+        fclose(f);
+        return rate;
+    }
+#endif
+    return 0;
+}
+
 /* ---------------------------------------------------------------- host OS mixer */
 static int run_line(const char *cmd, char *out, int cap)
 {
@@ -1065,6 +1646,23 @@ static int run_line(const char *cmd, char *out, int cap)
 }
 
 #ifndef __APPLE__
+/* hostmixer: the mean of the "-7.50 dB" figures pactl prints or the "[-7.50dB]" ones amixer prints, -inf skipped; 0 none */
+static int mean_db(const char *s, double *out)
+{
+    const char *p = s;
+    double sum = 0.0;
+    int n = 0;
+    while ((p = strstr(p, "dB")) != 0) {
+        const char *q = p;
+        while (q > s && q[-1] == ' ') q--;
+        while (q > s && ((q[-1] >= '0' && q[-1] <= '9') || q[-1] == '.' || q[-1] == '-' || q[-1] == '+')) q--;
+        if (q < p && ((*q >= '0' && *q <= '9') || *q == '-' || *q == '+')) { sum += atof(q); n++; }
+        p += 2;
+    }
+    if (n) *out = sum / n;
+    return n;
+}
+
 static int first_pct(const char *s)
 {
     const char *p = strchr(s, '%');
@@ -1089,7 +1687,8 @@ int aio_mixer(const char *op, const char *side, const char *val, char *out, int 
     for (s = 0; s < 2; s++) {
         dirctx *d = s ? &TX : &RX;
         const char *nm = s ? "out" : "in";
-        int vol = -1, mute = -1;
+        int vol = -1, mute = -1, have_db = 0;
+        double vdb = 0.0;
         if (side && *side && strcmp(side, nm)) continue;
         if (d->kind == K_NONE) { if (side && *side) { fmt_err(err, errlen, "no device open on side ", nm); return -1; } continue; }
 #ifdef __APPLE__
@@ -1124,7 +1723,7 @@ int aio_mixer(const char *op, const char *side, const char *val, char *out, int 
                 if (run_line(cmd, res, sizeof res) != 0) { fmt_err(err, errlen, "pactl: ", res); return -1; }
             }
             sprintf(cmd, "pactl get-%s-volume %s 2>/dev/null", what, dev);
-            if (run_line(cmd, res, sizeof res) == 0) vol = first_pct(res);
+            if (run_line(cmd, res, sizeof res) == 0) { vol = first_pct(res); have_db = mean_db(res, &vdb); }
             sprintf(cmd, "pactl get-%s-mute %s 2>/dev/null", what, dev);
             if (run_line(cmd, res, sizeof res) == 0) mute = strstr(res, "yes") ? 1 : 0;
             sprintf(ln, "audio.host.%s.device=%.200s", nm, d->dev[0] ? d->dev : "default"); add_line(out, cap, &len, ln);
@@ -1141,7 +1740,7 @@ int aio_mixer(const char *op, const char *side, const char *val, char *out, int 
                 run_line(cmd, res, sizeof res);
             }
             sprintf(cmd, "amixer sget %s 2>/dev/null", ctl);
-            if (run_line(cmd, res, sizeof res) == 0) { vol = first_pct(res); mute = strstr(res, "[off]") ? 1 : 0; }
+            if (run_line(cmd, res, sizeof res) == 0) { vol = first_pct(res); mute = strstr(res, "[off]") ? 1 : 0; have_db = mean_db(res, &vdb); }
             sprintf(ln, "audio.host.%s.device=%.200s", nm, d->dev[0] ? d->dev : "default"); add_line(out, cap, &len, ln);
             sprintf(ln, "audio.host.%s.backend=alsa", nm); add_line(out, cap, &len, ln);
         } else
@@ -1155,6 +1754,7 @@ int aio_mixer(const char *op, const char *side, const char *val, char *out, int 
         (void)q;
         if (vol >= 0) { sprintf(ln, "audio.host.%s.volume=%.2f", nm, vol / 100.0); add_line(out, cap, &len, ln); }
         else { sprintf(ln, "audio.host.%s.volume=unknown", nm); add_line(out, cap, &len, ln); }
+        if (have_db) { sprintf(ln, "audio.host.%s.volume_db=%.1f", nm, vdb); add_line(out, cap, &len, ln); }
         if (mute >= 0) { sprintf(ln, "audio.host.%s.mute=%s", nm, mute ? "on" : "off"); add_line(out, cap, &len, ln); }
     }
     return 0;
@@ -1269,3 +1869,24 @@ int aio_gr_local(int nodes, int base_port, int rate, const char *fmt, double noi
 }
 
 void aio_gr_stop(void) { if (gr_pid > 0) reap(&gr_pid); }
+
+/* ---------------------------------------------------------------- this port's table, aio_ops.h */
+#ifdef AIO_PORT_N
+#define AIO_OPS_NAME AIO_PN(_ops)
+#else
+#define AIO_OPS_NAME aio0_ops
+#endif
+const aio_ops AIO_OPS_NAME = {
+    aio_open, aio_close, aio_is_open, aio_rate, aio_error, aio_rx_addr, aio_tx_addr, aio_rx_iq, aio_tx_iq,
+    aio_rx_read, aio_rx_unread, aio_tx_push, aio_tx_frame, aio_tx_pending, aio_tx_latency, aio_tx_total, aio_rx_total,
+    aio_tx_refused, aio_set_gate, aio_gate_event, aio_gate_status, aio_tx_clearance, aio_tx_rf, aio_tx_rf_auto,
+    aio_gate_max_burst, aio_addr_rate, aio_set_exe, aio_wake_fd, aio_wake_clear
+};
+#ifndef AIO_PORT_N
+extern const aio_ops aio1_ops, aio2_ops, aio3_ops;
+const aio_ops *aio_port_ops(int k)
+{
+    static const aio_ops *const t[AIO_PORTS] = { &aio0_ops, &aio1_ops, &aio2_ops, &aio3_ops };
+    return k >= 0 && k < AIO_PORTS ? t[k] : 0;
+}
+#endif
